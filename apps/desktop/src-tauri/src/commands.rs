@@ -70,6 +70,9 @@ pub struct AppServices {
     /// fetched manifest (input for the download step).
     pub update: crate::updater::UpdateEngine,
     pub update_manifest: Mutex<Option<crate::updater::UpdateManifest>>,
+    /// Trusted machines whose sealed LAN beacons are being heard right now
+    /// (`presence::Presence`): who is on without a session or an account.
+    pub presence: crate::presence::Presence,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -238,6 +241,22 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                 let services = app.state::<AppServices>();
                 let mut trust = services.trust.lock().expect("trust state");
                 trust.note_host_back_online(now);
+            }
+            // ADR-006: a connect that never established owes nothing any
+            // more. The controller back at rest (Idle/Disconnected — every
+            // refused, timed-out, cancelled or ended session lands there)
+            // drops its owed pairing offer; an established one already
+            // consumed it. Left behind, the flag could pass for the next
+            // session's — the machine it named, now controlling us
+            // (security review 2026-11-28).
+            if machine == node_runtime::MachineKind::Controller.name()
+                && matches!(state.as_str(), "Idle" | "Disconnected")
+            {
+                app.state::<AppServices>()
+                    .trust
+                    .lock()
+                    .expect("trust state")
+                    .owed_pair_offer = None;
             }
             emit(
                 events::STATE,
@@ -450,23 +469,33 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             session_id,
             peer,
             peer_name,
+            we_are_controller,
         } => {
             // RD-023 + ADR-006 amendment (2026-10-28): offer pairing only
             // when THIS machine is the controller of the session. The owed
             // flag was set by our own connect for this peer (the window's,
             // the assistant's `connect` tool, or the `--mcp` bridge — all
-            // through `chat::owe_pair_offer`); a
-            // host-side establish (we're being controlled) has none — the
-            // host must never mint/offer pairings toward its controller
-            // (spurious offers cross-wired the two sides' secrets and
-            // could strand both at endless prompts).
+            // through `chat::owe_pair_offer`); a host-side establish (we're
+            // being controlled) offers nothing — the host must never
+            // mint/offer pairings toward its controller (spurious offers
+            // cross-wired the two sides' secrets and could strand both at
+            // endless prompts).
+            // The role is the node's word (`we_are_controller`), not the
+            // flag's: until 2026-11-28 the flag alone stood for it, and a
+            // connect that never established left its flag behind for the
+            // next session — the machine it named, now controlling us
+            // (security review 2026-11-28). A flag for another peer is
+            // left in place: that peer's own connect may still be in
+            // flight.
             let controller_session = {
                 let services = app.state::<AppServices>();
                 let mut trust = services.trust.lock().expect("trust state");
-                trust
-                    .owed_pair_offer
-                    .take()
-                    .is_some_and(|owed| Some(owed) == peer)
+                let applies = crate::chat::owed_offer_applies(
+                    trust.owed_pair_offer.as_deref(),
+                    peer.as_deref(),
+                    *we_are_controller,
+                );
+                applies && trust.owed_pair_offer.take().is_some()
             };
             if controller_session && let Some(peer) = peer.as_deref() {
                 crate::chat::offer_pairing_if_new(app, peer);
@@ -510,10 +539,19 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             events::PEER,
             Some(serde_json::json!({ "device_id": device_id, "online": true })),
         ),
-        EngineEvent::PeerOffline { device_id } => emit(
-            events::PEER,
-            Some(serde_json::json!({ "device_id": device_id, "online": false })),
-        ),
+        EngineEvent::PeerOffline { device_id } => {
+            // The session ended, but the machine may still be right there:
+            // while its beacons arrive (`presence.rs`) it stays online in
+            // the list — only a machine gone silent shows offline.
+            let online = app.state::<AppServices>().presence.is_online(
+                &crate::store::normalize_machine_code(&device_id),
+                crate::chat::now_ms(),
+            );
+            emit(
+                events::PEER,
+                Some(serde_json::json!({ "device_id": device_id, "online": online })),
+            )
+        }
         EngineEvent::HostCaps { monitors } => emit(
             events::CAPS,
             Some(serde_json::json!({ "origin": "host", "monitors": monitors })),

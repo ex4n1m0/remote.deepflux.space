@@ -52,7 +52,7 @@ pub fn tool_specs() -> Vec<Value> {
         ),
         f(
             "machines_list",
-            "Trusted machines — the saved list (pairings): name + code + trust state.",
+            "Trusted machines — the saved list (pairings): name + code + trust state, and who is on this network right now (online, sharing their screen) among the trusted ones.",
             no_props(),
         ),
         f(
@@ -876,8 +876,15 @@ pub fn execute(
                 .map(|p| crate::chat::PairingSecret(p.secret_hex));
             // Like the window's connect (ADR-006 addendum 2026-11-28): a
             // session the assistant starts owes the pairing offer too, or
-            // an "Always allow" on the other machine never completes.
-            crate::chat::owe_pair_offer(app, &code);
+            // an "Always allow" on the other machine never completes. Only
+            // from a turn that started here: a remotely-woken turn may act
+            // on this machine, not leave trust behind on another (the
+            // rule behind `REMOTE_FORBIDDEN_TOOLS`; its session still
+            // runs — the host's "Always allow" completes at a later
+            // locally started one).
+            if origin == TurnOrigin::Local {
+                crate::chat::owe_pair_offer(app, &code);
+            }
             match crate::commands::start_engine(app).and_then(|_| {
                 with_engine(app, |handle| {
                     handle
@@ -2234,20 +2241,36 @@ fn with_engine<T>(
         .and_then(f)
 }
 
-fn machines_list(app: &AppHandle) -> ToolOutput {
-    // ADR-009: the trusted-host list (pairings) IS the machine list.
-    let rows: Vec<Value> = crate::chat::pairings(app)
+/// The trusted-machines list as an agent or the bridge reads it: one row
+/// per pairing (ADR-009: the trusted-host list IS the machine list) with
+/// what presence knows right now. A trusted machine is `online` while its
+/// sealed LAN beacons arrive (`presence.rs`) — null when none were heard
+/// (off, another network, or a firewall letting none in), and null for a
+/// row that is not trusted yet: both ends hold the secret only once the
+/// host acked, so no beacon can exist.
+pub(crate) fn machines_rows(app: &AppHandle) -> Vec<Value> {
+    let now_ms = crate::chat::now_ms();
+    let presence = &app.state::<crate::AppServices>().presence;
+    crate::chat::pairings(app)
         .into_iter()
         .map(|p| {
+            let trusted = !p.pending_ack;
             serde_json::json!({
                 "code": p.code,
                 "name": p.name,
-                "trusted": !p.pending_ack,
+                "trusted": trusted,
                 "waiting_for_approval": p.pending_ack,
+                "online": trusted.then(|| presence.is_online(&p.code, now_ms)),
+                "sharing": presence.sharing(&p.code, now_ms),
             })
         })
-        .collect();
-    ToolOutput::text(serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into()))
+        .collect()
+}
+
+fn machines_list(app: &AppHandle) -> ToolOutput {
+    ToolOutput::text(
+        serde_json::to_string_pretty(&machines_rows(app)).unwrap_or_else(|_| "[]".into()),
+    )
 }
 
 fn machine_remove(app: &AppHandle, args: &Value) -> ToolOutput {

@@ -213,10 +213,20 @@ pub trait NodeObserver {
         _account_proof: Option<&protocol::signaling::AccountProof>,
     ) {
     }
-    /// ADR-009: `peer_name` is the display name learned from the wire for
-    /// this session's peer (controller side: the host's `accept.host_name`;
-    /// host side: `None` — the controller's name rides `connect_request`).
-    fn session_established(&mut self, _session_id: &str, _peer_name: Option<&str>) {}
+    /// A session established on `machine` — the role is a fact of the
+    /// state machine that raised it, so the embedder never has to infer
+    /// it (2026-11-28: the app offers pairing from the controller side
+    /// only). ADR-009: `peer_name` is the display name learned from the
+    /// wire for this session's peer (controller side: the host's
+    /// `accept.host_name`; host side: `None` — the controller's name
+    /// rides `connect_request`).
+    fn session_established(
+        &mut self,
+        _machine: MachineKind,
+        _session_id: &str,
+        _peer_name: Option<&str>,
+    ) {
+    }
     fn session_ended(&mut self, _cause: &DisconnectCause) {}
     /// Pipeline control (the runtime starts/stops real stage threads).
     fn start_streaming(&mut self) {}
@@ -1139,7 +1149,7 @@ impl Node {
                         self.counters.hello_sent += 1;
                     }
                     let peer_name = self.accepted_host_name.take();
-                    observer.session_established(&session_id, peer_name.as_deref());
+                    observer.session_established(machine, &session_id, peer_name.as_deref());
                 }
                 Action::SessionEnded { cause } => observer.session_ended(&cause),
             }

@@ -42,8 +42,9 @@ pub struct ObserverFlags {
     /// RD-022: chat messages received on the `chat` channel (consumed by
     /// the engine loop; persisted + emitted by the app layer).
     pub chat_in: Vec<protocol::wire::ChatMessage>,
-    /// RD-023: host received a pairing offer — the loop auto-acks it
-    /// (the session's consent click was the trust ceremony).
+    /// RD-023: host received a pairing offer. The loop only drops it when
+    /// no session accepted it; the app layer persists it when the host's
+    /// "remember" decision covers it and sends the ack.
     pub pair_offer_in: Option<String>,
 }
 
@@ -186,12 +187,18 @@ impl NodeObserver for EngineObserver {
         });
     }
 
-    fn session_established(&mut self, session_id: &str, peer_name: Option<&str>) {
+    fn session_established(
+        &mut self,
+        machine: MachineKind,
+        session_id: &str,
+        peer_name: Option<&str>,
+    ) {
         self.shared.clear_pending_consent();
         self.emit(EngineEvent::SessionEstablished {
             session_id: session_id.to_owned(),
             peer: self.shared.current_peer(),
             peer_name: peer_name.map(str::to_owned),
+            we_are_controller: machine == MachineKind::Controller,
         });
     }
 
@@ -282,8 +289,10 @@ impl NodeObserver for EngineObserver {
                     .push(chat.clone());
             }
             (Channel::Control, WireMessage::PairOffer { secret_hex }) => {
-                // RD-023: host side — record + auto-ack (loop sends the ack;
-                // the app layer persists the pairing from the event below).
+                // RD-023: host side — the loop discards it (`pair_offer_in`
+                // is a discard mark, not a record: an offer is kept only
+                // when the host's "remember" decision covers it, and the
+                // ack is the app layer's to send — commands.rs).
                 self.flags.lock().expect("observer flags").pair_offer_in = Some(secret_hex.clone());
                 self.emit(EngineEvent::PairOfferReceived {
                     controller_device_id: self.shared.current_peer().unwrap_or_default(),

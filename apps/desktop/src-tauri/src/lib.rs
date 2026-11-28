@@ -15,6 +15,7 @@ pub mod engine;
 pub mod human_chat;
 pub mod ipc;
 pub mod mcp;
+pub mod presence;
 pub mod store;
 pub mod swarm;
 pub mod updater;
@@ -135,6 +136,7 @@ pub fn run() {
                 ),
                 update: updater::UpdateEngine::default(),
                 update_manifest: Mutex::new(None),
+                presence: presence::Presence::default(),
             });
             // ADR-011 admin posture: relaunch elevated when the setting
             // is on and this process is not (release builds only — dev
@@ -203,6 +205,10 @@ pub fn run() {
             // launch.
             chat::purge_dead_data(app.handle());
             chat::spawn_poller(app.handle().clone());
+            // Trusted machines on this network tell each other they are on
+            // (sealed LAN beacons): the list shows who is there without a
+            // session and without an account.
+            presence::spawn(app.handle().clone());
             // 0.15.0: one-shot post-update confirmation ("Updated to X"
             // or the restart-to-finish race note) — before the poller.
             // It returns false while a scheduled install sequence may

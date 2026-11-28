@@ -321,3 +321,34 @@ the same condition (this machine is the controller of the established
 session, for that peer). Nothing else moves — the host still answers an
 offer only with a human "Always allow" or a standing intent, and the
 host side of a session never offers.
+
+The independent security review of that change (same day) found the flag
+standing for more than it is:
+
+- **A stale flag stood for the role.** The flag was set before the
+  connect and consumed only at establishment, so a connect that was
+  refused, timed out or cancelled left it behind. When the machine it
+  named was next the one controlling us, the host side passed the gate,
+  minted a pending row and offered toward its controller; with a
+  standing intent on the other end both recorded a host-role row and
+  neither re-offered — hazard 3 above, reached through the flag instead
+  of the handler, and every later connect prompted with the
+  "could not prove it" warning. Now the role is the node's word for the
+  session: `NodeObserver::session_established` names the machine that
+  established it, carried as
+  `EngineEvent::SessionEstablished::we_are_controller`; the gate needs it
+  (`chat::owed_offer_applies`); a flag owed to another peer is left in
+  place (that connect may still be in flight); and the controller back at
+  rest (`Idle`/`Disconnected`, where every refused, timed-out, cancelled
+  or ended session lands) drops the flag (`StateChanged`).
+- **Only a locally started turn owes an offer.** A remotely-woken turn's
+  `connect` still runs, but does not arm the offer — it may act on this
+  machine, not leave trust behind on another (the rule behind
+  `REMOTE_FORBIDDEN_TOOLS`). The host's "Always allow" then completes at
+  a later locally started session.
+- The bridge now gives the engine the same normalized code it keys the
+  flag with.
+
+Not changed, and recorded as known: an assistant- or bridge-started
+session asks the host's human with the plain prompt (those connects send
+`agent: false`; only `--mcp` advertises `AI_SESSION`).

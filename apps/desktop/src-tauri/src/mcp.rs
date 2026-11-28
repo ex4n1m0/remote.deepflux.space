@@ -254,6 +254,15 @@ impl AgentBridge {
             .unwrap_or_else(|e| err_json("status", &e))
     }
 
+    /// Trusted machines, and who is on this network right now.
+    #[tool(
+        description = "Trusted machines (pairings) as JSON rows: code, name, trusted, waiting_for_approval — and, for trusted machines whose beacons this machine hears, online and sharing (null when none were heard)."
+    )]
+    fn deepflux_machines(&self) -> String {
+        serde_json::to_string_pretty(&crate::agent::tools::machines_rows(&self.app))
+            .unwrap_or_else(|_| err_json("machines", "could not list the machines"))
+    }
+
     /// Connect to a remote device by connection code (controller role).
     #[tool(
         description = "Connect to a remote machine by its connection code (16-hex). The host human still accepts the consent prompt."
@@ -262,6 +271,11 @@ impl AgentBridge {
         &self,
         Parameters(ConnectParams { device_code }): Parameters<ConnectParams>,
     ) -> String {
+        // One spelling of the code all the way down: the owed pairing
+        // offer is keyed by the normalized code, so the engine must be
+        // given the same one (2026-11-28: it was raw, and a code typed in
+        // another case never matched).
+        let device_code = crate::store::normalize_machine_code(&device_code);
         // ADR-009: this machine's display name travels on the request so
         // the host's prompt says who is asking (same rule as the UI and
         // the in-app agent tool).

@@ -108,12 +108,15 @@ pub struct TrustState {
     pub prompt_shown_ms: u64,
     /// controller code -> blocked-until epoch ms.
     pub block_until: std::collections::HashMap<String, u64>,
-    /// The outbound pairing offer our own `connect` command owes this peer
-    /// (ADR-006 amendment, 2026-10-28). Set when the user presses Control,
-    /// consumed at session establishment: only the CONTROLLER side of a
-    /// session may offer pairing. Without it the establish handler could
-    /// not tell its role apart and the host minted spurious offers toward
-    /// its controller, cross-wiring the two sides' secrets.
+    /// The outbound pairing offer our own `connect` owes this peer
+    /// (ADR-006 amendment, 2026-10-28). Set by every connect this machine
+    /// starts — the window's Control, the assistant's `connect` tool, the
+    /// `--mcp` bridge ([`owe_pair_offer`]) — and consumed at session
+    /// establishment, by the CONTROLLER side only
+    /// ([`owed_offer_applies`]); dropped when the controller is back at
+    /// rest. Without it the establish handler could not tell its role
+    /// apart and the host minted spurious offers toward its controller,
+    /// cross-wiring the two sides' secrets.
     pub owed_pair_offer: Option<String>,
     /// Prompt-flood follow-up (post-0.10.2 security review): timestamps
     /// of prompts shown to UNVERIFIED requesters (unpaired AND
@@ -1544,6 +1547,48 @@ pub fn owe_pair_offer(app: &AppHandle, code: &str) {
         Some(crate::store::normalize_machine_code(code));
 }
 
+/// Does the owed offer apply to the session that just established? It
+/// does only when all three hold: we owe an offer, it is for this peer,
+/// and WE are the controller (the node's word for the session — never
+/// the flag alone). Until 2026-11-28 the flag stood for the role too: a
+/// connect that never established left it behind, and when the machine it
+/// named next controlled US, the host side offered toward its controller
+/// and both ends recorded a host-role row — a pairing that never proved
+/// itself again (security review, F2).
+pub(crate) fn owed_offer_applies(
+    owed: Option<&str>,
+    peer: Option<&str>,
+    we_are_controller: bool,
+) -> bool {
+    we_are_controller
+        && match (owed, peer) {
+            (Some(owed), Some(peer)) => {
+                crate::store::normalize_machine_code(owed)
+                    == crate::store::normalize_machine_code(peer)
+            }
+            _ => false,
+        }
+}
+
+/// The pairings the presence beacons work for (`presence.rs`): one
+/// `(peer code, secret)` per ESTABLISHED pairing — the ones both machines
+/// hold. A pending offer was never acked, so the other end could not open
+/// a beacon. The secrets leave only as sealed beacons.
+pub fn presence_keys(app: &AppHandle) -> Vec<(String, [u8; 32])> {
+    secrets_of(&read_pairings(app).pairings)
+}
+
+fn secrets_of(pairings: &[Pairing]) -> Vec<(String, [u8; 32])> {
+    pairings
+        .iter()
+        .filter(|p| !p.pending_ack)
+        .filter_map(|p| {
+            let secret: [u8; 32] = hex_decode(&p.secret_hex)?.try_into().ok()?;
+            Some((p.code.clone(), secret))
+        })
+        .collect()
+}
+
 /// Controller side of auto-pairing: after `SessionEstablished`, offer
 /// pairing to the host if we have none (or a pending one) with it.
 pub fn offer_pairing_if_new(app: &AppHandle, host_device_id: &str) {
@@ -1585,6 +1630,58 @@ mod tests {
         assert_eq!(hex_decode("abc"), None); // odd length
         assert_eq!(hex_decode("00ff10"), Some(vec![0x00, 0xff, 0x10]));
         assert_eq!(hex_decode(""), Some(vec![]));
+    }
+
+    #[test]
+    fn the_owed_offer_needs_our_flag_this_peer_and_the_controller_role() {
+        // The ordinary case: we connected out, the session established.
+        assert!(owed_offer_applies(Some("1122aabb"), Some("1122aabb"), true));
+        // The same code spelled differently is the same machine.
+        assert!(owed_offer_applies(
+            Some(" 1122AABB "),
+            Some("1122aabb"),
+            true
+        ));
+        // Security review F2: a connect that never established leaves its
+        // flag behind; when that machine next controls US, the host side
+        // must not offer toward it — the role alone vetoes.
+        assert!(!owed_offer_applies(
+            Some("1122aabb"),
+            Some("1122aabb"),
+            false
+        ));
+        // A flag owed to another peer (its connect still in flight).
+        assert!(!owed_offer_applies(
+            Some("1122aabb"),
+            Some("ccdd0011"),
+            true
+        ));
+        // Nothing owed, or no peer named.
+        assert!(!owed_offer_applies(None, Some("1122aabb"), true));
+        assert!(!owed_offer_applies(Some("1122aabb"), None, true));
+    }
+
+    #[test]
+    fn only_established_pairings_with_a_whole_secret_beacon() {
+        let row = |code: &str, secret_hex: &str, pending_ack: bool| Pairing {
+            code: code.to_owned(),
+            secret_hex: secret_hex.to_owned(),
+            created_ms: 0,
+            pending_ack,
+            role: "controller".to_owned(),
+            name: None,
+        };
+        let pairs = vec![
+            row("11275e319b21a48c", SECRET_A, false),
+            // An offer the host never acked: the other end holds no secret.
+            row("d76d546373ad6467", SECRET_B, true),
+            // Not a pairing secret at all.
+            row("ccddeeff00112233", "abcd", false),
+        ];
+        let keys = secrets_of(&pairs);
+        assert_eq!(keys.len(), 1, "one pairing, one key");
+        assert_eq!(keys[0].0, "11275e319b21a48c");
+        assert_eq!(&keys[0].1[..4], &[0xaa, 0x9d, 0x6c, 0x50]);
     }
 
     const SECRET_A: &str = "aa9d6c507d4a3e2f1b8c7d6e5f4a3b2c1908a7b6c5d4e3f2a1b0c9d8e7f6a5b4";

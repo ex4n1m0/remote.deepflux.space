@@ -158,6 +158,7 @@ fn all_events() -> Vec<EngineEvent> {
             session_id: "s1".into(),
             peer: Some("ctrl-1".into()),
             peer_name: Some("MOMS-PC".into()),
+            we_are_controller: false,
         },
         EngineEvent::SessionEnded {
             cause: "TransportError".into(),

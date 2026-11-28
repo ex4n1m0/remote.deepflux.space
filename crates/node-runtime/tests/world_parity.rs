@@ -157,7 +157,12 @@ impl NodeObserver for Recorder {
         ));
     }
 
-    fn session_established(&mut self, session_id: &str, _peer_name: Option<&str>) {
+    fn session_established(
+        &mut self,
+        _machine: MachineKind,
+        session_id: &str,
+        _peer_name: Option<&str>,
+    ) {
         self.log
             .lock()
             .expect("recorder")

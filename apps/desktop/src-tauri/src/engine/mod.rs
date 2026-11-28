@@ -412,6 +412,10 @@ pub enum EngineEvent {
         /// ADR-009: the peer's display name learned from the wire
         /// (controller side: `accept.host_name`; host side: `None`).
         peer_name: Option<String>,
+        /// This machine is the controller of the session (it connected
+        /// out). Said by the node, which raised the transition — the app
+        /// layer offers pairing from the controller side only.
+        we_are_controller: bool,
     },
     SessionEnded {
         cause: String,
