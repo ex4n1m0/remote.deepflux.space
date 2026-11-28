@@ -322,29 +322,34 @@ impl ShotSlot {
         }
     }
 
-    /// Decode thread: consume one pending request and publish the result
-    /// (or a failure marker — the generation still bumps so a waiter
-    /// unblocks with the previous/absent shot).
+    /// Decode thread: consume one pending request and publish the result.
+    /// A failed capture empties the slot — a shot from an earlier request
+    /// is never handed out as this one's.
     pub fn publish(&self, result: Result<ShotMeta, String>) {
         let mut slot = self.slot.lock().expect("shot slot");
-        if let Ok(meta) = result {
-            *slot = Some(meta);
-        }
+        *slot = result.ok();
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.cond.notify_all();
     }
 
-    /// Caller: request one fresh shot and wait ≤ `timeout`.
+    /// Caller: request one fresh shot and wait ≤ `timeout`. `None` when no
+    /// shot was published for this request in time — never an earlier
+    /// request's. Until 2026-11-29 a timeout or a failed capture handed back
+    /// the previous picture as fresh: against a machine that shares without
+    /// video, that was the last machine's screen, and a click used its
+    /// coordinates on the new one.
     pub fn capture(&self, timeout: Duration) -> Option<ShotMeta> {
-        self.pending.store(true, Ordering::Release);
         let start = self.generation.load(Ordering::Acquire);
-        let slot = self.slot.lock().expect("shot slot");
+        self.pending.store(true, Ordering::Release);
         let (slot, _) = self
             .cond
-            .wait_timeout_while(slot, timeout, |_| {
+            .wait_timeout_while(self.slot.lock().expect("shot slot"), timeout, |_| {
                 self.generation.load(Ordering::Acquire) == start
             })
             .expect("shot condvar");
+        if self.generation.load(Ordering::Acquire) == start {
+            return None;
+        }
         slot.clone()
     }
 
@@ -1430,6 +1435,11 @@ impl Engine {
         let _ = self.events.try_send(event);
     }
 
+    /// [`emit`] for what must not be lost: says whether the event was taken.
+    fn try_emit(&self, event: EngineEvent) -> bool {
+        self.events.try_send(event).is_ok()
+    }
+
     fn info(&self, message: impl Into<String>) {
         self.emit(EngineEvent::Info {
             message: message.into(),
@@ -1712,26 +1722,39 @@ impl Engine {
     }
 
     /// The viewer window could not be made — not "closed by the user".
-    /// Said once; the session goes on without the picture, since decoding,
-    /// screenshots and chat never needed the window. Until 2026-11-28 this
-    /// counted as a closed window and ended the session at once, so a
-    /// machine whose viewer cannot be created (laptop 2 of the test fleet)
-    /// could never hold a session it started.
+    /// Raised once, as an error (it stays on the panel until dismissed);
+    /// the session goes on without the picture, since decoding, screenshots
+    /// and chat never needed the window. Until 2026-11-28 this counted as a
+    /// closed window and ended the session at once, so a machine whose
+    /// viewer cannot be created (laptop 2 of the test fleet) could never
+    /// hold a session it started.
     fn note_viewer_failure(&mut self) {
-        let Some(pipeline) = self.controller_pipeline.as_ref() else {
+        let taken = self.controller_pipeline.as_ref().map(|pipeline| {
+            pipeline
+                .viewer_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+        });
+        let Some(Some(err)) = taken else {
             return;
         };
-        let err = pipeline
-            .viewer_error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(err) = err {
-            self.info(format!(
-                "this machine cannot open the remote screen window ({err}) — the session \
-                 continues without the picture: the assistant and screenshots still work, and \
-                 disconnect ends it"
-            ));
+        let raised = self.try_emit(EngineEvent::Error {
+            code: "viewer_failed".to_owned(),
+            message: format!(
+                "This computer could not open the remote screen window ({err}). The session \
+                 continues without the picture: chat and screenshots still work, and no input \
+                 is sent from here. Stop the session to end it."
+            ),
+            hint: None,
+        });
+        if !raised && let Some(pipeline) = self.controller_pipeline.as_ref() {
+            // The event queue was full: keep it for the next pass — "said
+            // once" must not become "said never".
+            *pipeline
+                .viewer_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(err);
         }
     }
 
@@ -2448,8 +2471,17 @@ impl Engine {
         // Control follows the screen (user rule, 0.11.2): while an agent
         // session runs chat-only (`viewer_suppressed`), input is refused —
         // the pipeline check below already implies it, but the rule is
-        // deliberate and stays legible here.
+        // deliberate and stays legible here. The same for a session whose
+        // viewer window could not be made on this machine: no screen is
+        // shown, so nothing is sent.
         if self.viewer_suppressed || self.controller_pipeline.is_none() {
+            return;
+        }
+        if self.viewer_failed() {
+            self.info(
+                "no input sent: this computer shows no remote screen — control follows the \
+                 screen",
+            );
             return;
         }
         if batch.len() > MAX_AGENT_BATCH {
@@ -3397,6 +3429,49 @@ mod tests {
         assert_eq!(without_video.monitors, with_video.monitors);
         assert_eq!(without_video.features, with_video.features);
         assert_ne!(without_video.features.0 & FeatureFlags::PAIRING_REMEMBER, 0);
+    }
+
+    /// A screenshot as the decode thread would publish it, told apart by width.
+    fn shot(width: u32) -> node_runtime::screenshot::ShotMeta {
+        node_runtime::screenshot::ShotMeta {
+            width,
+            height: width,
+            frame_width: width * 2,
+            frame_height: width * 2,
+            jpeg: vec![1, 2, 3],
+        }
+    }
+
+    #[test]
+    fn a_screenshot_request_gets_its_own_shot_or_nothing() {
+        let slot = ShotSlot::new();
+        // Nothing published for this request in time: no shot.
+        assert!(slot.capture(Duration::from_millis(20)).is_none());
+        assert!(slot.take_pending(), "the request was noted");
+        slot.publish(Ok(shot(10)));
+        // A new request with nothing arriving does not get the earlier picture.
+        assert!(slot.capture(Duration::from_millis(20)).is_none());
+        assert!(slot.take_pending());
+        // Nor the remains of a failed capture.
+        slot.publish(Err("capture failed".to_owned()));
+        assert!(slot.capture(Duration::from_millis(20)).is_none());
+        // The decode thread answers while the request waits.
+        let slot = Arc::new(ShotSlot::new());
+        let answer = Arc::clone(&slot);
+        let publisher = std::thread::spawn(move || {
+            while !answer.take_pending() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            answer.publish(Ok(shot(7)));
+        });
+        assert_eq!(
+            slot.capture(Duration::from_secs(5)).map(|meta| meta.width),
+            Some(7)
+        );
+        publisher.join().expect("publisher");
+        // Asked again with nothing arriving: the picture already in the slot
+        // is NOT handed back (2026-11-29: it was, as fresh).
+        assert!(slot.capture(Duration::from_millis(20)).is_none());
     }
 
     #[test]

@@ -2261,20 +2261,50 @@ pub(crate) fn screenshot_failure(app: &AppHandle, otherwise: &str) -> String {
         .peer_video
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let connected = services
+    let session = services
         .engine
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .as_ref()
-        .is_some_and(|handle| handle.status().controller_state == "Connected");
-    if connected && peer_video == Some(false) {
+        .map(|handle| {
+            let status = handle.status();
+            (status.controller_state, status.viewer_suppressed)
+        });
+    let session = session
+        .as_ref()
+        .map(|(state, chat_only)| (state.as_str(), *chat_only));
+    screenshot_failure_text(session, peer_video, otherwise)
+}
+
+/// Pure core of [`screenshot_failure`]. `session` is the controller state
+/// and whether THIS side asked for no video, when there is an engine.
+fn screenshot_failure_text(
+    session: Option<(&str, bool)>,
+    peer_video: Option<bool>,
+    otherwise: &str,
+) -> String {
+    let general = || {
+        if otherwise.is_empty() {
+            "no screenshot: no live session, decode stalled, or timeout".to_owned()
+        } else {
+            format!("no screenshot: no live session, decode stalled, or timeout ({otherwise})")
+        }
+    };
+    let Some((state, chat_only)) = session else {
+        return general();
+    };
+    if state != "Connected" {
+        general()
+    } else if chat_only {
+        "no screenshot: this agent session asked for no video (it is chat-only), so no picture \
+         arrives to capture"
+            .to_owned()
+    } else if peer_video == Some(false) {
         "no screenshot: the other machine shares WITHOUT video (no encoder of its own starts), \
          so there is no picture to capture — its assistant still acts there, and chat works"
             .to_owned()
-    } else if otherwise.is_empty() {
-        "no screenshot: no live session, decode stalled, or timeout".to_owned()
     } else {
-        format!("no screenshot: no live session, decode stalled, or timeout ({otherwise})")
+        general()
     }
 }
 
@@ -3664,6 +3694,37 @@ mod tests {
             winget_upgrade_args(Some("X.Y"), false)[..4],
             ["upgrade", "--id", "X.Y", "--exact"]
         );
+    }
+
+    #[test]
+    fn the_screenshot_failure_says_what_is_actually_wrong() {
+        let general =
+            "no screenshot: no live session, decode stalled, or timeout (the reader's hint)";
+        // No session, or one that is not up: the general case, with the reader's hint.
+        assert_eq!(
+            screenshot_failure_text(None, Some(false), "(the reader's hint)"),
+            general
+        );
+        assert_eq!(
+            screenshot_failure_text(
+                Some(("Requesting", false)),
+                Some(false),
+                "(the reader's hint)"
+            ),
+            general
+        );
+        // An agent session that asked for no video.
+        let chat_only = screenshot_failure_text(Some(("Connected", true)), None, "x");
+        assert!(chat_only.contains("chat-only"), "{chat_only}");
+        // The other machine shares without video (laptop 2 of the test fleet).
+        let no_video = screenshot_failure_text(Some(("Connected", false)), Some(false), "x");
+        assert!(no_video.contains("shares WITHOUT video"), "{no_video}");
+        assert!(!no_video.contains("no live session"), "{no_video}");
+        // Up, video expected, nothing decoded: the general case again.
+        assert!(
+            screenshot_failure_text(Some(("Connected", false)), Some(true), "").contains("timeout")
+        );
+        assert!(screenshot_failure_text(Some(("Connected", false)), None, "").contains("timeout"));
     }
 
     #[test]

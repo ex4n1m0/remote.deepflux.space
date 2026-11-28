@@ -120,6 +120,7 @@ pub(crate) fn start_engine(app: &AppHandle) -> CmdResult<EngineStatusDto> {
                 // Its sessions died with it: no machine stays "in session"
                 // here (ADR-017 — it would never be reported gone).
                 services.presence.sessions_ended();
+                forget_peer_video(app);
                 Some(replay)
             }
             None => None,
@@ -222,6 +223,15 @@ pub(crate) fn start_engine(app: &AppHandle) -> CmdResult<EngineStatusDto> {
         );
     }
     Ok(status)
+}
+
+/// Nothing is known about whether the session's machine sends a picture —
+/// at session start, at session end, and when the engine is replaced.
+fn forget_peer_video(app: &AppHandle) {
+    *app.state::<AppServices>()
+        .peer_video
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
 /// Map one engine event onto a Tauri event. Returns false when the engine
@@ -494,6 +504,9 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             peer_name,
             we_are_controller,
         } => {
+            // A new session: whether its machine sends a picture is not
+            // known until its capabilities arrive.
+            forget_peer_video(app);
             // RD-023 + ADR-006 amendment (2026-10-28): offer pairing only
             // when THIS machine is the controller of the session. The owed
             // flag was set by our own connect for this peer (the window's,
@@ -556,6 +569,7 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                 trust.prompt = None;
                 trust.prompt_account = None;
             }
+            forget_peer_video(app);
             emit(
                 events::SESSION_ENDED,
                 Some(
@@ -596,11 +610,20 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
         EngineEvent::PeerCaps { monitors, video } => {
             // Whether the other machine sends a picture at all — it may share
             // without video. Kept for the screenshot tools, which say so
-            // instead of "no live session" when no frame ever arrives.
-            *app.state::<AppServices>()
+            // instead of "no live session" when no frame ever arrives. Only
+            // a session this machine CONTROLS says that: when this machine is
+            // the host, the "peer" is the controller, which sends no picture.
+            let services = app.state::<AppServices>();
+            let we_control = services
+                .engine
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .is_some_and(|handle| handle.status().controller_state == "Connected");
+            *services
                 .peer_video
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(video);
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = we_control.then_some(video);
             emit(
                 events::CAPS,
                 Some(serde_json::json!({ "origin": "peer", "monitors": monitors, "video": video })),

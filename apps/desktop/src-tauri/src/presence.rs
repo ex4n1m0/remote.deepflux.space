@@ -485,38 +485,66 @@ fn bind_listener() -> std::io::Result<UdpSocket> {
 }
 
 /// The Windows firewall rule the listener needs, by name, so it is found
-/// before it is added again.
+/// before it is made again.
 const FIREWALL_RULE: &str = "DeepMulti-Presence-In-UDP";
 /// CREATE_NO_WINDOW — the check must not flash a console.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// How long the check may take: a hung one must not keep the listener
+/// from its port — or this machine from announcing itself.
+const FIREWALL_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The PowerShell that makes sure the rule exists: inbound UDP on the
-/// presence port, this program only, the local network only, on every
-/// network profile (home networks usually count as "Public", and the
-/// listener is sealed and never answers). Locale-independent cmdlets; it
-/// prints `present`, `added`, or fails with the error.
+/// The PowerShell that makes sure the rule is right for this program:
+/// inbound UDP on the presence port, this program only, the local network
+/// only, on every network profile (home networks usually count as
+/// "Public", and the listener is sealed and never answers). A rule of that
+/// name that points at another program, or is disabled, is corrected; a
+/// BLOCK rule on this program is reported, since it wins. Locale-independent
+/// cmdlets, loaded from PowerShell's own folder; the script prints
+/// `present`, `added`, or what is in the way, and fails with the error.
 fn firewall_rule_script(exe: &str) -> String {
     // A single quote inside a PowerShell single-quoted string is doubled.
     let exe = exe.replace('\'', "''");
     format!(
         "$ErrorActionPreference = 'Stop'; \
-         if (Get-NetFirewallRule -Name '{FIREWALL_RULE}' -ErrorAction SilentlyContinue) {{ \
+         Import-Module (Join-Path $PSHOME 'Modules\\NetSecurity'); \
+         $exe = '{exe}'; \
+         $rule = Get-NetFirewallRule -Name '{FIREWALL_RULE}' -ErrorAction SilentlyContinue; \
+         if ($rule) {{ \
+         if ([string](($rule | Get-NetFirewallApplicationFilter).Program) -ine $exe) {{ \
+         Set-NetFirewallRule -Name '{FIREWALL_RULE}' -Program $exe }}; \
+         if ([string]$rule.Enabled -ne 'True') {{ \
+         Set-NetFirewallRule -Name '{FIREWALL_RULE}' -Enabled True }}; \
          'present' }} else {{ \
          New-NetFirewallRule -Name '{FIREWALL_RULE}' -DisplayName 'DeepMulti - machine presence' \
          -Direction Inbound -Action Allow -Enabled True -Profile Any -Protocol UDP \
-         -LocalPort {PRESENCE_PORT} -Program '{exe}' -RemoteAddress LocalSubnet | Out-Null; \
-         'added' }}"
+         -LocalPort {PRESENCE_PORT} -Program $exe -RemoteAddress LocalSubnet | Out-Null; \
+         $block = @(Get-NetFirewallRule -Direction Inbound -Action Block -Enabled True \
+         -ErrorAction SilentlyContinue | Where-Object {{ \
+         [string](($_ | Get-NetFirewallApplicationFilter).Program) -ieq $exe }} \
+         | ForEach-Object {{ $_.Name }}); \
+         if ($block.Count -gt 0) {{ \
+         'added; a BLOCK rule for this program is in place: ' + ($block -join ', ') }} \
+         else {{ 'added' }} }}"
     )
 }
 
 /// Let this machine HEAR the fleet when it can. With administrator rights
-/// the rule is made here, once, before the port is bound — so Windows never
+/// the rule is seen to here, before the port is bound — so Windows never
 /// has to ask. Without them nothing is done: Windows asks the user itself
-/// the first time the port is listened on, and nothing here may fail the
-/// app — the outcome goes to the error output. PowerShell is the copy under
-/// SystemRoot, never whatever a search path offers; the command travels
-/// encoded, so no quoting can be read two ways.
-fn allow_through_firewall() {
+/// the first time the port is listened on. Nothing here may fail the app:
+/// the outcome goes to the error output and to `updates.log` (an installed
+/// app has no error output). PowerShell is the copy under SystemRoot,
+/// never whatever a search path offers, with the module path of this
+/// process dropped; the command travels encoded, so no quoting can be read
+/// two ways; and the wait for it is bounded.
+fn allow_through_firewall(app: &AppHandle) {
+    let note = |line: String| {
+        eprintln!("[presence] firewall rule {FIREWALL_RULE}: {line}");
+        crate::updater::log_update(
+            app,
+            &format!("presence firewall rule {FIREWALL_RULE}: {line}"),
+        );
+    };
     if !crate::elevate::is_elevated() {
         return;
     }
@@ -535,23 +563,60 @@ fn allow_through_firewall() {
         .collect();
     let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
     use std::os::windows::process::CommandExt;
-    let run = std::process::Command::new(powershell)
+    let mut child = match std::process::Command::new(powershell)
         .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+        .env_remove("PSModulePath")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    match run {
-        Ok(output) if output.status.success() => eprintln!(
-            "[presence] firewall rule {FIREWALL_RULE}: {}",
-            String::from_utf8_lossy(&output.stdout).trim()
-        ),
-        Ok(output) => eprintln!(
-            "[presence] firewall rule {FIREWALL_RULE} not made: {}",
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            note(format!("not checked: {err}"));
+            return;
+        }
+    };
+    let deadline = Instant::now() + FIREWALL_CHECK_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Err(err) => {
+                note(format!("not checked: {err}"));
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    };
+    let Some(status) = status else {
+        note(format!(
+            "the check did not finish in {} s; going on without it",
+            FIREWALL_CHECK_TIMEOUT.as_secs()
+        ));
+        return;
+    };
+    match child.wait_with_output() {
+        Ok(output) if status.success() => {
+            note(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+        }
+        Ok(output) => note(format!(
+            "not made: {}",
             String::from_utf8_lossy(&output.stderr)
                 .lines()
                 .next()
                 .unwrap_or("no detail")
-        ),
-        Err(err) => eprintln!("[presence] firewall rule {FIREWALL_RULE} not checked: {err}"),
+        )),
+        Err(err) => note(format!("not read: {err}")),
     }
 }
 
@@ -563,7 +628,7 @@ pub fn spawn(app: AppHandle) {
     if let Err(err) = std::thread::Builder::new()
         .name("presence".into())
         .spawn(move || {
-            allow_through_firewall();
+            allow_through_firewall(&app);
             match bind_listener() {
                 Ok(socket) => run(app, socket),
                 Err(err) => eprintln!("[presence] not started, UDP port {PRESENCE_PORT}: {err}"),
@@ -818,18 +883,30 @@ mod tests {
     }
 
     #[test]
-    fn the_firewall_rule_is_narrow_and_made_once() {
+    fn the_firewall_rule_is_narrow_and_right_for_this_program() {
         let script = firewall_rule_script(r"C:\Users\O'Brien\DeepMulti\DeepMulti.exe");
         assert!(
             script.starts_with(
-                "$ErrorActionPreference = 'Stop'; if (Get-NetFirewallRule -Name \
-                              'DeepMulti-Presence-In-UDP'"
+                "$ErrorActionPreference = 'Stop'; \
+                 Import-Module (Join-Path $PSHOME 'Modules\\NetSecurity'); "
             ),
-            "looked up by name first: {script}"
+            "from PowerShell's own folder: {script}"
         );
+        assert!(
+            script.contains("Get-NetFirewallRule -Name 'DeepMulti-Presence-In-UDP'"),
+            "found by name before anything is made: {script}"
+        );
+        assert!(script.contains("$exe = 'C:\\Users\\O''Brien\\DeepMulti\\DeepMulti.exe';"));
         assert!(script.contains("-Protocol UDP -LocalPort 48537 "));
         assert!(script.contains("-RemoteAddress LocalSubnet"));
-        assert!(script.contains("-Program 'C:\\Users\\O''Brien\\DeepMulti\\DeepMulti.exe'"));
+        assert!(
+            script.contains("Get-NetFirewallApplicationFilter).Program) -ine $exe"),
+            "a rule of that name for another program is corrected"
+        );
+        assert!(
+            script.contains("-Action Block -Enabled True"),
+            "a block rule on this program is reported"
+        );
         assert!(
             !script.contains("O'Brien"),
             "an apostrophe in the path is doubled, never left to close the string"

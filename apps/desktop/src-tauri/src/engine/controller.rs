@@ -79,6 +79,33 @@ pub struct ControllerPipeline {
     pub cursor_slot: Arc<LatestSlot<CursorMessage>>,
 }
 
+/// Marks the viewer as failed if the present thread ends without ever
+/// having made a window — a failed creation, or a panic in it or before it.
+/// Otherwise neither flag is set, nothing is said, and the panel keeps
+/// "opening the viewer window…" for the rest of the session.
+struct FailIfNoWindow {
+    /// Non-zero once the window exists.
+    hwnd: Arc<AtomicU64>,
+    counters: Arc<ControllerPipeCounters>,
+    error: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl Drop for FailIfNoWindow {
+    fn drop(&mut self) {
+        if self.hwnd.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        self.counters.window_failed.store(true, Ordering::Release);
+        let mut error = self
+            .error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if error.is_none() {
+            *error = Some("the present thread ended before a window existed".to_owned());
+        }
+    }
+}
+
 impl ControllerPipeline {
     /// `make_sink` produces one `PerfSink` per bounded queue;
     /// `present_sink` goes to the present thread (FrameTiming records).
@@ -266,6 +293,13 @@ impl ControllerPipeline {
                 std::thread::Builder::new()
                     .name("present".into())
                     .spawn(move || {
+                        // First in, last out: it runs when the thread ends,
+                        // a panic included.
+                        let _fail_if_no_window = FailIfNoWindow {
+                            hwnd: Arc::clone(&viewer_hwnd),
+                            counters: Arc::clone(&counters),
+                            error: Arc::clone(&viewer_error),
+                        };
                         frame_surface::attach_thread_to_input_desktop().expect("input desktop");
                         let mut viewer = match ViewerWindow::create(
                             &device,

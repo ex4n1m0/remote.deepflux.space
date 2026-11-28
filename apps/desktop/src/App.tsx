@@ -390,6 +390,7 @@ export default function App() {
                 "fit"
               }
               viewerCreated={ui.viewer.created}
+              viewerFailed={ui.viewerFailed}
               agentSession={ui.viewerSuppressed}
               agentOrigin={ui.sessionAgent}
               onCancel={() => engine.run(() => api.cancelConnect())}

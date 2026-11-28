@@ -180,7 +180,26 @@ laptop 2 was the CONTROLLER, its viewer window could not be created, and
 the engine counted that as "the user closed the window" and disconnected
 at once — so a machine that cannot open the viewer could never hold a
 session it started. A window that cannot be made is no longer a closed
-window: the session goes on without the picture (decoding, screenshots
-and chat never needed it), the engine says so once with the reason, and
-`screenshot` against a machine that shares without video says that
-instead of "no live session".
+window:
+
+- the session goes on without the picture — decoding, screenshots and
+  chat never needed the window;
+- it is raised once, as an error that stays until it is dismissed, with
+  the reason; the panel says so where it used to say "Opening the viewer
+  window…" until the session ends;
+- no input is sent from such a machine: control follows the screen (the
+  0.11.2 rule), and no screen is shown;
+- `screenshot` against a machine that shares without video says that
+  instead of "no live session" (the other machine's capabilities now say
+  whether it sends a picture), and so does a chat-only agent session.
+
+Validated live (2026-11-29, kit build 076c01a): laptop 2 as controller
+held a session to laptop 1 for its whole length and took a 1600x900
+screenshot over it.
+
+A second bug surfaced in the review of that fix: the screenshot slot
+handed back the PREVIOUS capture when no new frame arrived — on a timeout
+or a failed capture. Against a machine that shares without video, after a
+session with one that has video, that was the last machine's picture,
+returned as fresh, and a click used its coordinates on the new machine.
+A request now gets its own shot or nothing (`ShotSlot::capture`, tested).

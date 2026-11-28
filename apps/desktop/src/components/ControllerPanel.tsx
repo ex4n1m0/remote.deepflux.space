@@ -28,6 +28,7 @@ export function SessionCard({
   quality,
   scale,
   viewerCreated,
+  viewerFailed = false,
   agentSession,
   agentOrigin,
   onCancel,
@@ -47,6 +48,8 @@ export function SessionCard({
   quality: string;
   scale: string;
   viewerCreated: boolean;
+  /** The window could not be made on this computer: the session runs without the picture. */
+  viewerFailed?: boolean;
   /** Agent session: connected chat-only (no viewer attached right
    * now) — render the agent card instead of the visual controls. */
   agentSession: boolean;
@@ -113,7 +116,9 @@ export function SessionCard({
           <p className="muted">
             {viewerCreated
               ? "Click the viewer window to control it. F11 toggles fullscreen."
-              : "Opening the viewer window…"}
+              : viewerFailed
+                ? "This computer could not open the remote screen window, so the session runs without the picture. Chat and screenshots still work — stop the session to end it."
+                : "Opening the viewer window…"}
           </p>
           <div className="controls-grid">
             <fieldset>
