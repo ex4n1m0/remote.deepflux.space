@@ -66,6 +66,16 @@ know:
   leaves the kit's intent armed; nothing is recorded until a session that
   does owe one.
 
+Later the same day (the review of the review, with the feature branch the
+kit is built on): the engine normalizes a request's device code when the
+request arrives and the pairing lookup compares codes as one spelling, so
+a claimed upper-case spelling of a trusted machine's code no longer reads
+as a stranger's at the lookup — until then such a request could, on a kit
+host, replace the trusted machine's secret even with `remember: !paired`
+whenever a standing intent existed. And a pairing completed the other way
+round (this machine connected out and was acked) consumes its standing
+intent now (ADR-006, second addendum).
+
 Under the same cfg the kit differs from an ordinary build in three more
 ways, so a test run stays bounded and recognizable:
 
