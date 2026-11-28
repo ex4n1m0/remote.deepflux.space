@@ -453,7 +453,9 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
         } => {
             // RD-023 + ADR-006 amendment (2026-10-28): offer pairing only
             // when THIS machine is the controller of the session. The owed
-            // flag was set by our own connect command for this peer; a
+            // flag was set by our own connect for this peer (the window's,
+            // the assistant's `connect` tool, or the `--mcp` bridge — all
+            // through `chat::owe_pair_offer`); a
             // host-side establish (we're being controlled) has none — the
             // host must never mint/offer pairings toward its controller
             // (spurious offers cross-wired the two sides' secrets and
@@ -886,12 +888,9 @@ pub fn connect(app: AppHandle, args: ConnectArgs) -> CmdResult<()> {
     };
     // ADR-006 amendment (2026-10-28): this connect owes the session an
     // outbound pairing offer — consumed at establishment to send it from
-    // the CONTROLLER side only (see SessionEstablished).
-    {
-        let services = app.state::<AppServices>();
-        services.trust.lock().expect("trust state").owed_pair_offer =
-            Some(crate::store::normalize_machine_code(&code));
-    }
+    // the CONTROLLER side only (see SessionEstablished). The assistant's
+    // `connect` tool and the `--mcp` bridge owe it through the same call.
+    crate::chat::owe_pair_offer(&app, &code);
     with_engine(&app, |handle| {
         handle.send(EngineCmd::Connect {
             code,

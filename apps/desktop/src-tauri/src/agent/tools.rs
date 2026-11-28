@@ -874,6 +874,10 @@ pub fn execute(
             // pairing proof (silent paired accept must prove the secret).
             let pairing_secret = crate::chat::pairing_for(app, &code)
                 .map(|p| crate::chat::PairingSecret(p.secret_hex));
+            // Like the window's connect (ADR-006 addendum 2026-11-28): a
+            // session the assistant starts owes the pairing offer too, or
+            // an "Always allow" on the other machine never completes.
+            crate::chat::owe_pair_offer(app, &code);
             match crate::commands::start_engine(app).and_then(|_| {
                 with_engine(app, |handle| {
                     handle

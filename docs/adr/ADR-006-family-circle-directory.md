@@ -300,3 +300,24 @@ No wire changes (`pairings.json` is a client-side file; the signaling
 and binary surfaces are untouched — no version bumps). No UI changes:
 the dialog's copy ("Always allow remembers this machine") becomes
 simply true.
+
+## Addendum — a session the assistant starts owes the pairing offer too (2026-11-28)
+
+Found while making the test fleet list itself (owner request: every
+machine should see all machines that are currently sharing; the account
+directory is deferred). Only the window's connect command marked the
+outbound offer it owes (`TrustState::owed_pair_offer`). The assistant's
+`connect` tool and the `--mcp` bridge sent `EngineCmd::Connect` directly,
+so a session they started never offered a pairing — and a pairing is only
+recorded when the controller's `PairOffer` lands on a host that chose to
+remember. An assistant-driven session therefore never completed a
+pairing, even when the human on the other machine clicked "Always allow
+this machine" (their intent stayed armed for a later window-started
+session), and no such machine ever appeared in a list.
+
+Now every connect path calls `chat::owe_pair_offer` (the window's
+command, the assistant's tool, the bridge): the same flag, consumed under
+the same condition (this machine is the controller of the established
+session, for that peer). Nothing else moves — the host still answers an
+offer only with a human "Always allow" or a standing intent, and the
+host side of a session never offers.

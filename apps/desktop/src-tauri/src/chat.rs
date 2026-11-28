@@ -1529,6 +1529,21 @@ pub fn auto_accept_account(app: &AppHandle) -> bool {
         .is_ok()
 }
 
+/// A connect this machine starts owes the session an outbound pairing
+/// offer: [`offer_pairing_if_new`] consumes it when that session
+/// establishes (controller side only) and sends our offer — which the
+/// host answers only if it chose to remember us. Every connect path sets
+/// it: the window's connect command, the assistant's `connect` tool and
+/// the `--mcp` bridge. Until 2026-11-28 only the window's did, so a
+/// session the assistant started never completed a pairing, even when
+/// the human on the other machine clicked "Always allow this machine"
+/// (their intent stayed armed for a later window-started session).
+pub fn owe_pair_offer(app: &AppHandle, code: &str) {
+    let services = app.state::<crate::commands::AppServices>();
+    services.trust.lock().expect("trust state").owed_pair_offer =
+        Some(crate::store::normalize_machine_code(code));
+}
+
 /// Controller side of auto-pairing: after `SessionEstablished`, offer
 /// pairing to the host if we have none (or a pending one) with it.
 pub fn offer_pairing_if_new(app: &AppHandle, host_device_id: &str) {

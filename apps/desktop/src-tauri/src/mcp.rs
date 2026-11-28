@@ -274,6 +274,10 @@ impl AgentBridge {
         // pairing proof (silent paired accept must prove the secret).
         let pairing_secret = crate::chat::pairing_for(&self.app, &device_code)
             .map(|p| crate::chat::PairingSecret(p.secret_hex));
+        // Like the window's connect (ADR-006 addendum 2026-11-28): a session
+        // the bridge starts owes the pairing offer, so an "Always allow" on
+        // the host completes the pairing as it would for a window-started one.
+        crate::chat::owe_pair_offer(&self.app, &device_code);
         match self.with_engine(|handle| {
             handle.send(engine::EngineCmd::Connect {
                 code: device_code,
