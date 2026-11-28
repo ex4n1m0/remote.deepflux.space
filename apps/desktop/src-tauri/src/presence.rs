@@ -682,11 +682,13 @@ mod tests {
         presence.note("a", &not_sharing, 6_000, address(1));
         assert_eq!(presence.sharing("a", 6_000), Some(false));
 
-        assert!(presence.expire(5_000 + ONLINE_FOR_MS - 1).is_empty());
-        assert_eq!(presence.expire(5_000 + ONLINE_FOR_MS), vec!["a".to_owned()]);
-        assert!(!presence.is_online("a", 6_000));
+        // The last beacon was at 6_000: the online time counts from there.
+        let gone = 6_000 + ONLINE_FOR_MS;
+        assert!(presence.expire(gone - 1).is_empty());
+        assert_eq!(presence.expire(gone), vec!["a".to_owned()]);
+        assert!(!presence.is_online("a", gone));
         assert_eq!(
-            presence.address_of("a", 6_000),
+            presence.address_of("a", gone),
             None,
             "a stale address is not kept"
         );
