@@ -1700,7 +1700,7 @@ pub fn execute(
                 .unwrap_or(false);
             // Addressed to an assistant: text that looks like a machine's
             // own refusal would be shown there without waking one.
-            if to_agent && crate::chat::imitates_a_refusal(&text) {
+            if to_agent && crate::chat::imitates_a_refusal(text) {
                 return ToolOutput::text(format!(
                     "chat_send refused: {}",
                     crate::chat::REFUSAL_LOOKALIKE
