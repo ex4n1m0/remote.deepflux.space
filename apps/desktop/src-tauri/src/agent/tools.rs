@@ -3702,14 +3702,14 @@ mod tests {
             "no screenshot: no live session, decode stalled, or timeout (the reader's hint)";
         // No session, or one that is not up: the general case, with the reader's hint.
         assert_eq!(
-            screenshot_failure_text(None, Some(false), "(the reader's hint)"),
+            screenshot_failure_text(None, Some(false), "the reader's hint"),
             general
         );
         assert_eq!(
             screenshot_failure_text(
                 Some(("Requesting", false)),
                 Some(false),
-                "(the reader's hint)"
+                "the reader's hint"
             ),
             general
         );
