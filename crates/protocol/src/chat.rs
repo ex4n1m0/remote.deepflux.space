@@ -149,7 +149,6 @@ mod tests {
             ts_ms: 1_750_000_000_000,
             agent: false,
             fleet_call_id: None,
-            reply: false,
         };
         let json = serde_json::to_string(&env).expect("serialize");
         let expected = format!(
@@ -193,7 +192,6 @@ mod tests {
             ts_ms: 1_750_000_000_000,
             agent: true,
             fleet_call_id: Some("fleet-1".to_owned()),
-            reply: false,
         };
         let json = serde_json::to_string(&env).expect("serialize");
         assert!(json.contains("\"agent\":true"));
