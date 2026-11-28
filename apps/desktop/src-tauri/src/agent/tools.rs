@@ -955,28 +955,34 @@ pub fn execute(
                 }
             }
         }
-        "screenshot" => match with_engine(app, |handle| {
-            handle
-                .capture_screenshot(Duration::from_secs(5))
-                .ok_or_else(|| {
-                    "no screenshot: no live session, decode stalled, or timeout (screenshot shows \
-                     the OTHER machine in a live session — for THIS machine's own screen use \
-                     local_screenshot)"
-                        .to_owned()
-                })
-        }) {
-            Ok(meta) => {
-                shots.remote = Some((meta.width, meta.height));
-                ToolOutput {
-                    text: format!(
-                        "screenshot {}x{} px (frame {}x{}); click x,y use these pixel coordinates",
-                        meta.width, meta.height, meta.frame_width, meta.frame_height
-                    ),
-                    image_b64: Some(base64_encode(&meta.jpeg)),
+        "screenshot" => {
+            // The failure text is built outside `with_engine`: it reads the
+            // engine, and the engine lock is not re-entrant.
+            let shot = with_engine(app, |handle| {
+                Ok(handle.capture_screenshot(Duration::from_secs(5)))
+            });
+            match shot {
+                Ok(Some(meta)) => {
+                    shots.remote = Some((meta.width, meta.height));
+                    ToolOutput {
+                        text: format!(
+                            "screenshot {}x{} px (frame {}x{}); click x,y use these pixel coordinates",
+                            meta.width, meta.height, meta.frame_width, meta.frame_height
+                        ),
+                        image_b64: Some(base64_encode(&meta.jpeg)),
+                    }
                 }
+                Ok(None) => ToolOutput::text(format!(
+                    "screenshot failed: {}",
+                    screenshot_failure(
+                        app,
+                        "screenshot shows the OTHER machine in a live session — for THIS \
+                         machine's own screen use local_screenshot",
+                    )
+                )),
+                Err(e) => ToolOutput::text(format!("screenshot failed: {e}")),
             }
-            Err(e) => ToolOutput::text(format!("screenshot failed: {e}")),
-        },
+        }
         "click" => {
             let Some((shot_w, shot_h)) = shots.remote else {
                 return ToolOutput::text("no screenshot yet — call screenshot first");
@@ -2241,6 +2247,35 @@ fn with_engine<T>(
         .as_ref()
         .ok_or_else(|| "engine failed to start".to_owned())
         .and_then(f)
+}
+
+/// Why no screenshot could be taken, in terms the reader can act on. When
+/// the other machine shares without video (no encoder of its own starts),
+/// no frame ever arrives: "no live session" would send the reader looking
+/// in the wrong place — an assistant concluded the session had dropped
+/// (2026-11-28, laptop 2 of the test fleet). `otherwise` completes the
+/// general case, for the tool's own reader.
+pub(crate) fn screenshot_failure(app: &AppHandle, otherwise: &str) -> String {
+    let services = app.state::<crate::AppServices>();
+    let peer_video = *services
+        .peer_video
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let connected = services
+        .engine
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .is_some_and(|handle| handle.status().controller_state == "Connected");
+    if connected && peer_video == Some(false) {
+        "no screenshot: the other machine shares WITHOUT video (no encoder of its own starts), \
+         so there is no picture to capture — its assistant still acts there, and chat works"
+            .to_owned()
+    } else if otherwise.is_empty() {
+        "no screenshot: no live session, decode stalled, or timeout".to_owned()
+    } else {
+        format!("no screenshot: no live session, decode stalled, or timeout ({otherwise})")
+    }
 }
 
 /// The trusted-machines list as an agent or the bridge reads it: one row

@@ -181,13 +181,11 @@ impl AgentBridge {
     }
 
     fn capture(&self) -> Result<LastShot, String> {
-        self.with_engine(|handle| {
-            let meta = handle
-                .capture_screenshot(Duration::from_secs(5))
-                .ok_or_else(|| {
-                    "no screenshot: no live session, decode stalled, or timeout".to_owned()
-                })?;
-            Ok(LastShot {
+        // The failure text is built outside `with_engine`: it reads the
+        // engine, and the engine lock is not re-entrant.
+        let shot = self.with_engine(|handle| Ok(handle.capture_screenshot(Duration::from_secs(5))));
+        match shot {
+            Ok(Some(meta)) => Ok(LastShot {
                 space: ShotSpace {
                     shot_w: meta.width,
                     shot_h: meta.height,
@@ -195,8 +193,11 @@ impl AgentBridge {
                     frame_h: meta.frame_height,
                 },
                 jpeg: meta.jpeg,
-            })
-        })
+            }),
+            // An empty completion: this tool's reader has no local screenshot to fall back to.
+            Ok(None) => Err(crate::agent::tools::screenshot_failure(&self.app, "")),
+            Err(e) => Err(e),
+        }
     }
 
     fn click(&self, x: f64, y: f64, button: Option<String>) -> Result<(), String> {

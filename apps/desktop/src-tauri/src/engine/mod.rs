@@ -434,6 +434,11 @@ pub enum EngineEvent {
     },
     PeerCaps {
         monitors: Vec<crate::ipc::MonitorDto>,
+        /// The other machine sends a picture. False when it shares without
+        /// video (no encoder of its own starts): the session works, but no
+        /// frame will ever be decoded — the screenshot tools say so instead
+        /// of "no live session".
+        video: bool,
     },
     Diagnostics {
         snapshot: DiagSnapshot,
@@ -1361,6 +1366,8 @@ fn run(
 
         // ---- viewer window closed (F50): pipeline counter → flag ----
         engine.propagate_viewer_closed();
+        // ---- viewer window could not be made: said once, session goes on ----
+        engine.note_viewer_failure();
 
         // ---- flags → pipelines / lifecycle ----
         engine.apply_flags();
@@ -1679,11 +1686,52 @@ impl Engine {
             );
             return;
         }
+        if self.viewer_failed() {
+            self.info(
+                "this machine could not open the remote screen window — the session continues \
+                 without the picture",
+            );
+            return;
+        }
         if self.viewer_suppressed {
             self.info("viewer attached — the remote screen window is opening");
             self.set_agent_video(false);
         } else {
             self.info("viewer already attached");
+        }
+    }
+
+    /// The viewer window could not be MADE on this machine (`note_viewer_failure`).
+    fn viewer_failed(&self) -> bool {
+        self.controller_pipeline.as_ref().is_some_and(|pipeline| {
+            pipeline
+                .counters
+                .window_failed
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
+    /// The viewer window could not be made — not "closed by the user".
+    /// Said once; the session goes on without the picture, since decoding,
+    /// screenshots and chat never needed the window. Until 2026-11-28 this
+    /// counted as a closed window and ended the session at once, so a
+    /// machine whose viewer cannot be created (laptop 2 of the test fleet)
+    /// could never hold a session it started.
+    fn note_viewer_failure(&mut self) {
+        let Some(pipeline) = self.controller_pipeline.as_ref() else {
+            return;
+        };
+        let err = pipeline
+            .viewer_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(err) = err {
+            self.info(format!(
+                "this machine cannot open the remote screen window ({err}) — the session \
+                 continues without the picture: the assistant and screenshots still work, and \
+                 disconnect ends it"
+            ));
         }
     }
 
@@ -2149,7 +2197,10 @@ impl Engine {
             })
             .collect::<Vec<_>>();
         self.observer.set_peer_monitors(monitors.clone());
-        self.emit(EngineEvent::PeerCaps { monitors });
+        self.emit(EngineEvent::PeerCaps {
+            monitors,
+            video: !caps.encoders.is_empty(),
+        });
         // Host side: the controller's video-suppression request rides the
         // same `Hello`/`HelloAck` (also re-sent mid-session to toggle).
         let video_off = caps.features.has(FeatureFlags::VIDEO_SUPPRESSED);
@@ -3104,7 +3155,11 @@ impl Engine {
                 let (cw, ch) = ctl.client();
                 let (sw, sh) = ctl.swapchain();
                 ViewerFacts {
-                    created: true,
+                    // A window that could not be made is not "created".
+                    created: !pipeline
+                        .counters
+                        .window_failed
+                        .load(std::sync::atomic::Ordering::Relaxed),
                     hwnd: pipeline
                         .viewer_hwnd
                         .load(std::sync::atomic::Ordering::Relaxed),

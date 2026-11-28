@@ -272,7 +272,10 @@ impl NodeObserver for EngineObserver {
                     .collect::<Vec<_>>();
                 self.shared.set_peer_monitors(monitors.clone());
                 self.flags.lock().expect("observer flags").peer_caps = Some(capabilities.clone());
-                self.emit(EngineEvent::PeerCaps { monitors });
+                self.emit(EngineEvent::PeerCaps {
+                    monitors,
+                    video: !capabilities.encoders.is_empty(),
+                });
             }
             (Channel::Control, WireMessage::KeyframeRequest) => {
                 self.flags.lock().expect("observer flags").force_keyframe = true;

@@ -484,16 +484,90 @@ fn bind_listener() -> std::io::Result<UdpSocket> {
     Err(last)
 }
 
+/// The Windows firewall rule the listener needs, by name, so it is found
+/// before it is added again.
+const FIREWALL_RULE: &str = "DeepMulti-Presence-In-UDP";
+/// CREATE_NO_WINDOW — the check must not flash a console.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// The PowerShell that makes sure the rule exists: inbound UDP on the
+/// presence port, this program only, the local network only, on every
+/// network profile (home networks usually count as "Public", and the
+/// listener is sealed and never answers). Locale-independent cmdlets; it
+/// prints `present`, `added`, or fails with the error.
+fn firewall_rule_script(exe: &str) -> String {
+    // A single quote inside a PowerShell single-quoted string is doubled.
+    let exe = exe.replace('\'', "''");
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         if (Get-NetFirewallRule -Name '{FIREWALL_RULE}' -ErrorAction SilentlyContinue) {{ \
+         'present' }} else {{ \
+         New-NetFirewallRule -Name '{FIREWALL_RULE}' -DisplayName 'DeepMulti - machine presence' \
+         -Direction Inbound -Action Allow -Enabled True -Profile Any -Protocol UDP \
+         -LocalPort {PRESENCE_PORT} -Program '{exe}' -RemoteAddress LocalSubnet | Out-Null; \
+         'added' }}"
+    )
+}
+
+/// Let this machine HEAR the fleet when it can. With administrator rights
+/// the rule is made here, once, before the port is bound — so Windows never
+/// has to ask. Without them nothing is done: Windows asks the user itself
+/// the first time the port is listened on, and nothing here may fail the
+/// app — the outcome goes to the error output. PowerShell is the copy under
+/// SystemRoot, never whatever a search path offers; the command travels
+/// encoded, so no quoting can be read two ways.
+fn allow_through_firewall() {
+    if !crate::elevate::is_elevated() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(exe) = exe.to_str() else {
+        return;
+    };
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+    let powershell = format!("{root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    use base64::Engine as _;
+    let utf16: Vec<u8> = firewall_rule_script(exe)
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    use std::os::windows::process::CommandExt;
+    let run = std::process::Command::new(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    match run {
+        Ok(output) if output.status.success() => eprintln!(
+            "[presence] firewall rule {FIREWALL_RULE}: {}",
+            String::from_utf8_lossy(&output.stdout).trim()
+        ),
+        Ok(output) => eprintln!(
+            "[presence] firewall rule {FIREWALL_RULE} not made: {}",
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .next()
+                .unwrap_or("no detail")
+        ),
+        Err(err) => eprintln!("[presence] firewall rule {FIREWALL_RULE} not checked: {err}"),
+    }
+}
+
 /// Start the presence thread. Silently does nothing when the port cannot be
 /// bound (another program holds it): presence is a convenience, never a
-/// reason to fail — nor to hold up the app's start, so the port is bound
-/// on the thread itself, not here on the main one.
+/// reason to fail — nor to hold up the app's start, so the firewall rule
+/// and the port are seen to on the thread itself, not here on the main one.
 pub fn spawn(app: AppHandle) {
     if let Err(err) = std::thread::Builder::new()
         .name("presence".into())
-        .spawn(move || match bind_listener() {
-            Ok(socket) => run(app, socket),
-            Err(err) => eprintln!("[presence] not started, UDP port {PRESENCE_PORT}: {err}"),
+        .spawn(move || {
+            allow_through_firewall();
+            match bind_listener() {
+                Ok(socket) => run(app, socket),
+                Err(err) => eprintln!("[presence] not started, UDP port {PRESENCE_PORT}: {err}"),
+            }
         })
     {
         eprintln!("[presence] thread not started: {err}");
@@ -741,5 +815,25 @@ mod tests {
         presence.session_started("d76d546373ad6467");
         presence.sessions_ended();
         assert!(!presence.in_session("d76d546373ad6467"));
+    }
+
+    #[test]
+    fn the_firewall_rule_is_narrow_and_made_once() {
+        let script = firewall_rule_script(r"C:\Users\O'Brien\DeepMulti\DeepMulti.exe");
+        assert!(
+            script.starts_with(
+                "$ErrorActionPreference = 'Stop'; if (Get-NetFirewallRule -Name \
+                              'DeepMulti-Presence-In-UDP'"
+            ),
+            "looked up by name first: {script}"
+        );
+        assert!(script.contains("-Protocol UDP -LocalPort 48537 "));
+        assert!(script.contains("-RemoteAddress LocalSubnet"));
+        assert!(script.contains("-Program 'C:\\Users\\O''Brien\\DeepMulti\\DeepMulti.exe'"));
+        assert!(
+            !script.contains("O'Brien"),
+            "an apostrophe in the path is doubled, never left to close the string"
+        );
+        assert!(!script.contains('"'), "single quotes only");
     }
 }

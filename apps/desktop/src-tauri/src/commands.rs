@@ -73,6 +73,9 @@ pub struct AppServices {
     /// Trusted machines whose sealed LAN beacons are being heard right now
     /// (`presence::Presence`): who is on without a session or an account.
     pub presence: crate::presence::Presence,
+    /// Whether the machine of the live session sends a picture (`None`
+    /// before its capabilities arrived). False when it shares without video.
+    pub peer_video: Mutex<Option<bool>>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -590,10 +593,19 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             events::CAPS,
             Some(serde_json::json!({ "origin": "host", "monitors": monitors })),
         ),
-        EngineEvent::PeerCaps { monitors } => emit(
-            events::CAPS,
-            Some(serde_json::json!({ "origin": "peer", "monitors": monitors })),
-        ),
+        EngineEvent::PeerCaps { monitors, video } => {
+            // Whether the other machine sends a picture at all — it may share
+            // without video. Kept for the screenshot tools, which say so
+            // instead of "no live session" when no frame ever arrives.
+            *app.state::<AppServices>()
+                .peer_video
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(video);
+            emit(
+                events::CAPS,
+                Some(serde_json::json!({ "origin": "peer", "monitors": monitors, "video": video })),
+            )
+        }
         EngineEvent::Diagnostics { snapshot } => emit(
             events::DIAGNOSTICS,
             Some(serde_json::json!({ "snapshot": snapshot })),

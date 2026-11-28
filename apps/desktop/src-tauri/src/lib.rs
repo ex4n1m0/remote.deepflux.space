@@ -137,6 +137,7 @@ pub fn run() {
                 update: updater::UpdateEngine::default(),
                 update_manifest: Mutex::new(None),
                 presence: presence::Presence::default(),
+                peer_video: Mutex::new(None),
             });
             // ADR-011 admin posture: relaunch elevated when the setting
             // is on and this process is not (release builds only — dev

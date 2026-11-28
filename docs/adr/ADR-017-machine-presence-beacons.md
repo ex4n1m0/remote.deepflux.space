@@ -78,11 +78,18 @@ does not kill the thread.
 - **The firewall decides whether the machine HEARS anything.** Windows
   lets no inbound UDP through on its own: without a rule for the program
   on that port, the machine sends beacons and hears none, and its list
-  shows no state for the others (not "offline" — see 4). The script that
-  installs the test kit on a machine (kept with the test tooling, outside
-  this repo) adds the rule: inbound, UDP 48537, that program, local
-  network only. **The ordinary installer does not add one yet** — a
-  follow-up, listed below.
+  shows no state for the others (not "offline" — see 4). With administrator
+  rights the app makes the rule itself, once, before it binds the port —
+  inbound, UDP 48537, its own program, the local network only, on every
+  network profile (home networks usually count as "Public", and the
+  listener is sealed and never answers) — so Windows never has to ask.
+  Without them it does nothing, and Windows asks the user the first time
+  the port is listened on. A machine whose inbound is blocked was still
+  seen to hear the others (this computer, with Windows' own block rule for
+  the kit); the natural explanation — those packets are replies to its own
+  beacons — was not verified. The script that installs the test kit adds
+  the same kind of rule, for a kit that does not run with administrator
+  rights.
 - Local network only, and the broadcast leaves through one interface (the
   default route's): a machine with several networks, or under a full-tunnel
   VPN, is not heard on the others. There is no switch to turn beacons off.
@@ -129,9 +136,9 @@ does not kill the thread.
 
 ## Follow-ups
 
-- An inbound rule for UDP 48537 in the ordinary installer (or at first
-  run, elevated) — Private/Domain networks and the local subnet only.
-  Until then presence stays silent on installed builds.
+- A rule from the ordinary installer, for installs that do not run with
+  administrator rights — until then those machines depend on the user
+  answering Windows' prompt, on a Private network.
 - A switch to turn beacons off, for people who do not want their machine
   announced to its own network.
 - The session's peer on the session's own actions

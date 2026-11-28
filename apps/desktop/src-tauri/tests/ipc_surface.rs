@@ -181,6 +181,7 @@ fn all_events() -> Vec<EngineEvent> {
         },
         EngineEvent::PeerCaps {
             monitors: vec![monitor("\\\\.\\DISPLAY1")],
+            video: true,
         },
         EngineEvent::Diagnostics {
             snapshot: sample_diagnostics(),

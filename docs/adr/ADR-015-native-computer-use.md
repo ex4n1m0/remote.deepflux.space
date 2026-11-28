@@ -169,5 +169,18 @@ says so once ("sharing without video: …"). Agent sessions, which ask for
 no video anyway, are unaffected. Every start probes again, so a machine
 whose encoder recovers streams at its next share.
 
-Not validated live at the time of writing; the kit build that carries it
-is the one to try first (this machine → laptop 2).
+Validated live the same evening (this computer → laptop 2, kit build
+c7f866e): the session connects and stays up, laptop 2's assistant runs an
+instruction sent over it, and the remote `screenshot` fails — no frame is
+ever decoded. A machine like laptop 2 is therefore worked with through its
+own assistant, not by looking at its screen from elsewhere.
+
+The other direction had a bug of its own, found by the same run: when
+laptop 2 was the CONTROLLER, its viewer window could not be created, and
+the engine counted that as "the user closed the window" and disconnected
+at once — so a machine that cannot open the viewer could never hold a
+session it started. A window that cannot be made is no longer a closed
+window: the session goes on without the picture (decoding, screenshots
+and chat never needed it), the engine says so once with the reason, and
+`screenshot` against a machine that shares without video says that
+instead of "no live session".
