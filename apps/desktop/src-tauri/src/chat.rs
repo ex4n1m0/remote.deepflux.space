@@ -1531,8 +1531,17 @@ pub fn spawn_poller(app: AppHandle) {
 /// Called by the event forwarder on `ConsentRequested` — but only after the
 /// ADR-006 pairing PROOF verified: a proven-paired controller is
 /// auto-accepted (full control, silently). Returns true when the prompt was
-/// auto-accepted (the UI's prompt resolves via state change). `remember: true`
-/// is moot here — the pairing already exists, so nothing new is persisted.
+/// auto-accepted (the UI's prompt resolves via state change).
+///
+/// `remember: false` on purpose. The pairing already exists on both ends
+/// (the controller just proved the secret), so there is no ceremony to
+/// complete — but a `remember` here armed a standing "Always allow" for a
+/// machine that is already paired, and nothing ever consumed it (it offers
+/// nothing). Until 2026-11-28 every silent reconnect left one behind; one
+/// was found on a real machine. Left armed, it let a later request that
+/// could NOT prove itself replace this pairing's secret as soon as the
+/// human clicked "Allow once" on the warned prompt — the one click that
+/// must never change trust (ADR-006, third addendum).
 pub fn auto_accept_if_paired(app: &AppHandle, controller_device_id: &str) -> bool {
     if pairing_for(app, controller_device_id).is_none() {
         return false;
@@ -1545,16 +1554,17 @@ pub fn auto_accept_if_paired(app: &AppHandle, controller_device_id: &str) -> boo
         return false;
     };
     handle
-        .send(crate::engine::EngineCmd::ConsentAccept { remember: true })
+        .send(crate::engine::EngineCmd::ConsentAccept { remember: false })
         .is_ok()
 }
 
 /// ADR-013 P2 twin of [`auto_accept_if_paired`] for account-scope proofs:
 /// a verified proof from an installation with a standing account "Always
 /// allow" is silently accepted. `remember: true` on the engine command is
-/// deliberate — it also completes the pairing ceremony when the
-/// controller offers (stronger proof on every later connect), exactly
-/// like a pairing-verified accept.
+/// deliberate — the account machine may hold no pairing yet, so it also
+/// completes the pairing ceremony when the controller offers (stronger
+/// proof on every later connect). Unlike a pairing-verified accept, that
+/// intent is spent when the pairing records.
 pub fn auto_accept_account(app: &AppHandle) -> bool {
     let services = app.state::<crate::commands::AppServices>();
     let Ok(slot) = services.engine.lock() else {

@@ -393,3 +393,32 @@ Known, and not fixed here:
   is issued clears that connect's flag. The pairing then completes at the
   next locally started connect (the standing intent) — a delay, never an
   unwanted pairing.
+
+## Addendum — a silent reconnect must not arm "Always allow" (2026-11-28)
+
+Found by looking at the three test machines' saved state after the fleet
+run: laptop 1 held one standing "Always allow" for a machine it was
+already paired with.
+
+Every silent accept of a PROVEN paired controller sent `remember: true`
+(`chat::auto_accept_if_paired`), and the accept handler arms a standing
+intent on `remember`. The comment called it moot — "the pairing already
+exists, so nothing new is persisted" — but the intent is persisted, and
+nothing consumes it: a paired controller offers nothing. So every silent
+reconnect left one behind, for a machine that already has a pairing.
+
+What that broke: the rule that an established pairing's secret is replaced
+only by a human "Always allow" for that machine in that session. With a
+standing intent armed, the offer handler takes `remember` as true when the
+human clicks **Allow once** on a request that could not prove itself — so
+a claimed device id, one "Allow once" on the warned prompt, replaced the
+real machine's secret (and the claimant's next connect proved it).
+
+Now the proven-paired accept sends `remember: false`. The account-scope
+accept keeps `remember: true`: that machine may hold no pairing yet, and
+its intent is spent when the pairing records.
+
+Still by design, and worth knowing: a standing intent from a real "Always
+allow" click whose offer never arrived can replace an established
+pairing's secret on a later "Allow once" — that is the lost-ack recovery
+the 2026-10-28 amendment exists for.
