@@ -114,6 +114,9 @@ pub(crate) fn start_engine(app: &AppHandle) -> CmdResult<EngineStatusDto> {
                     status.host_state != "Idle",
                 );
                 *guard = None; // drop the zombie handle
+                // Its sessions died with it: no machine stays "in session"
+                // here (ADR-017 — it would never be reported gone).
+                services.presence.sessions_ended();
                 Some(replay)
             }
             None => None,

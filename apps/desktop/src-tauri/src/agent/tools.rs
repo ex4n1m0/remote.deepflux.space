@@ -52,7 +52,7 @@ pub fn tool_specs() -> Vec<Value> {
         ),
         f(
             "machines_list",
-            "Trusted machines — the saved list (pairings): name + code + trust state, and who is on this network right now (online, sharing their screen) among the trusted ones.",
+            "Trusted machines — the saved list (pairings): name + code + trust state, and who is on right now among the trusted ones (online; sharing = the machine allows being controlled; null when nothing was heard).",
             no_props(),
         ),
         f(
@@ -2245,13 +2245,14 @@ fn with_engine<T>(
 
 /// The trusted-machines list as an agent or the bridge reads it: one row
 /// per pairing (ADR-009: the trusted-host list IS the machine list) with
-/// what presence knows right now. A trusted machine is `online` while a
-/// session with it is live or its sealed LAN beacons arrive
-/// (`presence.rs`) — null when nothing was heard (off, another network,
-/// or a firewall letting none in), and null for a row that is not trusted
-/// yet: both ends hold the secret only once the host acked, so no beacon
-/// can exist. `sharing` says whether the machine allows being controlled
-/// (its "share this machine" setting), not that a session is live.
+/// what presence knows right now. A trusted machine is `online: true`
+/// while a session with it is live or its sealed LAN beacons arrive
+/// (`presence.rs`), and `null` when nothing says so (off, another network,
+/// or a firewall letting none in — never `false`, which the app cannot
+/// know) and for a row that is not trusted yet: both ends hold the secret
+/// only once the host acked, so no beacon can exist. `sharing` says
+/// whether the machine allows being controlled (its "share this machine"
+/// setting), not that a session is live.
 pub(crate) fn machines_rows(app: &AppHandle) -> Vec<Value> {
     let now_ms = crate::chat::now_ms();
     let services = app.state::<crate::AppServices>();
@@ -2260,12 +2261,13 @@ pub(crate) fn machines_rows(app: &AppHandle) -> Vec<Value> {
         .into_iter()
         .map(|p| {
             let trusted = !p.pending_ack;
+            let online = trusted && presence.is_online(&p.code, now_ms);
             serde_json::json!({
                 "code": p.code,
                 "name": p.name,
                 "trusted": trusted,
                 "waiting_for_approval": p.pending_ack,
-                "online": trusted.then(|| presence.is_online(&p.code, now_ms)),
+                "online": online.then_some(true),
                 "sharing": presence.sharing(&p.code, now_ms),
             })
         })

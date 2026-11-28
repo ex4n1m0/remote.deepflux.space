@@ -525,17 +525,25 @@ fn set_pairing_name_in_doc(doc: &mut PairingsDoc, code: &str, name: &str) -> boo
 /// Controller side: our offer was acknowledged — clear the pending flag.
 pub fn pairing_ack(app: &AppHandle, code: &str) {
     let mut doc = read_pairings(app);
-    let code = code.trim().to_lowercase();
-    if let Some(p) = doc.pairings.iter_mut().find(|p| p.code == code) {
-        p.pending_ack = false;
-        // The pairing is established, so a standing "Always allow" for this
-        // machine has served its purpose. Left armed (it is when the two
-        // paired the other way round), it would let a later request that
-        // cannot prove itself replace this pairing's secret (security
-        // review 2026-11-28, F5).
-        doc.remembered.retain(|c| *c != code);
+    if pairing_ack_in_doc(&mut doc, code) {
         write_pairings(app, &doc);
     }
+}
+
+/// The ack in the document: the pairing stops being pending, and a
+/// standing "Always allow" for this machine is dropped — the pairing is
+/// established, so it has served its purpose. Left armed (it is, when the
+/// two paired the other way round), it would let a later request that
+/// cannot prove itself replace this pairing's secret (security review
+/// 2026-11-28, F5). False when there is no such pairing.
+fn pairing_ack_in_doc(doc: &mut PairingsDoc, code: &str) -> bool {
+    let code = code.trim().to_lowercase();
+    let Some(p) = doc.pairings.iter_mut().find(|p| p.code == code) else {
+        return false;
+    };
+    p.pending_ack = false;
+    doc.remembered.retain(|c| *c != code);
+    true
 }
 
 /// Controller side: mint + store a pending pairing, return the secret hex.
@@ -1725,6 +1733,34 @@ mod tests {
     }
 
     #[test]
+    fn an_ack_ends_the_pending_offer_and_the_standing_allow() {
+        // Security review F5: the intent armed from the host side outlived a
+        // pairing completed the other way round, and then vouched for
+        // whoever claimed the machine's code next.
+        let mut d = doc(vec![Pairing {
+            code: "11275e319b21a48c".to_owned(),
+            secret_hex: SECRET_A.to_owned(),
+            created_ms: 0,
+            pending_ack: true,
+            role: "controller".to_owned(),
+            name: None,
+        }]);
+        d.remembered = vec!["11275e319b21a48c".to_owned(), "d76d546373ad6467".to_owned()];
+        assert!(pairing_ack_in_doc(&mut d, " 11275E319B21A48C "));
+        assert!(!d.pairings[0].pending_ack, "established");
+        assert_eq!(
+            d.remembered,
+            vec!["d76d546373ad6467".to_owned()],
+            "its own intent is spent; another machine's stays"
+        );
+        assert!(
+            !pairing_ack_in_doc(&mut d, "ccddeeff00112233"),
+            "nothing to ack"
+        );
+        assert_eq!(d.remembered.len(), 1);
+    }
+
+    #[test]
     fn only_established_pairings_with_a_whole_secret_beacon() {
         let row = |code: &str, secret_hex: &str, pending_ack: bool| Pairing {
             code: code.to_owned(),
@@ -1753,9 +1789,26 @@ mod tests {
     fn inbox_service() -> (String, std::thread::JoinHandle<String>) {
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("non-blocking");
         let base = format!("http://{}", listener.local_addr().expect("address"));
         let service = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("a request");
+            // Bounded: a client that never arrives fails the test, it does
+            // not hang it.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(accepted) => break accepted,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "no request arrived within 10 s"
+                        );
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(err) => panic!("accept: {err}"),
+                }
+            };
+            stream.set_nonblocking(false).expect("blocking again");
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .expect("timeout");

@@ -256,7 +256,7 @@ impl AgentBridge {
 
     /// Trusted machines, and who is on this network right now.
     #[tool(
-        description = "Trusted machines (pairings) as JSON rows: code, name, trusted, waiting_for_approval — and, for trusted machines whose beacons this machine hears, online and sharing (null when none were heard)."
+        description = "Trusted machines (pairings) as JSON rows: code, name, trusted, waiting_for_approval — and, for trusted machines, online (true while a session with them is live or their beacons are heard; null otherwise) and sharing (whether they allow being controlled)."
     )]
     fn deepflux_machines(&self) -> String {
         serde_json::to_string_pretty(&crate::agent::tools::machines_rows(&self.app))

@@ -112,9 +112,10 @@ pub struct Presence {
 }
 
 impl Presence {
-    /// True while `code`'s beacons are fresh.
+    /// True while `code` is known to be there: a session with it is live on
+    /// this machine (the session's word), or its beacons are fresh.
     pub fn is_online(&self, code: &str, now_ms: u64) -> bool {
-        self.fresh(code, now_ms).is_some()
+        self.in_session(code) || self.fresh(code, now_ms).is_some()
     }
 
     /// Whether `code` allows being controlled; `None` while it is not heard.
@@ -145,6 +146,15 @@ impl Presence {
     pub fn session_ended(&self, code: &str) {
         if let Ok(mut sessions) = self.sessions.lock() {
             sessions.remove(&crate::store::normalize_machine_code(code));
+        }
+    }
+
+    /// No session is live any more — the engine that owned them was
+    /// replaced. Left behind, a machine stayed "in session" for good and
+    /// was never reported gone.
+    pub fn sessions_ended(&self) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.clear();
         }
     }
 
@@ -476,18 +486,15 @@ fn bind_listener() -> std::io::Result<UdpSocket> {
 
 /// Start the presence thread. Silently does nothing when the port cannot be
 /// bound (another program holds it): presence is a convenience, never a
-/// reason to fail.
+/// reason to fail — nor to hold up the app's start, so the port is bound
+/// on the thread itself, not here on the main one.
 pub fn spawn(app: AppHandle) {
-    let socket = match bind_listener() {
-        Ok(socket) => socket,
-        Err(err) => {
-            eprintln!("[presence] not started, UDP port {PRESENCE_PORT}: {err}");
-            return;
-        }
-    };
     if let Err(err) = std::thread::Builder::new()
         .name("presence".into())
-        .spawn(move || run(app, socket))
+        .spawn(move || match bind_listener() {
+            Ok(socket) => run(app, socket),
+            Err(err) => eprintln!("[presence] not started, UDP port {PRESENCE_PORT}: {err}"),
+        })
     {
         eprintln!("[presence] thread not started: {err}");
     }
@@ -709,15 +716,30 @@ mod tests {
     }
 
     #[test]
-    fn only_a_machine_with_a_live_session_is_kept_while_its_beacons_stop() {
+    fn a_live_session_counts_as_online_until_it_ends() {
         let presence = Presence::default();
+        assert!(
+            !presence.is_online("11275e319b21a48c", 1_000),
+            "nothing heard, no session"
+        );
         presence.session_started(" 11275E319B21A48C ");
         assert!(
             presence.in_session("11275e319b21a48c"),
             "one spelling of the code"
         );
-        assert!(!presence.in_session("d76d546373ad6467"));
+        assert!(
+            presence.is_online("11275e319b21a48c", 1_000),
+            "the session's word, with no beacon at all"
+        );
+        assert!(
+            !presence.is_online("d76d546373ad6467", 1_000),
+            "another machine is not affected"
+        );
         presence.session_ended("11275e319b21a48c");
-        assert!(!presence.in_session("11275e319b21a48c"));
+        assert!(!presence.is_online("11275e319b21a48c", 1_000));
+        // All at once, when the engine that owned the sessions is replaced.
+        presence.session_started("d76d546373ad6467");
+        presence.sessions_ended();
+        assert!(!presence.in_session("d76d546373ad6467"));
     }
 }

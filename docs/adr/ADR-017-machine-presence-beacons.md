@@ -87,8 +87,10 @@ does not kill the thread.
   default route's): a machine with several networks, or under a full-tunnel
   VPN, is not heard on the others. There is no switch to turn beacons off.
 - Port 48537 taken by another program for good: the thread does not
-  start, a line goes to stderr, nothing else changes. The thread is not
-  supervised after that.
+  start, a line goes to stderr, nothing else changes. The port is bound
+  on that thread, so app start never waits for it. The thread is not
+  supervised after it starts; when the engine is replaced, every session
+  mark is dropped with it (no machine stays "in session" for good).
 - **Clocks** may differ by 90 seconds. A machine whose clock is further
   off is never shown online by the others (and shows none of them).
 
