@@ -146,7 +146,31 @@ does not kill the thread.
   live at once, whichever session ends now writes the other's row.
 - Presence across networks when accounts come (directory last-seen).
 
+## Living with the rule
+
+The rule is looked for by name at every start that has administrator
+rights, corrected when it points at another program or is disabled, and
+made again when it is missing — an administrator who wants it gone has to
+block it, and the app then says so in its log instead of "added". It is not
+removed when the app is uninstalled. Until there is a switch for presence
+(the follow-up above), there is none for the rule.
+
 ## Live validation
 
-Not yet: the build that carries this record is the first to try, between
-this machine and the two test laptops.
+2026-11-28/29, three machines on one LAN (this computer and two test
+laptops), no-ask kit builds c7f866e and 076c01a, gates green:
+
+- All three pairs paired; each machine's app lists the other two as
+  online, with whether they allow control. Laptop 1's own window was
+  captured over a session and shows both.
+- "To all" from each of the three machines reached the other two
+  (8-17 s); "To one" reached only the named machine — both read back from
+  the receivers' audit logs.
+- The app-made rule: on laptop 2 the install script's rule was removed
+  first; at its next start (with administrator rights) the app made its
+  own — its log says `firewall rule DeepMulti-Presence-In-UDP: added`,
+  the rule is Allow, profile Any — and the lists stayed complete.
+- This computer, on a "Public" network with Windows' own block rules for
+  the kit, still heard both laptops (the explanation offered above is not
+  verified).
+- Not looked at: the windows of this computer and of laptop 2.
