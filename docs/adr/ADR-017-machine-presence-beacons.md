@@ -1,7 +1,9 @@
 # ADR-017: Machine presence without accounts — sealed LAN beacons
 
-- Status: Accepted (owner request, 2026-11-28); first implementation, live
-  validation recorded below when done.
+- Status: Accepted (owner request, 2026-11-28). First implementation the
+  same day; an independent security review of it (same day) found no
+  blocker and its findings are folded in below. Live validation: see the
+  end.
 - Deciders: the user (owner) — "we should see all machines that are
   currently sharing, so for the tests we should see this computer plus the
   2 laptops in all 3 machines"; and "the user account system we can work
@@ -15,7 +17,7 @@
 
 The list showed a trusted machine as online only while a session with it
 was live: `PeerOnline` is raised on a consent request and `PeerOffline` at
-session end, and nothing else reports presence. The account directory
+session end, and nothing else reported presence. The account directory
 (ADR-013 P2) carries last-seen times, but accounts are deferred. So three
 paired machines on one desk showed no state for each other until someone
 connected.
@@ -37,60 +39,80 @@ The machines tell each other, on the local network, with no server
    The packet is `tag ‖ nonce(12, random) ‖ ciphertext`, with the tag as
    associated data, where
    `tag = SHA-256("deepflux-presence-tag-v1" ‖ secret ‖ len(sender) ‖ sender)[..8]`.
-   The plaintext is `{ v: 1, ts_ms, name, sharing }`.
-3. **A listener only tries keys it holds, for beacons from the machine
+   The plaintext is `{ v: 1, ts_ms, sharing }` — no name, no id.
+3. **A listener only tries what it holds, for beacons from the machine
    each pairing names** (`chat::presence_keys`: established pairings,
-   never pending offers). A packet whose first 8 bytes match none is
-   dropped without further work.
+   never pending offers). Each pairing's tag and key are hashed once per
+   round, not per packet; a packet whose first 8 bytes match none is
+   dropped after a length check and one comparison per pairing.
 4. **Online from the first beacon until 20 seconds after the last one**
-   (three missed at a five-to-six-second period). A machine that was
-   never heard in this run says nothing.
-5. **The panel is told through the existing `engine://peer` event**
-   (`online: true` on the first beacon, `false` when they stop). A
-   session's end no longer reports a machine offline while its beacons
-   still arrive. No panel change.
+   (three missed at a five-to-six-second period). A machine with a live
+   session is online by the session's word until the session ends,
+   whatever its beacons do. A machine that was never heard in this run
+   says nothing.
+5. **The panel is told through the existing `engine://peer` event**:
+   `online: true` when a machine is first heard, `false` when it goes
+   silent — and `true` again for every machine online at each round, so a
+   panel that attached its listener after the first beacon (the last
+   machine to start) catches up. A session's end reports what presence
+   knows instead of always "offline", and so does a consent request that
+   is declined, times out or is cancelled — until now that requester
+   stayed "online". The panel's reducer ignores a repeated state.
 6. **`machines_list` and the bridge's `deepflux_machines` carry `online`
    and `sharing`** per trusted machine (null when nothing was heard).
+   `sharing` is the machine's "share this machine" setting, not a live
+   session.
 7. **Advisory only.** No consent, pairing or auto-accept decision reads
    presence. A beacon cannot authorize anything.
 
 A beacon that fails the clock window (`ts_ms` within ±90 s), is not
 version 1, or repeats a time already accepted, is dropped. A nonce that
-cannot be generated is never replaced: no beacon goes out.
+cannot be generated is never replaced: no beacon goes out. Binding the
+port is retried for ten seconds (an update relaunch); a socket error that
+is not the idle timeout backs off 100 ms, so a persistent error or a
+flood of oversize datagrams cannot spin the core; a poisoned store lock
+does not kill the thread.
 
 ## What it means on a machine
 
 - **The firewall decides whether the machine HEARS anything.** Windows
   lets no inbound UDP through on its own: without a rule for the program
   on that port, the machine sends beacons and hears none, and its list
-  shows no state for the others (not "offline" — see 4). The test kit's
-  deploy script adds the rule (local network only, that program only).
-  **The ordinary installer does not add one yet** — a follow-up, listed
-  below.
-- Local network only. Machines on different networks do not see each
-  other this way; internet presence waits for accounts (the directory's
-  last-seen times) or the tailnet.
-- Port 48537 taken by another program: the thread does not start, a line
-  goes to stderr, nothing else changes.
+  shows no state for the others (not "offline" — see 4). The script that
+  installs the test kit on a machine (kept with the test tooling, outside
+  this repo) adds the rule: inbound, UDP 48537, that program, local
+  network only. **The ordinary installer does not add one yet** — a
+  follow-up, listed below.
+- Local network only, and the broadcast leaves through one interface (the
+  default route's): a machine with several networks, or under a full-tunnel
+  VPN, is not heard on the others. There is no switch to turn beacons off.
+- Port 48537 taken by another program for good: the thread does not
+  start, a line goes to stderr, nothing else changes. The thread is not
+  supervised after that.
+- **Clocks** may differ by 90 seconds. A machine whose clock is further
+  off is never shown online by the others (and shows none of them).
 
 ## Threat model and limits
 
 - **An observer on the network** sees when a machine beacons and how
-  often, and an 8-byte tag per beacon. The two ends of a pairing send
-  under different tags (the sender's id is in both the tag and the key),
-  so their beacons cannot be matched as one relationship by equality;
-  timing correlation between two machines is still possible. Names,
-  sharing state and device ids are sealed.
-- **Replay**: a captured beacon can be replayed only while inside the
-  clock window and only with a newer time than the last one accepted — a
-  listener that recorded a machine's beacons can keep it "online" for at
-  most about 90 seconds after it left. Presence is a dot, not a gate.
+  often, an 8-byte tag per beacon, and how many beacons go out (one per
+  pairing). The two ends of a pairing send under different tags (the
+  sender's id is in both the tag and the key), so someone watching only
+  the broadcast cannot match their beacons as one relationship by
+  equality — timing correlation is still possible. Someone who sees the
+  unicast copies can pair them up directly: they are addressed to each
+  other. Names, ids and secrets are not in the packet.
+- **Replay**: a recorded beacon is dropped while its time is not newer
+  than the last accepted one and outside the clock window. A listener
+  that recorded a machine can keep it "online" for at most about 110
+  seconds after it left (the 90-second window, plus the 20 seconds of
+  online time) — and never past a session's word. Presence is a dot, not
+  a gate.
 - **Forgery** needs the pairing secret: 64 tag bits pick the key, and the
   body is authenticated.
-- **Flood**: the pairing keys are read once per period, not per packet;
-  a packet costs a length check and one 8-byte comparison per pairing.
-- **Clocks** may differ by 90 seconds. A machine whose clock is further
-  off is never shown online by the others (and shows none of them).
+- **Flood**: per packet, a length check and one 8-byte comparison per
+  pairing; a matching tag costs one authenticated decryption. The listener
+  never replies, so nothing is reflected at a victim.
 
 ## Alternatives considered
 
@@ -106,5 +128,16 @@ cannot be generated is never replaced: no beacon goes out.
 ## Follow-ups
 
 - An inbound rule for UDP 48537 in the ordinary installer (or at first
-  run, elevated) — until then presence stays silent on installed builds.
+  run, elevated) — Private/Domain networks and the local subnet only.
+  Until then presence stays silent on installed builds.
+- A switch to turn beacons off, for people who do not want their machine
+  announced to its own network.
+- The session's peer on the session's own actions
+  (`Action::SessionEstablished` / `Action::SessionEnded`): with both roles
+  live at once, whichever session ends now writes the other's row.
 - Presence across networks when accounts come (directory last-seen).
+
+## Live validation
+
+Not yet: the build that carries this record is the first to try, between
+this machine and the two test laptops.

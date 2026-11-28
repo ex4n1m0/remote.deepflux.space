@@ -1103,6 +1103,10 @@ struct Engine {
     finished_ctrl_counters: Vec<Arc<controller::ControllerPipeCounters>>,
     transport_owner: MachineKind,
     host_started: bool,
+    /// The host is shared with no picture: no video encoder on this
+    /// machine would start (`cmd_host_start`). Nothing is captured or
+    /// encoded; control, chat, the assistant and pairing all work.
+    host_without_video: bool,
     controller_started: bool,
     host_reonline_at: Option<Instant>,
     ctrl_reonline_at: Option<Instant>,
@@ -1298,6 +1302,7 @@ fn run(
         finished_ctrl_counters: Vec::new(),
         transport_owner: MachineKind::Controller,
         host_started: false,
+        host_without_video: false,
         controller_started: false,
         host_reonline_at: None,
         ctrl_reonline_at: None,
@@ -1441,6 +1446,7 @@ impl Engine {
                 self.host_started = false;
                 self.host_reonline_at = None;
                 self.host_register_since = None;
+                self.host_without_video = false;
                 self.node.host_stop(&mut self.observer);
             }
             EngineCmd::ControllerStart => self.cmd_controller_start(),
@@ -1553,12 +1559,25 @@ impl Engine {
             );
             return;
         }
+        // Every start probes the encoder afresh: a share without video from
+        // an earlier start never carries over.
+        self.host_without_video = false;
         let caps = if self.real_pipeline_ready() {
-            match self.build_host_caps() {
-                Ok(caps) => caps,
+            let monitors = self.host_displays();
+            match self.probe_host_encoder() {
+                Ok(kind) => Self::host_caps(&monitors, Some(kind)),
                 Err(err) => {
-                    self.error("host_caps_failed", err, None);
-                    return;
+                    // No video encoder on this machine will start (a Windows
+                    // without Media Foundation, a GPU whose MFT fails). Share
+                    // it anyway — for control, the assistant and pairing —
+                    // with no picture. Until 2026-11-28 the host refused to
+                    // start here, so such a machine could not even be paired
+                    // with one that does not host itself.
+                    self.host_without_video = true;
+                    self.info(format!(
+                        "sharing without video: this machine has no usable video encoder ({err})"
+                    ));
+                    Self::host_caps(&monitors, None)
                 }
             }
         } else {
@@ -1960,9 +1979,11 @@ impl Engine {
         // controller's chat-only request in its `Hello`) gates the start:
         // an agent session's host never captures or encodes, and a
         // mid-session `Hello` flip starts/stops streaming under the SAME
-        // session (monitor attach/detach).
+        // session (monitor attach/detach). A host shared without video
+        // never starts it either: there is no encoder to start it with.
         if want_streaming
             && !self.peer_video_suppressed
+            && !self.host_without_video
             && self.host_pipeline.is_none()
             && self.real_pipeline_ready()
         {
@@ -2645,13 +2666,9 @@ impl Engine {
         make_tee_sink(&self.report, &self.session_slot, &self.agg)
     }
 
-    fn build_host_caps(&mut self) -> Result<Capabilities, String> {
-        let device = self
-            .device
-            .clone()
-            .ok_or_else(|| "no GPU device (pipelines disabled)".to_owned())?;
-        let monitors = displays::enumerate_displays();
-        let dtos = monitors
+    /// The displays this machine shares — told to the panel too.
+    fn host_displays(&mut self) -> Vec<crate::ipc::MonitorDto> {
+        let dtos = displays::enumerate_displays()
             .iter()
             .map(|m| crate::ipc::MonitorDto {
                 monitor_id: m.monitor_id.clone(),
@@ -2667,7 +2684,52 @@ impl Engine {
         self.emit(EngineEvent::HostCaps {
             monitors: dtos.clone(),
         });
-        // Probe the encoder once; the instance is process-lifetime (pool).
+        dtos
+    }
+
+    /// What a host offers: its displays and, when one starts, an H.264
+    /// encoder. Without an encoder it is a share all the same — control,
+    /// the assistant, pairing — that sends no picture.
+    fn host_caps(
+        monitors: &[crate::ipc::MonitorDto],
+        encoder: Option<EncoderKind>,
+    ) -> Capabilities {
+        Capabilities {
+            encoders: encoder
+                .map(|kind| {
+                    vec![EncoderCapabilities {
+                        kind,
+                        codec: protocol::capabilities::Codec::H264,
+                        max_width_px: 2560,
+                        max_height_px: 1440,
+                        max_fps: 60,
+                    }]
+                })
+                .unwrap_or_default(),
+            monitors: monitors
+                .iter()
+                .map(|m| MonitorInfo {
+                    monitor_id: m.monitor_id.clone(),
+                    width_px: m.width_px,
+                    height_px: m.height_px,
+                    is_primary: m.is_primary,
+                })
+                .collect(),
+            max_bitrate_kbps: 50_000,
+            // ADR-006: hosts gate pairing on the consent dialog's
+            // "remember" choice — advertising the bit lets 0.5 controllers
+            // label trust as deliberate (vs a legacy host's auto-ack).
+            features: shared_features().with(FeatureFlags::PAIRING_REMEMBER),
+        }
+    }
+
+    /// Start the H.264 encoder once; the instance is process-lifetime
+    /// (pool). `Err` when no encoder on this machine starts.
+    fn probe_host_encoder(&mut self) -> Result<EncoderKind, String> {
+        let device = self
+            .device
+            .clone()
+            .ok_or_else(|| "no GPU device (pipelines disabled)".to_owned())?;
         let plan = plan_for(self.initial_quality);
         let encoder = match self.pool.encoder.lock().expect("encoder pool").take() {
             Some(encoder) => encoder,
@@ -2693,29 +2755,7 @@ impl Engine {
             ),
         );
         self.observer.set_encoder(Some(describe));
-        Ok(Capabilities {
-            encoders: vec![EncoderCapabilities {
-                kind,
-                codec: protocol::capabilities::Codec::H264,
-                max_width_px: 2560,
-                max_height_px: 1440,
-                max_fps: 60,
-            }],
-            monitors: dtos
-                .iter()
-                .map(|m| MonitorInfo {
-                    monitor_id: m.monitor_id.clone(),
-                    width_px: m.width_px,
-                    height_px: m.height_px,
-                    is_primary: m.is_primary,
-                })
-                .collect(),
-            max_bitrate_kbps: 50_000,
-            // ADR-006: hosts gate pairing on the consent dialog's
-            // "remember" choice — advertising the bit lets 0.5 controllers
-            // label trust as deliberate (vs a legacy host's auto-ack).
-            features: shared_features().with(FeatureFlags::PAIRING_REMEMBER),
-        })
+        Ok(kind)
     }
 
     fn setup_host_input(&mut self) {
@@ -3279,6 +3319,29 @@ mod tests {
         assert!(!should_emit_uipi(6, 7, true, Some(t0), t1));
         // …and re-arms after the window.
         assert!(should_emit_uipi(6, 7, true, Some(t0), t6));
+    }
+
+    #[test]
+    fn a_host_without_an_encoder_still_offers_its_displays_and_pairing() {
+        let monitors = vec![crate::ipc::MonitorDto {
+            monitor_id: "\\\\.\\DISPLAY1".to_owned(),
+            label: "Generic PnP Monitor".to_owned(),
+            width_px: 1366,
+            height_px: 768,
+            is_primary: true,
+            desktop_left: 0,
+            desktop_top: 0,
+        }];
+        let with_video = Engine::host_caps(&monitors, Some(EncoderKind::Software));
+        assert_eq!(with_video.encoders.len(), 1);
+        assert_eq!(with_video.monitors.len(), 1);
+        // 2026-11-28: a machine whose encoder will not start used to fail
+        // the whole share; now it offers no encoder, and everything else.
+        let without_video = Engine::host_caps(&monitors, None);
+        assert!(without_video.encoders.is_empty());
+        assert_eq!(without_video.monitors, with_video.monitors);
+        assert_eq!(without_video.features, with_video.features);
+        assert_ne!(without_video.features.0 & FeatureFlags::PAIRING_REMEMBER, 0);
     }
 
     #[test]

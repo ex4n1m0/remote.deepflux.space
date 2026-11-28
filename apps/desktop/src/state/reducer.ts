@@ -110,6 +110,12 @@ export function engineReducer(state: EngineUiState, action: UiAction): EngineUiS
         sessionPeer: null,
       };
     case "peer": {
+      // ADR-017: presence repeats "online" with every beacon round, so a
+      // panel that attached its listener late catches up — no new state
+      // when nothing changed.
+      if (state.peerOnline[action.event.device_id] === action.event.online) {
+        return state;
+      }
       const peerOnline = { ...state.peerOnline, [action.event.device_id]: action.event.online };
       return { ...state, peerOnline };
     }

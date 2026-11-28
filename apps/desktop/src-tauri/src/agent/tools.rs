@@ -881,9 +881,11 @@ pub fn execute(
             // on this machine, not leave trust behind on another (the
             // rule behind `REMOTE_FORBIDDEN_TOOLS`; its session still
             // runs — the host's "Always allow" completes at a later
-            // locally started one).
-            if origin == TurnOrigin::Local {
-                crate::chat::owe_pair_offer(app, &code);
+            // locally started one). Nor may it inherit what a local
+            // connect to the same machine left behind.
+            match origin {
+                TurnOrigin::Local => crate::chat::owe_pair_offer(app, &code),
+                TurnOrigin::Remote => crate::chat::drop_owed_offer(app, &code),
             }
             match crate::commands::start_engine(app).and_then(|_| {
                 with_engine(app, |handle| {
@@ -2243,14 +2245,17 @@ fn with_engine<T>(
 
 /// The trusted-machines list as an agent or the bridge reads it: one row
 /// per pairing (ADR-009: the trusted-host list IS the machine list) with
-/// what presence knows right now. A trusted machine is `online` while its
-/// sealed LAN beacons arrive (`presence.rs`) — null when none were heard
-/// (off, another network, or a firewall letting none in), and null for a
-/// row that is not trusted yet: both ends hold the secret only once the
-/// host acked, so no beacon can exist.
+/// what presence knows right now. A trusted machine is `online` while a
+/// session with it is live or its sealed LAN beacons arrive
+/// (`presence.rs`) — null when nothing was heard (off, another network,
+/// or a firewall letting none in), and null for a row that is not trusted
+/// yet: both ends hold the secret only once the host acked, so no beacon
+/// can exist. `sharing` says whether the machine allows being controlled
+/// (its "share this machine" setting), not that a session is live.
 pub(crate) fn machines_rows(app: &AppHandle) -> Vec<Value> {
     let now_ms = crate::chat::now_ms();
-    let presence = &app.state::<crate::AppServices>().presence;
+    let services = app.state::<crate::AppServices>();
+    let presence = &services.presence;
     crate::chat::pairings(app)
         .into_iter()
         .map(|p| {

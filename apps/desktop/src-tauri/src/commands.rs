@@ -242,16 +242,33 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                 let mut trust = services.trust.lock().expect("trust state");
                 trust.note_host_back_online(now);
             }
+            // A host back at rest (no session): whoever last asked to
+            // control it was reported online at the request, and a request
+            // that was declined, timed out or cancelled never reported
+            // anything else — say what presence knows about it now.
+            if machine == node_runtime::MachineKind::Host.name()
+                && matches!(state.as_str(), "Online" | "Idle" | "Disconnected")
+                && let Some(asker) = app.state::<AppServices>().presence.take_consent()
+            {
+                let online = app
+                    .state::<AppServices>()
+                    .presence
+                    .is_online(&asker, crate::chat::now_ms());
+                emit(
+                    events::PEER,
+                    Some(serde_json::json!({ "device_id": asker, "online": online })),
+                );
+            }
             // ADR-006: a connect that never established owes nothing any
-            // more. The controller back at rest (Idle/Disconnected — every
-            // refused, timed-out, cancelled or ended session lands there)
+            // more. The controller back at rest after it (Disconnected —
+            // where a refused, timed-out, cancelled or ended connect lands)
             // drops its owed pairing offer; an established one already
             // consumed it. Left behind, the flag could pass for the next
             // session's — the machine it named, now controlling us
-            // (security review 2026-11-28).
-            if machine == node_runtime::MachineKind::Controller.name()
-                && matches!(state.as_str(), "Idle" | "Disconnected")
-            {
+            // (security review 2026-11-28). Not Idle: a connect queued
+            // while the role cannot register is still owed when the
+            // watchdog drops the role to Idle and re-drives it.
+            if machine == node_runtime::MachineKind::Controller.name() && state == "Disconnected" {
                 app.state::<AppServices>()
                     .trust
                     .lock()
@@ -493,12 +510,17 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                 let applies = crate::chat::owed_offer_applies(
                     trust.owed_pair_offer.as_deref(),
                     peer.as_deref(),
-                    *we_are_controller,
+                    we_are_controller,
                 );
                 applies && trust.owed_pair_offer.take().is_some()
             };
             if controller_session && let Some(peer) = peer.as_deref() {
                 crate::chat::offer_pairing_if_new(app, peer);
+            }
+            // ADR-017: a live session vouches for the peer until it ends —
+            // its beacons falling silent meanwhile must not show it gone.
+            if let Some(peer) = peer.as_deref() {
+                app.state::<AppServices>().presence.session_started(peer);
             }
             // ADR-009: the controller caches the host's display name
             // (accept.host_name) onto its pairing row — the trusted-host
@@ -535,15 +557,24 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                 ),
             )
         }
-        EngineEvent::PeerOnline { device_id } => emit(
-            events::PEER,
-            Some(serde_json::json!({ "device_id": device_id, "online": true })),
-        ),
+        EngineEvent::PeerOnline { device_id } => {
+            // The session's own presence, from the request on (ADR-017
+            // remembers who asked, until the host is back at rest).
+            app.state::<AppServices>()
+                .presence
+                .consent_requested(&device_id);
+            emit(
+                events::PEER,
+                Some(serde_json::json!({ "device_id": device_id, "online": true })),
+            )
+        }
         EngineEvent::PeerOffline { device_id } => {
             // The session ended, but the machine may still be right there:
             // while its beacons arrive (`presence.rs`) it stays online in
             // the list — only a machine gone silent shows offline.
-            let online = app.state::<AppServices>().presence.is_online(
+            let services = app.state::<AppServices>();
+            services.presence.session_ended(&device_id);
+            let online = services.presence.is_online(
                 &crate::store::normalize_machine_code(&device_id),
                 crate::chat::now_ms(),
             );

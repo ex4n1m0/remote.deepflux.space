@@ -86,6 +86,15 @@ describe("engineReducer", () => {
     expect(state.peerOnline["ctrl-1"]).toBe(false);
   });
 
+  it("ignores a repeated peer state (presence re-tells online every round)", () => {
+    let state = initialUiState();
+    state = engineReducer(state, { type: "peer", event: { device_id: "ctrl-1", online: true } });
+    const again = engineReducer(state, { type: "peer", event: { device_id: "ctrl-1", online: true } });
+    expect(again).toBe(state);
+    const offline = engineReducer(state, { type: "peer", event: { device_id: "ctrl-1", online: false } });
+    expect(offline.peerOnline["ctrl-1"]).toBe(false);
+  });
+
   it("stores caps per origin and diagnostics snapshots", () => {
     let state = initialUiState();
     const monitor = {

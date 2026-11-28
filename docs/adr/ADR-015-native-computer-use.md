@@ -152,3 +152,22 @@ of steps.
   explicit "no one answered".
 - Not validated between two real machines at the time of writing: that
   needs the kit build and the owner's laptop.
+
+## Addendum — a machine without a video encoder can still host (2026-11-28)
+
+Found by the three-machine fleet run: laptop 2 (`DESKTOP-3JEQ9R2`) has no
+H.264 encoder that starts (Windows without Media Foundation), so the
+host's encoder probe failed and the host role never started. Such a
+machine could connect out, but could never be the host of a session — and
+so could never pair with a machine that was not hosting itself.
+
+Now a failed encoder probe shares the machine anyway, with no picture:
+its capabilities carry the displays and no encoder, nothing is captured
+or encoded (the pipeline never starts), and control, chat, the assistant,
+screenshots and the pairing ceremony run on the data channels. The engine
+says so once ("sharing without video: …"). Agent sessions, which ask for
+no video anyway, are unaffected. Every start probes again, so a machine
+whose encoder recovers streams at its next share.
+
+Not validated live at the time of writing; the kit build that carries it
+is the one to try first (this machine → laptop 2).

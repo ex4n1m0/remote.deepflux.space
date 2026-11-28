@@ -7,6 +7,7 @@
  * plaintext user data).
  *
  *   PUT /api/chat            { to, envelope }        → { ok }
+ *   (POST is taken for the send too — released clients send it)
  *   GET /api/chat?device=…   (drain, Bearer token)  → { ok, envelopes: [] }
  *
  * Envelope fields (all snake_case, hex lowercase — binary fields are

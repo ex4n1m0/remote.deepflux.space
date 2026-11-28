@@ -39,7 +39,8 @@ export interface MachineRow {
 }
 
 /** The trusted-host list as rail rows: name cached from the wire (or the
- * bare code), online only while a session with the machine is live
+ * bare code); online while a session with the machine is live or while its
+ * sealed LAN beacons arrive (ADR-017), and no state when nothing was heard
  * (ADR-009: no roster/directory presence — honest and minimal). */
 export function machinesFromPairings(
   pairings: PairingInfo[],

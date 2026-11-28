@@ -339,8 +339,8 @@ standing for more than it is:
   `EngineEvent::SessionEstablished::we_are_controller`; the gate needs it
   (`chat::owed_offer_applies`); a flag owed to another peer is left in
   place (that connect may still be in flight); and the controller back at
-  rest (`Idle`/`Disconnected`, where every refused, timed-out, cancelled
-  or ended session lands) drops the flag (`StateChanged`).
+  rest (`Disconnected`, where every refused, timed-out, cancelled
+  or ended connect lands) drops the flag (`StateChanged`).
 - **Only a locally started turn owes an offer.** A remotely-woken turn's
   `connect` still runs, but does not arm the offer — it may act on this
   machine, not leave trust behind on another (the rule behind
@@ -352,3 +352,44 @@ standing for more than it is:
 Not changed, and recorded as known: an assistant- or bridge-started
 session asks the host's human with the plain prompt (those connects send
 `agent: false`; only `--mcp` advertises `AI_SESSION`).
+
+## Addendum — the second review of the offer flag (2026-11-28)
+
+The review of the role gate above, same day:
+
+- **A controller's code is one spelling from the boundary on.** The
+  engine normalizes the controller's device id when the consent request
+  arrives (`NodeObserver::prompt_consent`), and the pairing lookup
+  compares normalized codes (`chat::established_pairing`, tested). Until
+  then the lookup was exact and everything after it normalized: a request
+  that spelled a trusted machine's id in another case read as a
+  stranger's at the lookup and as the trusted machine everywhere else — on
+  a host that remembers automatically, its offer replaced the trusted
+  machine's secret.
+- **The flag is dropped only when the controller reaches `Disconnected`**
+  (the first version also dropped it at `Idle`). A connect queued while
+  the role cannot register is still owed when the watchdog drops the role
+  to `Idle` and re-drives it; that connect would have established with no
+  offer.
+- **A pairing established by the host's ack consumes a standing "Always
+  allow"** for that machine (`chat::pairing_ack`). Left armed — it is,
+  when the two paired the other way round — it let a later request that
+  could not prove itself replace the pairing's secret.
+- **A remotely-woken turn's `connect` drops a flag left behind for the
+  same machine** (`chat::drop_owed_offer`); one owed to another peer
+  stays, it may belong to a connect in flight.
+- **A request that is declined, times out or is cancelled no longer
+  leaves the requester "online"**: the host back at rest reports what
+  presence knows about it (ADR-017).
+
+Known, and not fixed here:
+
+- The establish event names the session's peer through the engine's one
+  "current peer" slot, which an incoming request overwrites during a
+  handshake; with both roles live at once, whichever session ends writes
+  the other's row. The proper fix is the peer's id on the session's own
+  actions (`Action::SessionEstablished` / `Action::SessionEnded`).
+- A `Disconnected` change still in the event queue when the next connect
+  is issued clears that connect's flag. The pairing then completes at the
+  next locally started connect (the standing intent) — a delay, never an
+  unwanted pairing.

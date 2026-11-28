@@ -13,22 +13,26 @@
 //! leaves the machine: a beacon starts with an 8-byte tag, a hash of the
 //! pairing secret and the sender's id (neither is recoverable from it),
 //! which only lets the right listener pick the right key. The two ends of
-//! a pairing send under different tags, so the network cannot tell their
-//! beacons apart as one relationship.
+//! a pairing send under different tags, so someone watching only the
+//! broadcast cannot match their beacons as one relationship (someone who
+//! sees the unicast copies can — they are addressed to each other).
 //!
 //! A trusted machine is online from its first beacon until
-//! [`ONLINE_FOR_MS`] after its last one; the beacon also says whether it
-//! is sharing its screen. A machine that was never heard says nothing —
-//! the panel keeps showing no state for it rather than "offline", because
-//! silent and unreachable look the same from here (off, another network,
-//! or a firewall letting no beacon in). Presence is advisory only: no
-//! trust decision ever reads it. The panel needs no change: the listener
-//! raises the same `engine://peer` online/offline event a live session
-//! does. Windows' firewall must let UDP in on [`PRESENCE_PORT`] for
-//! beacons to arrive (the test kit's deploy script adds that rule); a
+//! [`ONLINE_FOR_MS`] after its last one; the beacon also says whether the
+//! machine allows being controlled. A machine that was never heard in this
+//! run says nothing — the panel keeps showing no state for it rather than
+//! "offline", because silent and unreachable look the same from here (off,
+//! another network, or a firewall letting no beacon in). A machine with a
+//! live session is online by the session's word, whatever its beacons do.
+//! Presence is advisory only: no trust decision ever reads it. The panel
+//! needs no change: the listener raises the same `engine://peer`
+//! online/offline event a live session does — and repeats "online" with
+//! every round, so a panel that attached its listener late catches up.
+//! Windows' firewall must let UDP in on [`PRESENCE_PORT`] for beacons to
+//! arrive (the script that installs the test kit adds that rule); a
 //! machine that cannot listen still sends.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -54,13 +58,21 @@ const TAG_LEN: usize = 8;
 const NONCE_LEN: usize = 12;
 /// The sealed part is at least the GCM tag.
 const MIN_PACKET: usize = TAG_LEN + NONCE_LEN + 16;
+/// Binding the port is retried while a previous instance of the app is
+/// still letting go of it (an update relaunch).
+const BIND_ATTEMPTS: usize = 20;
+const BIND_RETRY: Duration = Duration::from_millis(500);
+/// After any socket error that is not the idle timeout, so a persistent
+/// error (or a flood of oversize datagrams) cannot spin the core.
+const ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 /// What a beacon says. Sealed; only its format is public.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Beacon {
     v: u8,
     ts_ms: u64,
-    name: String,
+    /// The machine allows being controlled (its "share this machine"
+    /// setting), not that a session is live.
     sharing: bool,
 }
 
@@ -76,16 +88,27 @@ struct Seen {
 }
 
 /// One pairing as the beacon thread holds it between two reads of the
-/// list: no `Debug` — the secret is a full-control trust grant.
+/// list, with what a beacon FROM that machine needs already hashed. No
+/// `Debug` — the secret is a full-control trust grant.
 struct Peer {
     code: String,
     secret: [u8; 32],
+    tag: [u8; TAG_LEN],
+    key: [u8; 32],
 }
 
 /// Latest-wins table of the trusted machines whose beacons were heard.
 #[derive(Default)]
 pub struct Presence {
     seen: Mutex<HashMap<String, Seen>>,
+    /// Machines with a live session on this machine: the session says they
+    /// are there, and no silent beacon contradicts it while it lasts.
+    sessions: Mutex<HashSet<String>>,
+    /// The machine that last asked to control this one, from the request
+    /// until the host is back at rest — the request reports it online, and
+    /// a request that is declined, times out or is cancelled needs that
+    /// taken back.
+    consent: Mutex<Option<String>>,
 }
 
 impl Presence {
@@ -94,9 +117,35 @@ impl Presence {
         self.fresh(code, now_ms).is_some()
     }
 
-    /// Whether `code` is sharing its screen; `None` while it is not online.
+    /// Whether `code` allows being controlled; `None` while it is not heard.
     pub fn sharing(&self, code: &str, now_ms: u64) -> Option<bool> {
         self.fresh(code, now_ms).map(|entry| entry.sharing)
+    }
+
+    /// `code` asked to control this machine.
+    pub fn consent_requested(&self, code: &str) {
+        if let Ok(mut consent) = self.consent.lock() {
+            *consent = Some(crate::store::normalize_machine_code(code));
+        }
+    }
+
+    /// The machine that last asked to control this one — handed back once.
+    pub fn take_consent(&self) -> Option<String> {
+        self.consent.lock().ok()?.take()
+    }
+
+    /// A session with `code` established.
+    pub fn session_started(&self, code: &str) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.insert(crate::store::normalize_machine_code(code));
+        }
+    }
+
+    /// The session with `code` ended.
+    pub fn session_ended(&self, code: &str) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.remove(&crate::store::normalize_machine_code(code));
+        }
     }
 
     /// Note a beacon that opened for `code`. True when the machine just
@@ -150,10 +199,16 @@ impl Presence {
         let seen = self.seen.lock().ok()?;
         entry(&seen, code, now_ms).cloned()
     }
+
+    fn in_session(&self, code: &str) -> bool {
+        self.sessions
+            .lock()
+            .is_ok_and(|sessions| sessions.contains(code))
+    }
 }
 
 /// The not-yet-expired entry for `code`, if any.
-fn entry(seen: &HashMap<String, Seen>, code: &str, now_ms: u64) -> Option<&Seen> {
+fn entry<'a>(seen: &'a HashMap<String, Seen>, code: &str, now_ms: u64) -> Option<&'a Seen> {
     seen.get(code)
         .filter(|current| current.expires_at_ms > now_ms)
 }
@@ -211,23 +266,25 @@ fn pack(secret: &[u8], sender: &[u8], beacon: &Beacon, nonce: &[u8; NONCE_LEN]) 
     Some(packet)
 }
 
-/// Open a beacon `sender` sealed for this pairing. `None` when it is not
-/// one, malformed, not of this version, or too far from our clock.
-fn unpack(secret: &[u8], sender: &[u8], packet: &[u8], now_ms: u64) -> Option<Beacon> {
-    if !(MIN_PACKET..=MAX_PACKET).contains(&packet.len()) {
+/// Open a beacon from a pairing's far end, whose tag and key are already
+/// hashed. `None` when it is not one, malformed, not of this version, or
+/// too far from our clock.
+fn unpack(
+    the_tag: &[u8; TAG_LEN],
+    the_key: &[u8; 32],
+    packet: &[u8],
+    now_ms: u64,
+) -> Option<Beacon> {
+    if !(MIN_PACKET..=MAX_PACKET).contains(&packet.len()) || packet[..TAG_LEN] != the_tag[..] {
         return None;
     }
-    let the_tag = tag(secret, sender);
-    if packet[..TAG_LEN] != the_tag[..] {
-        return None;
-    }
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key(secret, sender)));
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(the_key));
     let plain = cipher
         .decrypt(
             Nonce::from_slice(&packet[TAG_LEN..TAG_LEN + NONCE_LEN]),
             Payload {
                 msg: &packet[TAG_LEN + NONCE_LEN..],
-                aad: &the_tag,
+                aad: the_tag,
             },
         )
         .ok()?;
@@ -241,13 +298,17 @@ fn unpack(secret: &[u8], sender: &[u8], packet: &[u8], now_ms: u64) -> Option<Be
 /// This machine's own beacon, and the device id its beacons are tagged with.
 fn own_beacon(app: &AppHandle) -> (Beacon, String) {
     let services = app.state::<crate::commands::AppServices>();
-    let store = services.store.lock().expect("store");
+    // A poisoned store lock is not a reason to stop telling the fleet this
+    // machine is here (house idiom).
+    let store = services
+        .store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let settings = store.settings();
     (
         Beacon {
             v: 1,
             ts_ms: crate::chat::now_ms(),
-            name: crate::commands::display_name(settings),
             sharing: settings.host_sharing,
         },
         crate::store::normalize_machine_code(&settings.device_id),
@@ -262,13 +323,14 @@ fn send_beacons(app: &AppHandle, socket: &UdpSocket, peers: &[Peer]) {
         return; // not registered yet: nobody could open it
     }
     let broadcast = SocketAddr::from(([255, 255, 255, 255], PRESENCE_PORT));
+    let sender = me.as_bytes();
     for peer in peers {
         let mut nonce = [0u8; NONCE_LEN];
         // Fail closed: never seal under a nonce that is not random.
         if getrandom::fill(&mut nonce).is_err() {
             return;
         }
-        let Some(packet) = pack(&peer.secret, me.as_bytes(), &beacon, &nonce) else {
+        let Some(packet) = pack(&peer.secret, sender, &beacon, &nonce) else {
             continue;
         };
         let _ = socket.send_to(&packet, broadcast);
@@ -290,11 +352,9 @@ fn accept(app: &AppHandle, packet: &[u8], from: SocketAddr, peers: &[Peer]) -> O
     }
     let now_ms = crate::chat::now_ms();
     for peer in peers {
-        let sender = peer.code.as_bytes();
-        if packet.len() <= TAG_LEN || packet[..TAG_LEN] != tag(&peer.secret, sender)[..] {
+        let Some(beacon) = unpack(&peer.tag, &peer.key, packet, now_ms) else {
             continue;
-        }
-        let beacon = unpack(&peer.secret, sender, packet, now_ms)?;
+        };
         let came_online = app
             .state::<crate::commands::AppServices>()
             .presence
@@ -316,10 +376,43 @@ fn tell(app: &AppHandle, code: &str, online: bool) {
 fn peers_of(app: &AppHandle) -> Vec<Peer> {
     crate::chat::presence_keys(app)
         .into_iter()
-        .map(|(code, secret)| Peer {
-            code: crate::store::normalize_machine_code(&code),
-            secret,
+        .map(|(code, secret)| {
+            let code = crate::store::normalize_machine_code(&code);
+            let sender = code.as_bytes();
+            Peer {
+                tag: tag(&secret, sender),
+                key: key(&secret, sender),
+                secret,
+                code,
+            }
         })
+        .collect()
+}
+
+/// Tell the panel, again, who is online right now. It only ever gets
+/// pushed "online" when a machine appears: a panel that attached its
+/// listener after that moment (the last machine to start) would otherwise
+/// show no state for the others until each left and came back.
+fn retell(app: &AppHandle, peers: &[Peer]) {
+    let now_ms = crate::chat::now_ms();
+    let services = app.state::<crate::commands::AppServices>();
+    for peer in peers {
+        if services.presence.is_online(&peer.code, now_ms) {
+            tell(app, &peer.code, true);
+        }
+    }
+}
+
+/// The machines gone silent. A machine with a live session is not
+/// reported: the session says it is there, and its going is the session's
+/// to report when it ends.
+fn gone_silent(app: &AppHandle) -> Vec<String> {
+    let services = app.state::<crate::commands::AppServices>();
+    services
+        .presence
+        .expire(crate::chat::now_ms())
+        .into_iter()
+        .filter(|code| !services.presence.in_session(code))
         .collect()
 }
 
@@ -336,6 +429,7 @@ fn run(app: AppHandle, socket: UdpSocket) {
             // A pairing made or removed since the last round is picked up here.
             peers = peers_of(&app);
             send_beacons(&app, &socket, &peers);
+            retell(&app, &peers);
             last_sent = Instant::now();
         }
         match socket.recv_from(&mut buffer) {
@@ -344,30 +438,47 @@ fn run(app: AppHandle, socket: UdpSocket) {
                     tell(&app, &code, true);
                 }
             }
-            // A timeout (nothing arrived) or a datagram larger than the
-            // buffer: neither is a beacon.
-            Err(_) => {}
+            // The idle tick, an oversize datagram, or a socket error.
+            Err(err) => {
+                if !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) {
+                    std::thread::sleep(ERROR_BACKOFF);
+                }
+            }
         }
-        for code in app
-            .state::<crate::commands::AppServices>()
-            .presence
-            .expire(crate::chat::now_ms())
-        {
+        for code in gone_silent(&app) {
             tell(&app, &code, false);
         }
     }
+}
+
+fn bind_listener() -> std::io::Result<UdpSocket> {
+    let mut last = std::io::Error::other("port not tried");
+    for attempt in 0..BIND_ATTEMPTS {
+        match UdpSocket::bind(("0.0.0.0", PRESENCE_PORT)) {
+            Ok(socket) => {
+                socket.set_broadcast(true)?;
+                socket.set_read_timeout(Some(Duration::from_secs(1)))?;
+                return Ok(socket);
+            }
+            Err(err) => {
+                last = err;
+                if attempt + 1 < BIND_ATTEMPTS {
+                    std::thread::sleep(BIND_RETRY);
+                }
+            }
+        }
+    }
+    Err(last)
 }
 
 /// Start the presence thread. Silently does nothing when the port cannot be
 /// bound (another program holds it): presence is a convenience, never a
 /// reason to fail.
 pub fn spawn(app: AppHandle) {
-    let bound = UdpSocket::bind(("0.0.0.0", PRESENCE_PORT)).and_then(|socket| {
-        socket.set_broadcast(true)?;
-        socket.set_read_timeout(Some(Duration::from_secs(1)))?;
-        Ok(socket)
-    });
-    let socket = match bound {
+    let socket = match bind_listener() {
         Ok(socket) => socket,
         Err(err) => {
             eprintln!("[presence] not started, UDP port {PRESENCE_PORT}: {err}");
@@ -396,9 +507,13 @@ mod tests {
         Beacon {
             v: 1,
             ts_ms,
-            name: "LAPTOP".to_owned(),
             sharing: true,
         }
+    }
+
+    /// What the listener holds for beacons from LAPTOP under pairing A.
+    fn listener(secret: &[u8], sender: &[u8]) -> ([u8; TAG_LEN], [u8; 32]) {
+        (tag(secret, sender), key(secret, sender))
     }
 
     fn address(last: u8) -> SocketAddr {
@@ -408,24 +523,32 @@ mod tests {
     #[test]
     fn a_beacon_opens_only_for_its_pairing_and_its_sender() {
         let packet = pack(&SECRET_A, LAPTOP, &sample(1_000), &NONCE).expect("packs");
+        let (tag_a, key_a) = listener(&SECRET_A, LAPTOP);
         assert_eq!(
-            unpack(&SECRET_A, LAPTOP, &packet, 1_000),
+            unpack(&tag_a, &key_a, &packet, 1_000),
             Some(sample(1_000)),
             "the paired machine reads it"
         );
+        let (tag_b, key_b) = listener(&SECRET_B, LAPTOP);
         assert_eq!(
-            unpack(&SECRET_B, LAPTOP, &packet, 1_000),
+            unpack(&tag_b, &key_b, &packet, 1_000),
             None,
             "nobody else does"
         );
         // The same pairing's other end sends under another tag, so the two
         // cannot be told apart on the network as one relationship.
-        assert_eq!(unpack(&SECRET_A, DESKTOP, &packet, 1_000), None);
+        let (tag_other_end, key_other_end) = listener(&SECRET_A, DESKTOP);
+        assert_eq!(
+            unpack(&tag_other_end, &key_other_end, &packet, 1_000),
+            None,
+            "not under the other end's key"
+        );
         assert_ne!(tag(&SECRET_A, LAPTOP), tag(&SECRET_A, DESKTOP));
         assert_ne!(key(&SECRET_A, LAPTOP), key(&SECRET_A, DESKTOP));
         assert_eq!(&packet[..TAG_LEN], &tag(&SECRET_A, LAPTOP)[..]);
-        // Nothing readable: the machine's name is not in the packet.
-        assert!(!packet.windows(6).any(|window| window == b"LAPTOP"));
+        // Nothing readable: no field name or value shows in the sealed text.
+        assert!(!packet.windows(7).any(|window| window == b"sharing"));
+        assert!(!packet.windows(5).any(|window| window == b"ts_ms"));
     }
 
     #[test]
@@ -440,18 +563,19 @@ mod tests {
     #[test]
     fn a_changed_or_replayed_beacon_is_dropped() {
         let packet = pack(&SECRET_A, LAPTOP, &sample(1_000), &NONCE).expect("packs");
+        let (tag_a, key_a) = listener(&SECRET_A, LAPTOP);
         let mut changed = packet.clone();
         let last = changed.len() - 1;
         changed[last] ^= 0x01;
         assert_eq!(
-            unpack(&SECRET_A, LAPTOP, &changed, 1_000),
+            unpack(&tag_a, &key_a, &changed, 1_000),
             None,
             "one bit flipped"
         );
         let mut other_tag = packet.clone();
         other_tag[0] ^= 0x01;
         assert_eq!(
-            unpack(&SECRET_A, LAPTOP, &other_tag, 1_000),
+            unpack(&tag_a, &key_a, &other_tag, 1_000),
             None,
             "tag touched"
         );
@@ -482,36 +606,30 @@ mod tests {
     #[test]
     fn a_beacon_far_from_our_clock_is_dropped() {
         let now = 10_000_000;
+        let (tag_a, key_a) = listener(&SECRET_A, LAPTOP);
         let fresh = pack(&SECRET_A, LAPTOP, &sample(now + CLOCK_SKEW_MS), &NONCE).expect("packs");
         assert!(
-            unpack(&SECRET_A, LAPTOP, &fresh, now).is_some(),
+            unpack(&tag_a, &key_a, &fresh, now).is_some(),
             "just inside the window"
         );
         let late =
             pack(&SECRET_A, LAPTOP, &sample(now + CLOCK_SKEW_MS + 1), &NONCE).expect("packs");
-        assert_eq!(
-            unpack(&SECRET_A, LAPTOP, &late, now),
-            None,
-            "just outside it"
-        );
+        assert_eq!(unpack(&tag_a, &key_a, &late, now), None, "just outside it");
         let early =
             pack(&SECRET_A, LAPTOP, &sample(now - CLOCK_SKEW_MS - 1), &NONCE).expect("packs");
-        assert_eq!(
-            unpack(&SECRET_A, LAPTOP, &early, now),
-            None,
-            "from the past"
-        );
+        assert_eq!(unpack(&tag_a, &key_a, &early, now), None, "from the past");
     }
 
     #[test]
     fn packets_of_the_wrong_size_or_version_are_dropped() {
+        let (tag_a, key_a) = listener(&SECRET_A, LAPTOP);
         assert_eq!(
-            unpack(&SECRET_A, LAPTOP, &[0u8; MIN_PACKET - 1], 1_000),
+            unpack(&tag_a, &key_a, &[0u8; MIN_PACKET - 1], 1_000),
             None,
             "too short"
         );
         assert_eq!(
-            unpack(&SECRET_A, LAPTOP, &[0u8; MAX_PACKET + 1], 1_000),
+            unpack(&tag_a, &key_a, &[0u8; MAX_PACKET + 1], 1_000),
             None,
             "too long"
         );
@@ -519,25 +637,25 @@ mod tests {
         old.v = 2;
         let packet = pack(&SECRET_A, LAPTOP, &old, &NONCE).expect("packs");
         assert_eq!(
-            unpack(&SECRET_A, LAPTOP, &packet, 1_000),
+            unpack(&tag_a, &key_a, &packet, 1_000),
             None,
             "another version"
         );
         // Sealed text that is not a beacon.
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key(&SECRET_A, LAPTOP)));
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_a));
         let sealed = cipher
             .encrypt(
                 Nonce::from_slice(&NONCE),
                 Payload {
                     msg: b"{}",
-                    aad: &tag(&SECRET_A, LAPTOP),
+                    aad: &tag_a,
                 },
             )
             .expect("seals");
-        let mut packet = tag(&SECRET_A, LAPTOP).to_vec();
+        let mut packet = tag_a.to_vec();
         packet.extend_from_slice(&NONCE);
         packet.extend_from_slice(&sealed);
-        assert_eq!(unpack(&SECRET_A, LAPTOP, &packet, 1_000), None);
+        assert_eq!(unpack(&tag_a, &key_a, &packet, 1_000), None);
     }
 
     #[test]
@@ -586,5 +704,18 @@ mod tests {
         );
         assert!(presence.is_online("a", later));
         assert_eq!(presence.address_of("a", later), Some(address(2)));
+    }
+
+    #[test]
+    fn only_a_machine_with_a_live_session_is_kept_while_its_beacons_stop() {
+        let presence = Presence::default();
+        presence.session_started(" 11275E319B21A48C ");
+        assert!(
+            presence.in_session("11275e319b21a48c"),
+            "one spelling of the code"
+        );
+        assert!(!presence.in_session("d76d546373ad6467"));
+        presence.session_ended("11275e319b21a48c");
+        assert!(!presence.in_session("11275e319b21a48c"));
     }
 }

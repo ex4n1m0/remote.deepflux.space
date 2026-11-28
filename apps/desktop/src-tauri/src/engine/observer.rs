@@ -167,6 +167,14 @@ impl NodeObserver for EngineObserver {
         message_id: &str,
         account_proof: Option<&protocol::signaling::AccountProof>,
     ) {
+        // One spelling of the controller's code from the boundary on
+        // (2026-11-28, security review F1): the pairing lookup, the proof
+        // check, the rows and the panel's keys all compare lower-case
+        // codes, and a request that spelled a trusted machine's id in
+        // another case used to read as a stranger's here — and as the
+        // trusted machine everywhere else.
+        let controller_device_id = crate::store::normalize_machine_code(controller_device_id);
+        let controller_device_id = controller_device_id.as_str();
         self.shared
             .set_pending_consent(Some(controller_device_id.to_owned()));
         self.shared

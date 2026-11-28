@@ -152,7 +152,8 @@ schemas/fixtures — do not extend them):
    `account_fixtures` export are deleted; `POST /api/account` plus its TS
    mirror/fixtures stay deployed untouched until the 0.10.0 client soaks,
    then are deleted server-side in a follow-up deploy.
-4. **Chat inbox envelopes = sealed JSON** (`PUT/GET /api/chat`, ADR-005):
+4. **Chat inbox envelopes = sealed JSON** (`PUT/GET /api/chat`, POST taken
+   for the send too; ADR-005):
    `ChatEnvelope {v, from, nonce_hex, ct_hex, ts_ms}`, AES-256-GCM sealed
    client-side under the pairing secret; the server stores ciphertext
    only. `CHAT_PROTOCOL_VERSION` is currently **1**; the contract lives in

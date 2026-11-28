@@ -348,10 +348,21 @@ pub fn pairings(app: &AppHandle) -> Vec<Pairing> {
 
 pub fn pairing_for(app: &AppHandle, code: &str) -> Option<Pairing> {
     purge_stale_pending(app);
-    read_pairings(app)
-        .pairings
-        .into_iter()
+    established_pairing(&read_pairings(app).pairings, code)
+}
+
+/// The established pairing for `code`, compared as one spelling of the
+/// code (rows are stored normalized). Until 2026-11-28 the comparison was
+/// exact: a controller that spelled a trusted machine's id in another case
+/// read as a stranger here, while everything after it — the intent, the
+/// rows — normalized, so on a no-ask host its offer replaced the trusted
+/// machine's secret (security review, F1).
+fn established_pairing(pairings: &[Pairing], code: &str) -> Option<Pairing> {
+    let code = crate::store::normalize_machine_code(code);
+    pairings
+        .iter()
         .find(|p| p.code == code && !p.pending_ack)
+        .cloned()
 }
 
 /// Controller-side housekeeping: un-acked offers expire — the host chose
@@ -517,6 +528,12 @@ pub fn pairing_ack(app: &AppHandle, code: &str) {
     let code = code.trim().to_lowercase();
     if let Some(p) = doc.pairings.iter_mut().find(|p| p.code == code) {
         p.pending_ack = false;
+        // The pairing is established, so a standing "Always allow" for this
+        // machine has served its purpose. Left armed (it is when the two
+        // paired the other way round), it would let a later request that
+        // cannot prove itself replace this pairing's secret (security
+        // review 2026-11-28, F5).
+        doc.remembered.retain(|c| *c != code);
         write_pairings(app, &doc);
     }
 }
@@ -1281,9 +1298,20 @@ pub fn inbox_send_agent(
         fleet_call_id,
     )
     .ok_or_else(|| "sealing failed".to_owned())?;
+    inbox_put(base_url, token, to, &env)
+}
+
+/// Put one sealed envelope on `to`'s inbox. The service's contract is
+/// `PUT /api/chat` (RD-022; `services/signaling/lib/chat-server.ts`); the
+/// deployed service answered 405 to everything else. Until 2026-11-28 this
+/// sent POST, so against the real service no out-of-session message ever
+/// left the machine: neither machine chat nor `fleet_run` worked, and no
+/// test looked at the method (found by the first live three-machine run).
+/// The service now takes POST too, for clients released before the fix.
+fn inbox_put(base_url: &str, token: &str, to: &str, env: impl Serialize) -> Result<(), String> {
     let http = node_runtime::http::https_agent(Duration::from_secs(15), "remote-desktop-chat");
     let response = http
-        .post(&chat_api(base_url))
+        .put(&chat_api(base_url))
         .set("Authorization", format!("Bearer {token}").as_str())
         .send_json(json!({ "to": to, "envelope": env }))
         .map_err(|e| format!("inbox send: {e}"))?;
@@ -1547,6 +1575,20 @@ pub fn owe_pair_offer(app: &AppHandle, code: &str) {
         Some(crate::store::normalize_machine_code(code));
 }
 
+/// Drop the owed offer when it is for `code`. A remotely-woken turn owes
+/// nothing and must not inherit what a local connect to the same machine
+/// left behind (a refused or cancelled one leaves its flag until the
+/// controller next comes to rest); one owed to another peer may belong to
+/// a connect still in flight and stays.
+pub fn drop_owed_offer(app: &AppHandle, code: &str) {
+    let code = crate::store::normalize_machine_code(code);
+    let services = app.state::<crate::commands::AppServices>();
+    let mut trust = services.trust.lock().expect("trust state");
+    if trust.owed_pair_offer.as_ref() == Some(&code) {
+        trust.owed_pair_offer = None;
+    }
+}
+
 /// Does the owed offer apply to the session that just established? It
 /// does only when all three hold: we owe an offer, it is for this peer,
 /// and WE are the controller (the node's word for the session — never
@@ -1662,6 +1704,27 @@ mod tests {
     }
 
     #[test]
+    fn a_trusted_machines_code_is_recognized_in_any_case() {
+        // Security review F1: everything after this lookup normalized, the
+        // lookup did not — a claimed upper-case id read as a stranger here
+        // and as the trusted machine everywhere after.
+        let rows = vec![Pairing {
+            code: "11275e319b21a48c".to_owned(),
+            secret_hex: SECRET_A.to_owned(),
+            created_ms: 0,
+            pending_ack: false,
+            role: "host".to_owned(),
+            name: None,
+        }];
+        let found = established_pairing(&rows, " 11275E319B21A48C ").expect("the trusted machine");
+        assert_eq!(found.code, "11275e319b21a48c");
+        assert!(
+            established_pairing(&rows, "d76d546373ad6467").is_none(),
+            "another machine is still a stranger"
+        );
+    }
+
+    #[test]
     fn only_established_pairings_with_a_whole_secret_beacon() {
         let row = |code: &str, secret_hex: &str, pending_ack: bool| Pairing {
             code: code.to_owned(),
@@ -1682,6 +1745,79 @@ mod tests {
         assert_eq!(keys.len(), 1, "one pairing, one key");
         assert_eq!(keys[0].0, "11275e319b21a48c");
         assert_eq!(&keys[0].1[..4], &[0xaa, 0x9d, 0x6c, 0x50]);
+    }
+
+    /// A one-shot stand-in for the signaling service's inbox: takes the
+    /// first request in full, answers 200 `{"ok":true}`, and hands back
+    /// exactly what it received.
+    fn inbox_service() -> (String, std::thread::JoinHandle<String>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let service = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("timeout");
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let so_far = String::from_utf8_lossy(&raw);
+                let body_at = so_far.find("\r\n\r\n").map(|at| at + 4);
+                let body_len = body_at
+                    .and_then(|at| {
+                        so_far[..at].lines().find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                        })
+                    })
+                    .unwrap_or(0);
+                if body_at.is_some_and(|at| raw.len() >= at + body_len) {
+                    break;
+                }
+                let read = stream.read(&mut chunk).expect("read");
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..read]);
+            }
+            let body = "{\"ok\":true}";
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+        (base, service)
+    }
+
+    #[test]
+    fn an_out_of_session_message_is_put_on_the_inbox() {
+        // RD-022: the service takes `PUT /api/chat` and answers 405 to
+        // anything else. This sent POST until 2026-11-28 — no out-of-session
+        // message ever reached the real service.
+        let (base, service) = inbox_service();
+        let envelope = json!({ "v": 1, "from": "11275e319b21a48c", "ciphertext": "00" });
+        let sent = inbox_put(&base, "device-token", "d76d546373ad6467", envelope);
+        let request = service.join().expect("service thread");
+        assert_eq!(sent, Ok(()), "the service took it");
+        let (head, body) = request.split_once("\r\n\r\n").expect("headers, then body");
+        let mut lines = head.lines();
+        assert_eq!(lines.next(), Some("PUT /api/chat HTTP/1.1"));
+        let headers = lines.map(str::to_ascii_lowercase).collect::<Vec<_>>();
+        assert!(
+            headers
+                .iter()
+                .any(|line| line == "authorization: bearer device-token"),
+            "the device token rides the header: {headers:?}"
+        );
+        let sent_body: serde_json::Value = serde_json::from_str(body).expect("JSON body");
+        assert_eq!(sent_body["to"], "d76d546373ad6467");
+        assert_eq!(sent_body["envelope"]["ciphertext"], "00");
     }
 
     const SECRET_A: &str = "aa9d6c507d4a3e2f1b8c7d6e5f4a3b2c1908a7b6c5d4e3f2a1b0c9d8e7f6a5b4";
