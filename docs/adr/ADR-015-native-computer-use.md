@@ -203,3 +203,37 @@ or a failed capture. Against a machine that shares without video, after a
 session with one that has video, that was the last machine's picture,
 returned as fresh, and a click used its coordinates on the new machine.
 A request now gets its own shot or nothing (`ShotSlot::capture`, tested).
+
+## Errata — two assistants answering each other for good (2026-11-29)
+
+Seen live on the three test machines after a night of fleet runs: from
+00:56 the assistants kept answering each other, a model call every 5.5
+seconds on each side in turn, until the kits were stopped at 01:41. The
+stored conversations show it plainly — "Acknowledged — nothing to execute
+here either", "Agreed — loop closed on this side too", then
+"FAILED — could not complete the instruction…" ping-ponging between
+them, 476 times on one pair.
+
+The wake rule was: an agent-written arrival wakes the assistant unless
+this machine has a question of its own still waiting for its answer. An
+ANSWER is agent-written too, and so is a refusal to take an instruction —
+so an answer that arrived where no question was pending (a fleet id that
+had expired or belonged to another machine's call) was taken for a new
+instruction, answered, the answer was taken for an instruction on the
+other side, and so on; once both wake budgets were spent the refusals
+kept it going by themselves.
+
+Now:
+
+- an assistant's answer or refusal carries a reply mark inside the sealed
+  payload (`ChatPayload::reply`, additive-optional) and never wakes;
+- a refusal is recognised by its text as well, so a peer that predates
+  the mark cannot start it again (the live chat wire carries no mark);
+- a machine sends any one peer at most one refusal a minute;
+- the refusal says what the limit is ("too many instructions in the last
+  10 minutes"), not "try again in a minute".
+
+Left as it was: over the live chat wire an answer is kept quiet by the
+question rule only, so a second agent-written message right after an
+answer still wakes — bounded by the wake budget (4 in 10 minutes), and
+the refusals that follow no longer travel.

@@ -54,8 +54,20 @@ const STEP_BUDGET_ERROR: &str = "step budget spent without a report";
 /// for one.
 const NO_ANSWER_TEXT: &str = "(the assistant ended without an answer)";
 /// Sent to a machine whose instruction did not start a turn here.
-pub(crate) const NOT_TAKEN_REPLY: &str =
-    "this machine's assistant is busy, or was woken too often just now — try again in a minute";
+pub(crate) const NOT_TAKEN_REPLY: &str = "this machine's assistant is busy, or has taken too \
+ many instructions in the last 10 minutes — try again later";
+/// At most one refusal a minute per peer (2026-11-29). A refusal is a
+/// message an assistant can be woken by on a peer that predates the reply
+/// mark, and its answer is refused again: the rate is what ends that.
+const FAILURE_REPLY_MIN_GAP_MS: u64 = 60_000;
+static LAST_FAILURE_REPLY: Mutex<std::collections::HashMap<String, u64>> =
+    Mutex::new(std::collections::HashMap::new());
+
+/// Pure core of the rate: a refusal may go out when none was sent to that
+/// peer in the last [`FAILURE_REPLY_MIN_GAP_MS`].
+fn failure_reply_allowed(last: Option<u64>, now: u64) -> bool {
+    last.is_none_or(|last| now.saturating_sub(last) >= FAILURE_REPLY_MIN_GAP_MS)
+}
 
 /// Events → UI (`assistant://…`). Text + metadata only — never secrets.
 #[derive(Clone, serde::Serialize)]
@@ -919,17 +931,12 @@ fn send_agent_reply(
         (s.signaling_base_url, s.device_token, s.device_id)
     };
     crate::chat::record_outgoing(app, &code, "agent", text);
+    // An answer to a fleet instruction is marked as a reply: no assistant
+    // is ever woken by it — not even where the call is not pending (an
+    // expired id, another machine's call), which is how two assistants
+    // came to answer each other for good (2026-11-29).
     if let Some(id) = fleet_call_id {
-        return crate::chat::inbox_send_agent(
-            app,
-            &base_url,
-            &token,
-            &me,
-            &code,
-            text,
-            true,
-            Some(id),
-        );
+        return crate::chat::inbox_send_reply(app, &base_url, &token, &me, &code, text, Some(id));
     }
     let status = services
         .engine
@@ -965,7 +972,21 @@ pub(crate) fn send_failure_reply(
     reason: &str,
     fleet_call_id: Option<&str>,
 ) {
-    let text = format!("FAILED — could not complete the instruction: {reason}");
+    let code = peer.trim().to_lowercase();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    {
+        let mut last = LAST_FAILURE_REPLY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !failure_reply_allowed(last.get(&code).copied(), now) {
+            return;
+        }
+        last.insert(code, now);
+    }
+    let text = format!("{}{reason}", crate::chat::FAILURE_NOTICE_PREFIX);
     if let Err(err) = send_agent_reply(app, peer, &text, fleet_call_id) {
         eprintln!("[assistant] failure reply to {peer} failed: {err}");
     }
@@ -1286,6 +1307,19 @@ pub fn agent_reset(app: AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_peer_gets_at_most_one_refusal_a_minute() {
+        assert!(failure_reply_allowed(None, 1_000));
+        assert!(!failure_reply_allowed(
+            Some(1_000),
+            1_000 + FAILURE_REPLY_MIN_GAP_MS - 1
+        ));
+        assert!(failure_reply_allowed(
+            Some(1_000),
+            1_000 + FAILURE_REPLY_MIN_GAP_MS
+        ));
+    }
+
     use super::*;
 
     #[test]

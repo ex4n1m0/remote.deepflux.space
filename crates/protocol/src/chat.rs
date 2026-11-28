@@ -88,6 +88,19 @@ pub struct ChatPayload {
     /// ordinary agent/human chat).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fleet_call_id: Option<String>,
+    /// True for an assistant's ANSWER, or its refusal to take an
+    /// instruction — never an instruction itself. The receiver's assistant
+    /// is not woken by it, and it is never answered (2026-11-29: two
+    /// assistants answering each other's refusals looped forever).
+    /// Additive-optional, like `fleet_call_id`: a receiver that predates it
+    /// ignores the field.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reply: bool,
+}
+
+/// `skip_serializing_if` for a flag that is off by default.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Payload layout version carried by [`ChatPayload`] (the sealed JSON).
@@ -136,6 +149,7 @@ mod tests {
             ts_ms: 1_750_000_000_000,
             agent: false,
             fleet_call_id: None,
+            reply: false,
         };
         let json = serde_json::to_string(&env).expect("serialize");
         let expected = format!(
@@ -179,6 +193,7 @@ mod tests {
             ts_ms: 1_750_000_000_000,
             agent: true,
             fleet_call_id: Some("fleet-1".to_owned()),
+            reply: false,
         };
         let json = serde_json::to_string(&env).expect("serialize");
         assert!(json.contains("\"agent\":true"));
@@ -197,6 +212,7 @@ mod tests {
             body: "reboot the lab pc".to_owned(),
             agent: true,
             fleet_call_id: Some("fleet-7".to_owned()),
+            reply: false,
         };
         let json = payload.to_json();
         assert!(

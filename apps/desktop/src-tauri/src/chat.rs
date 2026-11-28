@@ -848,7 +848,9 @@ pub fn record_incoming(app: &AppHandle, peer: &str, id: u64, ts_ms: u64, sender:
     // human ask (an unanswered "to-agent" below) must NOT wake — that is
     // the answer coming home, not an instruction (the same wire bit
     // carries both meanings).
-    if sender == "agent" && should_wake_for_agent_line(&existing) {
+    // The wire has no reply mark: an answer here is kept quiet by the
+    // ask rule, a refusal by its text.
+    if sender == "agent" && agent_arrival_wakes(false, body, true, true, &existing) {
         // In-session arrivals carry no fleet correlation (the live chat
         // wire has no fleet id field) — the reply rides back plain.
         let taken = app
@@ -915,6 +917,7 @@ pub fn record_incoming_inbox(
     agent_bit: bool,
     body: &str,
     fleet_call_id: Option<String>,
+    reply: bool,
     allow_remote_agent_instructions: bool,
 ) -> bool {
     let existing = history(app, peer);
@@ -953,7 +956,9 @@ pub fn record_incoming_inbox(
         .map(|store| store.settings().allow_remote_agent_instructions)
         .unwrap_or(false);
     if !is_reply_to_our_fleet_call(app, fleet_call_id.as_deref())
-        && inbox_should_wake(
+        && agent_arrival_wakes(
+            reply,
+            body,
             agent_bit,
             inbox_opt_in_confirmed(allow_remote_agent_instructions, allow_live),
             &existing,
@@ -1169,6 +1174,31 @@ fn seal(
     agent: bool,
     fleet_call_id: Option<&str>,
 ) -> Option<ChatEnvelope> {
+    seal_payload(
+        secret_hex,
+        from,
+        to,
+        ts_ms,
+        body,
+        agent,
+        fleet_call_id,
+        false,
+    )
+}
+
+/// [`seal`] with the reply mark: an assistant's answer or refusal carries
+/// it, and the receiver never wakes its assistant on it.
+#[allow(clippy::too_many_arguments)] // envelope routing fields + agent bit + fleet id + reply mark
+fn seal_payload(
+    secret_hex: &str,
+    from: &str,
+    to: &str,
+    ts_ms: u64,
+    body: &str,
+    agent: bool,
+    fleet_call_id: Option<&str>,
+    reply: bool,
+) -> Option<ChatEnvelope> {
     let key_bytes = hex_decode(secret_hex)?;
     let key = Key::<Aes256Gcm>::from_slice(&key_bytes);
     let cipher = Aes256Gcm::new(key);
@@ -1189,6 +1219,7 @@ fn seal(
             body: body.to_owned(),
             agent,
             fleet_call_id: fleet_call_id.map(str::to_owned),
+            reply,
         }
         .to_json()
     } else {
@@ -1307,6 +1338,67 @@ pub fn inbox_send_agent(
     )
     .ok_or_else(|| "sealing failed".to_owned())?;
     inbox_put(base_url, token, to, &env)
+}
+
+/// An assistant's answer or refusal (`agent/mod.rs::send_agent_reply`):
+/// the agent bit, and the reply mark inside the seal.
+pub fn inbox_send_reply(
+    app: &AppHandle,
+    base_url: &str,
+    token: &str,
+    from: &str,
+    to: &str,
+    body: &str,
+    fleet_call_id: Option<&str>,
+) -> Result<(), String> {
+    let Some(pairing) = pairing_for(app, to) else {
+        return Err(format!(
+            "no pairing with {to} — connect once to establish chat"
+        ));
+    };
+    let ts = now_ms();
+    let env = seal_payload(
+        &pairing.secret_hex,
+        from,
+        to,
+        ts,
+        body,
+        true,
+        fleet_call_id,
+        true,
+    )
+    .ok_or_else(|| "sealing failed".to_owned())?;
+    inbox_put(base_url, token, to, &env)
+}
+
+/// How a refusal to take an instruction begins (`agent::send_failure_reply`).
+/// A line that begins so is a reply, whatever else it says.
+pub(crate) const FAILURE_NOTICE_PREFIX: &str = "FAILED — could not complete the instruction:";
+
+/// Is this agent-authored line an answer or a refusal rather than an
+/// instruction? The mark inside the seal says so; and a refusal notice is
+/// recognised by its text too, so a peer that predates the mark cannot
+/// start the loop again.
+fn is_agent_reply(marked: bool, body: &str) -> bool {
+    marked || body.starts_with(FAILURE_NOTICE_PREFIX)
+}
+
+/// The wake decision for an arriving agent-authored line, with the reply
+/// rule in front of everything else: a reply never wakes, so no assistant
+/// ever answers one, so two assistants can never keep each other talking.
+/// Until 2026-11-29 only a question of our own still waiting kept an
+/// arrival quiet; any other agent line — an answer or a refusal included —
+/// was taken for a new instruction, and on the test fleet two assistants
+/// answered each other's refusals for most of an hour, a model call each
+/// round.
+fn agent_arrival_wakes(
+    marked_reply: bool,
+    body: &str,
+    agent_bit: bool,
+    allow: bool,
+    prior: &[ChatLine],
+) -> bool {
+    !is_agent_reply(marked_reply, body) && inbox_should_wake(agent_bit, allow, prior)
 }
 
 /// Put one sealed envelope on `to`'s inbox. The service's contract is
@@ -1453,9 +1545,15 @@ pub fn inbox_drain(app: &AppHandle, base_url: &str, token: &str, me: &str) -> us
         // The authoritative sender kind rides INSIDE the seal: a v2 JSON
         // payload carries the agent bit + fleet id; a v1 payload is plain
         // text (the peer's human — the pre-slice-2 behavior, unchanged).
-        let (agent_bit, text, fleet_call_id) = match ChatPayload::parse(&body) {
-            Some(payload) => (payload.agent, payload.body, payload.fleet_call_id),
-            None => (false, body, None),
+        let (agent_bit, text, fleet_call_id, reply) = match ChatPayload::parse(&body) {
+            // `reply` (2026-11-29): an answer or refusal never wakes.
+            Some(payload) => (
+                payload.agent,
+                payload.body,
+                payload.fleet_call_id,
+                payload.reply,
+            ),
+            None => (false, body, None, false),
         };
         let stored = record_incoming_inbox(
             app,
@@ -1465,6 +1563,7 @@ pub fn inbox_drain(app: &AppHandle, base_url: &str, token: &str, me: &str) -> us
             agent_bit,
             &text,
             fleet_call_id,
+            reply,
             allow_remote,
         );
         if stored {
@@ -1990,6 +2089,61 @@ mod tests {
         // Once the reply landed, the next agent-bit arrival wakes again.
         let answered = [line("to-agent", 1), line("peer-agent", 2)];
         assert!(inbox_should_wake(true, true, &answered));
+    }
+
+    #[test]
+    fn an_answer_or_a_refusal_never_wakes_the_assistant() {
+        // 2026-11-29: two assistants answered each other's refusals forever.
+        assert!(is_agent_reply(true, "anything at all"));
+        assert!(is_agent_reply(
+            false,
+            "FAILED — could not complete the instruction: this machine's assistant is busy"
+        ));
+        assert!(!is_agent_reply(false, "reboot the lab pc"));
+        assert!(!is_agent_reply(
+            false,
+            "it FAILED — could not complete the instruction: x"
+        ));
+        // In front of the wake gate, whatever the gate would say.
+        assert!(!agent_arrival_wakes(true, "the answer", true, true, &[]));
+        assert!(!agent_arrival_wakes(
+            false,
+            "FAILED — could not complete the instruction: busy",
+            true,
+            true,
+            &[]
+        ));
+        assert!(agent_arrival_wakes(false, "run hostname", true, true, &[]));
+        assert!(!agent_arrival_wakes(true, "run hostname", true, true, &[]));
+        // The mark rides inside the seal…
+        let env = seal_payload(
+            SECRET_A,
+            "abcdef0123456789",
+            "1111111111111111",
+            42,
+            "done",
+            true,
+            None,
+            true,
+        )
+        .expect("seal");
+        let pt = open(SECRET_A, "1111111111111111", &env).expect("open");
+        let payload = ChatPayload::parse(&pt).expect("v2 payload");
+        assert!(payload.agent);
+        assert!(payload.reply);
+        // …and an instruction does not carry it.
+        let env = seal(
+            SECRET_A,
+            "abcdef0123456789",
+            "1111111111111111",
+            42,
+            "run hostname",
+            true,
+            None,
+        )
+        .expect("seal");
+        let pt = open(SECRET_A, "1111111111111111", &env).expect("open");
+        assert!(!ChatPayload::parse(&pt).expect("v2 payload").reply);
     }
 
     #[test]
