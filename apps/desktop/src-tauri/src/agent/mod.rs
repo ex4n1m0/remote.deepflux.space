@@ -56,17 +56,19 @@ const NO_ANSWER_TEXT: &str = "(the assistant ended without an answer)";
 /// Sent to a machine whose instruction did not start a turn here.
 pub(crate) const NOT_TAKEN_REPLY: &str = "this machine's assistant is busy, or has taken too \
  many instructions in the last 10 minutes — try again later";
-/// At most one refusal a minute per peer (2026-11-29). A refusal is a
-/// message an assistant can be woken by on a peer that predates the reply
-/// mark, and its answer is refused again: the rate is what ends that.
-const FAILURE_REPLY_MIN_GAP_MS: u64 = 60_000;
-static LAST_FAILURE_REPLY: Mutex<std::collections::HashMap<String, u64>> =
+/// At most one not-taken reply a minute per peer (2026-11-29). Such a
+/// reply is a message an assistant can be woken by on a peer that predates
+/// the reply mark, and its answer is refused again: the rate is what ends
+/// that. Only these: a report about a turn that WAS taken always goes out.
+const NOT_TAKEN_MIN_GAP_MS: u64 = 60_000;
+static LAST_NOT_TAKEN: Mutex<std::collections::HashMap<String, u64>> =
     Mutex::new(std::collections::HashMap::new());
 
-/// Pure core of the rate: a refusal may go out when none was sent to that
-/// peer in the last [`FAILURE_REPLY_MIN_GAP_MS`].
-fn failure_reply_allowed(last: Option<u64>, now: u64) -> bool {
-    last.is_none_or(|last| now.saturating_sub(last) >= FAILURE_REPLY_MIN_GAP_MS)
+/// Pure core of the rate: a not-taken reply may go out when none was sent
+/// to that peer in the last [`NOT_TAKEN_MIN_GAP_MS`]. A clock that stepped
+/// back is not a reason to fall silent.
+fn not_taken_reply_allowed(last: Option<u64>, now: u64) -> bool {
+    last.is_none_or(|last| now < last || now.saturating_sub(last) >= NOT_TAKEN_MIN_GAP_MS)
 }
 
 /// Events → UI (`assistant://…`). Text + metadata only — never secrets.
@@ -912,8 +914,7 @@ pub fn spawn_scheduler(app: AppHandle) {
 /// the live-session chat wire has no fleet id field, so a session reply
 /// would lose the correlation the caller's fleet scan needs. The caller
 /// collects it by history scan; its wake gate displays it without acting
-/// (the fleet ask is the last agent-box line, and the id matches its own
-/// sent call).
+/// (it is marked as a reply, and the id matches its own sent call).
 fn send_agent_reply(
     app: &AppHandle,
     peer: &str,
@@ -963,29 +964,43 @@ fn send_agent_reply(
     crate::chat::inbox_send(app, &base_url, &token, &me, &code, text)
 }
 
-/// Tell the machine that instructed this assistant why its instruction was
-/// not carried out — the same reply leg a final answer takes, so its
-/// `chat_wait` (or fleet scan) receives it like any answer.
-pub(crate) fn send_failure_reply(
-    app: &AppHandle,
-    peer: &str,
-    reason: &str,
-    fleet_call_id: Option<&str>,
-) {
+/// The instruction did not start a turn here — the machine that sent it
+/// is told at once, so its `chat_wait` (or fleet scan) does not sit out a
+/// timeout waiting for an answer that will not come (ADR-015). The same
+/// reply leg a final answer takes. At most one a minute per peer.
+pub(crate) fn send_not_taken_reply(app: &AppHandle, peer: &str, fleet_call_id: Option<&str>) {
     let code = peer.trim().to_lowercase();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     {
-        let mut last = LAST_FAILURE_REPLY
+        let last = LAST_NOT_TAKEN
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !failure_reply_allowed(last.get(&code).copied(), now) {
+        if !not_taken_reply_allowed(last.get(&code).copied(), now) {
             return;
         }
-        last.insert(code, now);
     }
+    if let Err(err) = send_agent_reply(app, peer, NOT_TAKEN_REPLY, fleet_call_id) {
+        eprintln!("[assistant] not-taken reply to {peer} failed: {err}");
+        return; // a reply that did not go out does not use the minute
+    }
+    LAST_NOT_TAKEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(code, now);
+}
+
+/// Tell the machine that instructed this assistant why the turn it DID
+/// take ended without an answer (no API key, the provider failed, the
+/// step budget ran out) — always sent, whatever went to that peer lately.
+pub(crate) fn send_failure_reply(
+    app: &AppHandle,
+    peer: &str,
+    reason: &str,
+    fleet_call_id: Option<&str>,
+) {
     let text = format!("{}{reason}", crate::chat::FAILURE_NOTICE_PREFIX);
     if let Err(err) = send_agent_reply(app, peer, &text, fleet_call_id) {
         eprintln!("[assistant] failure reply to {peer} failed: {err}");
@@ -1308,16 +1323,18 @@ pub fn agent_reset(app: AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_peer_gets_at_most_one_refusal_a_minute() {
-        assert!(failure_reply_allowed(None, 1_000));
-        assert!(!failure_reply_allowed(
+    fn a_peer_gets_at_most_one_not_taken_reply_a_minute() {
+        assert!(not_taken_reply_allowed(None, 1_000));
+        assert!(!not_taken_reply_allowed(
             Some(1_000),
-            1_000 + FAILURE_REPLY_MIN_GAP_MS - 1
+            1_000 + NOT_TAKEN_MIN_GAP_MS - 1
         ));
-        assert!(failure_reply_allowed(
+        assert!(not_taken_reply_allowed(
             Some(1_000),
-            1_000 + FAILURE_REPLY_MIN_GAP_MS
+            1_000 + NOT_TAKEN_MIN_GAP_MS
         ));
+        // A clock that stepped backwards is not a reason to fall silent.
+        assert!(not_taken_reply_allowed(Some(5_000), 2_000));
     }
 
     use super::*;

@@ -21,6 +21,8 @@
  * ADR-013 P3 fleet slice 2 (additive-optional; version stays 1):
  *   agent         optional bool (default false) — routing HINT only
  *   fleet_call_id optional string (≤ 128 chars) — fleet correlation HINT
+ *   (inside the seal since 2026-11-29: `reply` optional bool — an assistant's
+ *   answer or refusal, which never wakes the receiver's assistant)
  *
  * Both hints ride OUTSIDE the seal, so the service stores and returns
  * them opaquely and must never act on them: the AUTHORITATIVE agent bit

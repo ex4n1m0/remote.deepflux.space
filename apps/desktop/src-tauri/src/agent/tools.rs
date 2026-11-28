@@ -1213,6 +1213,14 @@ pub fn execute(
             let Some(instruction) = args.get("instruction").and_then(|v| v.as_str()) else {
                 return ToolOutput::text("fleet_run requires instruction");
             };
+            // Would be shown there, but never wake an assistant and never
+            // draw a reply (it looks like a machine's own refusal).
+            if crate::chat::imitates_a_refusal(instruction) {
+                return ToolOutput::text(format!(
+                    "fleet_run refused: {}",
+                    crate::chat::REFUSAL_LOOKALIKE
+                ));
+            }
             let mut targets: Vec<String> = args
                 .get("machines")
                 .and_then(|v| v.as_array())
@@ -1690,6 +1698,14 @@ pub fn execute(
                 .get("to_agent")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            // Addressed to an assistant: text that looks like a machine's
+            // own refusal would be shown there without waking one.
+            if to_agent && crate::chat::imitates_a_refusal(&text) {
+                return ToolOutput::text(format!(
+                    "chat_send refused: {}",
+                    crate::chat::REFUSAL_LOOKALIKE
+                ));
+            }
             // Security review F1: refuse the agent-addressed form on Remote turns
             // (connect -> chat_send(to_agent) -> recurse is a propagation wave).
             if let Some(msg) = remote_agent_chat_refusal(origin, to_agent) {

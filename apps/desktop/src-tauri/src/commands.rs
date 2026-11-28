@@ -1148,6 +1148,14 @@ pub fn chat_send(app: AppHandle, args: ChatSendArgs) -> CmdResult<()> {
     if text.is_empty() {
         return Err("empty message".to_owned());
     }
+    // Addressed to the peer's assistant: text that looks like a machine's
+    // own refusal would be shown there without waking one (2026-11-29).
+    if args.agent && crate::chat::imitates_a_refusal(text) {
+        return Err(format!(
+            "chat_send refused: {}",
+            crate::chat::REFUSAL_LOOKALIKE
+        ));
+    }
     // Local perspective: the human typed it, addressed to the peer's
     // assistant ("to-agent" renders as "you → their assistant"). The
     // local assistant records the same "to-agent" for an instruction it

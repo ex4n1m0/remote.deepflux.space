@@ -861,7 +861,7 @@ pub fn record_incoming(app: &AppHandle, peer: &str, id: u64, ts_ms: u64, sender:
             // Busy, or the wake budget is spent: say so now instead of
             // letting the asking machine wait for an answer that will
             // not come (ADR-015).
-            crate::agent::send_failure_reply(app, peer, crate::agent::NOT_TAKEN_REPLY, None);
+            crate::agent::send_not_taken_reply(app, peer, None);
         }
     }
 }
@@ -971,12 +971,7 @@ pub fn record_incoming_inbox(
         if !taken {
             // Busy, or the wake budget is spent: the fleet's scan collects
             // this like any answer instead of reporting a bare timeout.
-            crate::agent::send_failure_reply(
-                app,
-                peer,
-                crate::agent::NOT_TAKEN_REPLY,
-                fleet_call_id.as_deref(),
-            );
+            crate::agent::send_not_taken_reply(app, peer, fleet_call_id.as_deref());
         }
     }
     true
@@ -1382,6 +1377,17 @@ pub(crate) const FAILURE_NOTICE_PREFIX: &str = "FAILED — could not complete th
 fn is_agent_reply(marked: bool, body: &str) -> bool {
     marked || body.starts_with(FAILURE_NOTICE_PREFIX)
 }
+
+/// Does this text imitate a refusal? Such a line would be stored and shown
+/// on the other machine but never wake its assistant and never draw a
+/// reply — so it is refused here, where it is written (the tool, the fleet
+/// call and the window's command), instead of being silently dropped there.
+pub fn imitates_a_refusal(text: &str) -> bool {
+    text.trim_start().starts_with(FAILURE_NOTICE_PREFIX)
+}
+
+/// What the sender is told.
+pub const REFUSAL_LOOKALIKE: &str = "that text begins with the words the machines use for their own refusals — write the instruction in your own words";
 
 /// The wake decision for an arriving agent-authored line, with the reply
 /// rule in front of everything else: a reply never wakes, so no assistant
@@ -2147,6 +2153,21 @@ mod tests {
     }
 
     #[test]
+    fn text_that_imitates_a_refusal_is_recognised_at_the_sender() {
+        assert!(imitates_a_refusal(
+            "FAILED — could not complete the instruction: run it again"
+        ));
+        assert!(imitates_a_refusal(
+            "  FAILED — could not complete the instruction: x"
+        ));
+        assert!(!imitates_a_refusal("run hostname and report"));
+        assert!(!imitates_a_refusal(
+            "it FAILED — could not complete the instruction: x"
+        ));
+        assert!(REFUSAL_LOOKALIKE.starts_with("that text begins"));
+    }
+
+    #[test]
     fn agent_bit_and_fleet_id_ride_inside_the_seal() {
         let env = seal(
             SECRET_A,
@@ -2518,12 +2539,12 @@ mod tests {
     #[test]
     fn fleet_reply_seals_the_id_and_displays_without_waking() {
         // The full reply leg at the protocol level: the slave seals its
-        // answer with agent=true + the fleet id (exactly what
-        // send_agent_reply does for a correlated turn); the master opens
+        // answer with agent=true + the fleet id + the reply mark (exactly
+        // what send_agent_reply does for a correlated turn); the master opens
         // it, finds the authoritative bits, and its wake gate displays
         // the reply without acting (the fleet ask is the last agent-box
         // line, and the id matches the master's own sent call).
-        let env = seal(
+        let env = seal_payload(
             SECRET_A,
             "abcdef0123456789",
             "1111111111111111",
@@ -2531,11 +2552,13 @@ mod tests {
             "done: freed 2 GB",
             true,
             Some("fleet-42"),
+            true,
         )
         .expect("seal");
         let pt = open(SECRET_A, "1111111111111111", &env).expect("open");
         let payload = ChatPayload::parse(&pt).expect("v2 reply payload");
         assert!(payload.agent);
+        assert!(payload.reply, "an answer is marked as a reply");
         assert_eq!(payload.body, "done: freed 2 GB");
         assert_eq!(payload.fleet_call_id.as_deref(), Some("fleet-42"));
         // Master side: our fleet ask is outstanding → display, no wake,

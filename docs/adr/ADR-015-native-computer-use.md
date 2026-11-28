@@ -229,11 +229,22 @@ Now:
   payload (`ChatPayload::reply`, additive-optional) and never wakes;
 - a refusal is recognised by its text as well, so a peer that predates
   the mark cannot start it again (the live chat wire carries no mark);
-- a machine sends any one peer at most one refusal a minute;
+- a machine sends any one peer at most one "not taken" reply a minute (a
+  report about a turn it did take always goes out; a clock that stepped
+  back does not silence it);
 - the refusal says what the limit is ("too many instructions in the last
-  10 minutes"), not "try again in a minute".
+  10 minutes"), not "try again in a minute";
+- text that imitates a refusal is refused where it is written — the
+  `chat_send` tool, `fleet_run`, the window's command — because on the
+  other side it would be shown but never acted on.
 
-Left as it was: over the live chat wire an answer is kept quiet by the
-question rule only, so a second agent-written message right after an
-answer still wakes — bounded by the wake budget (4 in 10 minutes), and
-the refusals that follow no longer travel.
+The independent security review of the fix confirmed the endless loop
+closed on every channel and build pairing it constructed, and left one
+bounded residue: over the live chat wire an answer is kept quiet by the
+question rule only (the wire carries no mark), so an answer that arrives
+more than ten minutes after its question, or after a second question was
+sent without waiting, still wakes — at most the wake budget's worth of
+turns (4 in 10 minutes), and it ends when the refusals start. The proper
+fix is a reply flag on the session wire: a wire version bump and a
+capability bit, to be scheduled on its own. Until then the wake budget
+is the only bound there, so it should not be raised.
