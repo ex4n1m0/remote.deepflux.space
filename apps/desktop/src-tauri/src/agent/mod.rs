@@ -61,8 +61,9 @@ pub(crate) const NOT_TAKEN_REPLY: &str = "this machine's assistant is busy, or h
 /// the reply mark, and its answer is refused again: the rate is what ends
 /// that. Only these: a report about a turn that WAS taken always goes out.
 const NOT_TAKEN_MIN_GAP_MS: u64 = 60_000;
-static LAST_NOT_TAKEN: Mutex<std::collections::HashMap<String, u64>> =
-    Mutex::new(std::collections::HashMap::new());
+/// `(peer code, when the last one went out)` — a machine pairs with a
+/// handful of others, so a list is enough (`HashMap::new` is not `const`).
+static LAST_NOT_TAKEN: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 /// Pure core of the rate: a not-taken reply may go out when none was sent
 /// to that peer in the last [`NOT_TAKEN_MIN_GAP_MS`]. A clock that stepped
@@ -978,7 +979,11 @@ pub(crate) fn send_not_taken_reply(app: &AppHandle, peer: &str, fleet_call_id: O
         let last = LAST_NOT_TAKEN
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !not_taken_reply_allowed(last.get(&code).copied(), now) {
+        let sent = last
+            .iter()
+            .find(|(peer, _)| *peer == code)
+            .map(|(_, at)| *at);
+        if !not_taken_reply_allowed(sent, now) {
             return;
         }
     }
@@ -986,10 +991,14 @@ pub(crate) fn send_not_taken_reply(app: &AppHandle, peer: &str, fleet_call_id: O
         eprintln!("[assistant] not-taken reply to {peer} failed: {err}");
         return; // a reply that did not go out does not use the minute
     }
-    LAST_NOT_TAKEN
+    let mut last = LAST_NOT_TAKEN
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(code, now);
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // By position, so the list is not borrowed while it may grow.
+    match last.iter().position(|(peer, _)| *peer == code) {
+        Some(at) => last[at].1 = now,
+        None => last.push((code, now)),
+    }
 }
 
 /// Tell the machine that instructed this assistant why the turn it DID
