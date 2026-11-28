@@ -45,11 +45,11 @@ export function SwarmJoinModal({
         className="modal swarm-join-modal"
         role="dialog"
         aria-modal="true"
-        aria-label="Join a swarm"
+        aria-label="Link this machine to an account"
         onClick={(event) => event.stopPropagation()}
       >
         <header className="modal-head">
-          <h2>{claim ? "Add this machine to an account?" : "Join a swarm"}</h2>
+          <h2>{claim ? "Add this machine to an account?" : "Link this machine to an account"}</h2>
         </header>
         {claim ? (
           <>

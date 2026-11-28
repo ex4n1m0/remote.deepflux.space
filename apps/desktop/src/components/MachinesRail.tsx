@@ -182,9 +182,6 @@ export function MachinesRail({
   thisName,
   hostState,
   sharing,
-  swarmChip,
-  swarmJoinable,
-  onJoinSwarm,
   humanRoom,
   humanRoomActive,
   onJoinHumanRoom,
@@ -200,12 +197,11 @@ export function MachinesRail({
   thisName: string | null;
   hostState: HostStateName;
   sharing: boolean;
-  /** ADR-013: "swarm · <id first 8>…" when this machine is joined to the
-   * account swarm (null otherwise). */
-  swarmChip: string | null;
-  /** ADR-013: whether to offer "Join a swarm" under the connect box. */
-  swarmJoinable: boolean;
-  onJoinSwarm: () => void;
+  /** Not shown since 2026-11-29 (the swarm is automatic and has no
+   * controls); optional so callers need not change. */
+  swarmChip?: string | null;
+  swarmJoinable?: boolean;
+  onJoinSwarm?: () => void;
   /** ADR-013 D4/P3 human chat: the room state for the rail card (null
    * before join). Optional — the card renders only when the handlers are
    * wired (App), so the machine-list-only callers are unchanged. */
@@ -291,17 +287,6 @@ export function MachinesRail({
             {codeError}
           </p>
         ) : null}
-        {swarmJoinable ? (
-          <button
-            type="button"
-            className="ghost small rail-join-swarm"
-            onClick={onJoinSwarm}
-            title="Link this machine to your account — approve an 8-character code on the website"
-          >
-            <Icon name="link" />
-            Join a swarm
-          </button>
-        ) : null}
       </div>
 
       <input
@@ -349,11 +334,6 @@ export function MachinesRail({
         </div>
         {thisName ? <strong>{thisName}</strong> : null}{" "}
         <span className="chip chip-neutral">{host.status}</span>
-        {swarmChip ? (
-          <span className="chip chip-neutral swarm-chip" title="This machine is joined to your ModelSwarm account">
-            {swarmChip}
-          </span>
-        ) : null}
         <div className="row">
           <CopyButton value={thisCode} label="code" chip />
         </div>

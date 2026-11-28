@@ -1,37 +1,15 @@
-/** Pure-helper tests for the swarm UI state (ADR-013): the rail chip, the
- * join-entry decision, the status line, and the join-modal countdown. */
+/** Pure-helper tests for the account-link state behind Config → Advanced
+ * (ADR-013): the link-entry decision, the status line, and the join-modal
+ * countdown. (The rail's chip and button are gone since 2026-11-29.) */
 
 import { describe, expect, it } from "vitest";
 import {
   joinCountdownText,
   sessionExpiryText,
   shouldCloseJoinModal,
-  swarmChipText,
   swarmJoinable,
   swarmStatusLine,
 } from "./swarm";
-import type { SwarmState } from "../types";
-
-describe("swarmChipText", () => {
-  it("joins the chip label from the installation id's first 8 chars", () => {
-    const joined: SwarmState = {
-      status: "joined",
-      installation_id: "9ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2",
-      session_expires_at_ms: 1,
-    };
-    expect(swarmChipText(joined)).toBe("swarm · 9ZkdqFPe…");
-  });
-
-  it("is null for every non-joined state (and no state yet)", () => {
-    expect(swarmChipText(null)).toBeNull();
-    expect(swarmChipText({ status: "not_joined" })).toBeNull();
-    expect(
-      swarmChipText({ status: "joining", user_code: "AB2CDEFG", expires_at_ms: 1 }),
-    ).toBeNull();
-    expect(swarmChipText({ status: "needs_rejoin", reason: "revoked" })).toBeNull();
-    expect(swarmChipText({ status: "failed", reason: "x" })).toBeNull();
-  });
-});
 
 describe("swarmJoinable", () => {
   it("offers the join entry before membership, after failures, and on rejoin", () => {
@@ -58,7 +36,7 @@ describe("swarmJoinable", () => {
 describe("swarmStatusLine", () => {
   it("words each state for the Config section", () => {
     expect(swarmStatusLine(null)).toMatch(/Checking/i);
-    expect(swarmStatusLine({ status: "not_joined" })).toMatch(/isn't in a swarm/i);
+    expect(swarmStatusLine({ status: "not_joined" })).toMatch(/Not linked to an account/);
     expect(
       swarmStatusLine({ status: "joining", user_code: "AB2CDEFG", expires_at_ms: 1 }),
     ).toContain("AB2CDEFG");

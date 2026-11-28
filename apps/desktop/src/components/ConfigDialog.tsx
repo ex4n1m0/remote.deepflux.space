@@ -38,7 +38,7 @@ const SECTION_IDS: Array<{ id: ConfigSection; label: string }> = [
   { id: "settings", label: "Settings" },
   { id: "trusted", label: "Trusted machines" },
   { id: "assistant", label: "Assistant" },
-  { id: "swarm", label: "Swarm" },
+  { id: "swarm", label: "Advanced" },
 ];
 
 export function ConfigDialog({
@@ -280,25 +280,25 @@ export function SwarmSection({
   const [rekeyNote, setRekeyNote] = useState<string | null>(null);
   return (
     <div className="settings-section">
-      <h3>Swarm</h3>
+      <h3>Advanced</h3>
       <p className="muted">{swarmStatusLine(state)}</p>
       {joined ? (
         <p className="muted small">Session valid until {sessionExpiryText(joined.session_expires_at_ms)}.</p>
       ) : null}
       {needsRejoin ? (
         <div className="banner banner-info" role="status">
-          <p>This machine needs to rejoin the swarm — start the join again below.</p>
+          <p>This machine needs to be linked to its account again — start again below.</p>
         </div>
       ) : null}
       <div className="row">
         {swarmJoinable(state) ? (
           <button type="button" className="primary" onClick={onJoin}>
-            Join a swarm
+            Link this machine to an account
           </button>
         ) : null}
         {joined ? (
           <button type="button" className="danger" onClick={onLeave}>
-            Leave this swarm
+            Unlink this account
           </button>
         ) : null}
         <button
@@ -326,7 +326,7 @@ export function SwarmSection({
               onClick={() => {
                 setRekeyArmed(false);
                 onRekey().then(
-                  (id) => setRekeyNote(`New device identity minted (${id.slice(0, 8)}…) — join a swarm to enroll it.`),
+                  (id) => setRekeyNote(`New device identity minted (${id.slice(0, 8)}…) — link it to an account to enroll it.`),
                   () => setRekeyNote("The identity reset failed — nothing changed."),
                 );
               }}
@@ -349,9 +349,9 @@ export function SwarmSection({
         </p>
       ) : null}
       <p className="hint">
-        Joining asks you to confirm the claiming account here before this
-        machine binds to it. Leaving here only removes the local membership;
-        removing the machine for good happens on the dashboard.
+        Linking asks you to confirm the claiming account here before this
+        machine binds to it. Unlinking here only removes it from this
+        machine; removing the machine for good happens on the dashboard.
       </p>
     </div>
   );

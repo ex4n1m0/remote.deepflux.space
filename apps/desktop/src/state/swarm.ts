@@ -10,15 +10,11 @@ import type { SwarmState, SwarmStatusName } from "../types";
  * override exists for dev/test loops, not for the shipped UI). */
 export const SWARM_DASHBOARD_URL = "https://modelswarm.deepflux.space/account";
 
-/** The rail's "This machine" chip when Joined: `swarm · <first 8>…`. */
-export function swarmChipText(state: SwarmState | null): string | null {
-  if (state?.status !== "joined") return null;
-  return `swarm · ${state.installation_id.slice(0, 8)}…`;
-}
-
-/** Whether the rail/config should offer "Join a swarm" — any state except
- * an in-flight join (code shown or claim confirmation pending) or an
- * existing membership. */
+/** Whether the Advanced section should offer linking this machine to an
+ * account — any state except an in-flight join (code shown or claim
+ * confirmation pending) or an existing membership. (The rail had the same
+ * button until 2026-11-29: the swarm is automatic and has no controls.)
+ */
 export function swarmJoinable(state: SwarmState | null): boolean {
   return (
     state === null ||
@@ -26,19 +22,19 @@ export function swarmJoinable(state: SwarmState | null): boolean {
   );
 }
 
-/** One-line status copy for the Config → Swarm section. */
+/** One-line status copy for the Config → Advanced section. */
 export function swarmStatusLine(state: SwarmState | null): string {
   switch (state?.status) {
     case undefined:
-      return "Checking this machine's swarm membership…";
+      return "Checking this machine's account link…";
     case "not_joined":
-      return "This machine isn't in a swarm yet.";
+      return "Not linked to an account.";
     case "joining":
       return `Waiting for approval — enter ${state.user_code} on the website.`;
     case "confirm_claim":
       return `Account ${state.claimed_by} wants to add this machine — confirm here.`;
     case "joined":
-      return `Joined as ${state.installation_id.slice(0, 8)}…`;
+      return `Linked to an account as ${state.installation_id.slice(0, 8)}…`;
     case "needs_rejoin":
       return state.reason;
     case "failed":

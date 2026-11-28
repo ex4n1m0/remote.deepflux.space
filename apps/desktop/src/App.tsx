@@ -50,7 +50,6 @@ import { UpdateBanner } from "./components/UpdateBanner";
 import { useUpdate } from "./hooks/useUpdate";
 import { api, normalizeCode } from "./ipc";
 import { controllerView, disconnectCopy, engineErrorCopy, hostView } from "./state/mapping";
-import { swarmChipText, swarmJoinable } from "./state/swarm";
 import mark from "./assets/mark.png";
 
 export default function App() {
@@ -303,7 +302,7 @@ export default function App() {
       ) : null}
       {swarmError ? (
         <ErrorBanner
-          title="Couldn't join the swarm"
+          title="Couldn't link this machine to its account"
           message={swarmError}
           hint={null}
           onDismiss={() =>
@@ -340,9 +339,6 @@ export default function App() {
           thisName={engine.identity?.device_name ?? null}
           hostState={ui.hostState}
           sharing={sharing}
-          swarmChip={swarmChipText(swarm.state)}
-          swarmJoinable={swarmJoinable(swarm.state)}
-          onJoinSwarm={openSwarmJoin}
           humanRoom={humanRooms.state}
           humanRoomActive={humanRoomOpen}
           onJoinHumanRoom={() => setHumanJoinOpen(true)}

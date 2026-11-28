@@ -1261,16 +1261,7 @@ button.link {
 
 /* "This machine" card: the account-swarm membership chip sits beside the
  * host-status chip. */
-.rail-this .swarm-chip {
-  margin-left: 6px;
-  font-size: 11px;
-}
-
 /* The rail's join entry under the connection-code box. */
-.rail-join-swarm {
-  width: 100%;
-}
-
 /* ADR-013 D4/P3 human chat (humans-only E2E rooms). */
 
 /* The rail's human-chat card sits below the "This machine" card; the active

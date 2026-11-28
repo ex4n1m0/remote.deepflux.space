@@ -142,7 +142,7 @@ describe("shouldCloseJoinModal over the claim handshake", () => {
   });
 });
 
-describe("MachinesRail swarm entry + chip (ADR-013)", () => {
+describe("MachinesRail has no swarm controls (2026-11-29: the swarm is automatic)", () => {
   const rail = (over: Partial<Parameters<typeof MachinesRail>[0]>) =>
     render(
       <MachinesRail
@@ -151,9 +151,6 @@ describe("MachinesRail swarm entry + chip (ADR-013)", () => {
         thisName={null}
         hostState="Online"
         sharing={false}
-        swarmChip={null}
-        swarmJoinable={true}
-        onJoinSwarm={() => {}}
         onPick={() => {}}
         onConnect={() => {}}
         onShare={() => {}}
@@ -162,38 +159,28 @@ describe("MachinesRail swarm entry + chip (ADR-013)", () => {
       />,
     );
 
-  it("offers Join a swarm near the connection-code box; the verb fires", () => {
-    const onJoinSwarm = vi.fn();
-    rail({ onJoinSwarm });
-    fireEvent.click(screen.getByRole("button", { name: /Join a swarm/i }));
-    expect(onJoinSwarm).toHaveBeenCalledTimes(1);
+  it("shows no join button, whatever the callers pass", () => {
+    rail({ swarmJoinable: true, onJoinSwarm: () => {} });
+    expect(screen.queryByRole("button", { name: /swarm/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Link this machine to an account/i })).toBeNull();
   });
 
-  it("hides the join entry when it is not joinable", () => {
-    rail({ swarmJoinable: false });
-    expect(screen.queryByRole("button", { name: /Join a swarm/i })).toBeNull();
-  });
-
-  it("pins the swarm chip on the This-machine card when joined", () => {
+  it("shows no swarm chip, even when joined", () => {
     rail({ swarmChip: "swarm · 9ZkdqFPe…" });
-    expect(screen.getByText("swarm · 9ZkdqFPe…")).toBeTruthy();
-    // and no chip when not joined
-    cleanup();
-    rail({ swarmChip: null });
     expect(screen.queryByText(/swarm · /)).toBeNull();
   });
 });
 
-describe("SwarmSection (Config → Swarm)", () => {
+describe("SwarmSection (Config → Advanced)", () => {
   it("joined: status line names the installation, Leave + dashboard verbs", () => {
     const onLeave = vi.fn();
     render(
       <SwarmSection state={joined} onJoin={() => {}} onLeave={onLeave} onRekey={vi.fn(async () => "NewId")} />,
     );
-    expect(screen.getByText(/Joined as 9ZkdqFPe/i)).toBeTruthy();
+    expect(screen.getByText(/Linked to an account as 9ZkdqFPe/i)).toBeTruthy();
     expect(screen.getByText(/Session valid until/i)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /Join a swarm/i })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /Leave this swarm/i }));
+    expect(screen.queryByRole("button", { name: /Link this machine to an account/i })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Unlink this account/i }));
     expect(onLeave).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: /Open the dashboard/i })).toBeTruthy();
   });
@@ -203,9 +190,9 @@ describe("SwarmSection (Config → Swarm)", () => {
     render(
       <SwarmSection state={{ status: "not_joined" }} onJoin={onJoin} onLeave={() => {}} onRekey={vi.fn(async () => "NewId")} />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /Join a swarm/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Link this machine to an account/i }));
     expect(onJoin).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole("button", { name: /Leave this swarm/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Unlink this account/i })).toBeNull();
   });
 
   it("needs_rejoin: the notice shows and the rejoin verb is offered", () => {
@@ -219,8 +206,8 @@ describe("SwarmSection (Config → Swarm)", () => {
       />,
     );
     expect(screen.getByText(/removed on the website/i)).toBeTruthy();
-    expect(screen.getByText(/needs to rejoin the swarm/i)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /Join a swarm/i }));
+    expect(screen.getByText(/needs to be linked to its account/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Link this machine to an account/i }));
     expect(onJoin).toHaveBeenCalledTimes(1);
   });
 
