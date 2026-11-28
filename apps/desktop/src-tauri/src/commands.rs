@@ -346,22 +346,29 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             }
             // ADR-014 (staging kit only — the cfg is false in every
             // ordinary build): no prompt, ever. The host answers the
-            // request itself, as "Always allow this machine" would:
-            // `remember: true` (owner request 2026-11-28 — the test
-            // machines must see each other in their lists and instruct
-            // one another, with no accounts yet). The session then pairs
-            // the two machines: each lists the other from then on, with
-            // online status, silent reconnects and the sealed inbox that
+            // request itself, as "Always allow this machine" would
+            // (owner request 2026-11-28 — the test machines must see
+            // each other in their lists and instruct one another, with
+            // no accounts yet): `remember: true` for a machine it has
+            // no pairing with yet. The session then pairs the two
+            // machines: each lists the other from then on, with online
+            // status, silent reconnects and the sealed inbox that
             // `fleet_run` uses. So the kit DOES create trust that
             // outlives the session — test machines only, as its window
-            // title says. Deliberately not an `else`
+            // title says. A machine the host IS paired with but could not
+            // prove it (`paired`, no valid proof) is accepted without
+            // remembering: its offer must not replace the pairing it
+            // failed to prove — a claimed device id, or a stale
+            // reconnect, would break the link the real machines have
+            // (security review 2026-11-28, finding F4). Deliberately not
+            // an `else`
             // of the arm above, and not a guard on the prompt path below:
             // a failed engine send leaves `proof_ok` false, and the
             // ordinary prompt path (window raised, prompt recorded, flood
             // defenses) still runs — the fallback a late human needs.
             if cfg!(deepflux_staging_kit) && !proof_ok {
                 proof_ok = with_engine(app, |handle| {
-                    handle.send(EngineCmd::ConsentAccept { remember: true })
+                    handle.send(EngineCmd::ConsentAccept { remember: !paired })
                 })
                 .is_ok();
             }

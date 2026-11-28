@@ -34,15 +34,37 @@ Revised 2026-11-28 (owner request: "we should see all machines that are
 currently sharing … in all 3 machines, so that we can give instructions
 to each independently or to all at once"; the account directory is
 deferred): the kit now answers as **"Always allow this machine"** would —
-`remember: true`. The session pairs the two machines, so each keeps the
-other in its trusted list with online status, reconnects silently, and
-can reach it through the sealed inbox — which is what `fleet_run`
-("to all machines") needs. Until this revision the kit answered with
-`remember: false` and created no trust; a first connection between two
-kit machines now does, and it outlives the session — on test machines
-only, as the window title says. Declining nothing is possible in the kit,
-so a pairing ends the way it does in any build: the machine is forgotten
-in Config → Trusted machines on either side.
+`remember: true` — for a machine it has no pairing with yet. The session
+pairs the two machines, so each keeps the other in its trusted list with
+online status, reconnects silently, and can reach it through the sealed
+inbox — which is what `fleet_run` ("to all machines") needs. Until this
+revision the kit answered with `remember: false` and created no trust; a
+first connection between two kit machines now does, and it outlives the
+session — on test machines only, as the window title says.
+
+The security review of that revision (same day) left three things to
+know:
+
+- **The kit's trust is durable, unconditional, and kept in the ordinary
+  build's store** (`pairings.json` under the ordinary app identifier).
+  A machine that ran the kit keeps host-role rows — silent full control —
+  and the standing intents of whoever connected while it ran. **Before an
+  ordinary build runs on such a machine, remove its Trusted machines
+  there** (Config → Trusted machines, or delete `pairings.json` while
+  the app is stopped). Declining nothing is possible in the kit, so a
+  pairing ends only by being forgotten — and forgetting is per side: it
+  does not propagate, and it does not stop the kit from trusting the same
+  machine again on its next connect.
+- **A machine the host is already paired with, but could not prove it, is
+  accepted without remembering** (`remember: !paired`): its offer must
+  not replace the pairing it failed to prove (a claimed device id, or a
+  stale reconnect, would break the link the real machines have). To
+  re-pair a machine that lost its own row, forget it on this one first.
+- **The pairing is completed by the controller's build.** A controller
+  that owes no offer (a build older than the ADR-006 addendum of
+  2026-11-28, starting the session through its assistant or the bridge)
+  leaves the kit's intent armed; nothing is recorded until a session that
+  does owe one.
 
 Under the same cfg the kit differs from an ordinary build in three more
 ways, so a test run stays bounded and recognizable:
