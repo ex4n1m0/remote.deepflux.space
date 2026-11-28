@@ -346,16 +346,22 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             }
             // ADR-014 (staging kit only — the cfg is false in every
             // ordinary build): no prompt, ever. The host answers the
-            // request itself, as "Allow once" would: `remember: false`
-            // on purpose — the kit never asks and never remembers, so
-            // no trust outlives the session. Deliberately not an `else`
+            // request itself, as "Always allow this machine" would:
+            // `remember: true` (owner request 2026-11-28 — the test
+            // machines must see each other in their lists and instruct
+            // one another, with no accounts yet). The session then pairs
+            // the two machines: each lists the other from then on, with
+            // online status, silent reconnects and the sealed inbox that
+            // `fleet_run` uses. So the kit DOES create trust that
+            // outlives the session — test machines only, as its window
+            // title says. Deliberately not an `else`
             // of the arm above, and not a guard on the prompt path below:
             // a failed engine send leaves `proof_ok` false, and the
             // ordinary prompt path (window raised, prompt recorded, flood
             // defenses) still runs — the fallback a late human needs.
             if cfg!(deepflux_staging_kit) && !proof_ok {
                 proof_ok = with_engine(app, |handle| {
-                    handle.send(EngineCmd::ConsentAccept { remember: false })
+                    handle.send(EngineCmd::ConsentAccept { remember: true })
                 })
                 .is_ok();
             }

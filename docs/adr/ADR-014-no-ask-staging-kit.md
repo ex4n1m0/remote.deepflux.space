@@ -30,10 +30,19 @@ unproven consent request itself, as "Allow once" would (`commands.rs`, the
 `ConsentRequested` arm; `build.rs`). Nothing in the request is inspected —
 remote agent sessions (`AI_SESSION`) are accepted too.
 
-`remember: false` is deliberate: the kit itself creates no trust. It
-records no intent and sends no pairing ack, so nothing it does outlives
-the session. (A "Always allow" intent a human armed earlier on that
-machine is honored exactly as on any "Allow once".)
+Revised 2026-11-28 (owner request: "we should see all machines that are
+currently sharing … in all 3 machines, so that we can give instructions
+to each independently or to all at once"; the account directory is
+deferred): the kit now answers as **"Always allow this machine"** would —
+`remember: true`. The session pairs the two machines, so each keeps the
+other in its trusted list with online status, reconnects silently, and
+can reach it through the sealed inbox — which is what `fleet_run`
+("to all machines") needs. Until this revision the kit answered with
+`remember: false` and created no trust; a first connection between two
+kit machines now does, and it outlives the session — on test machines
+only, as the window title says. Declining nothing is possible in the kit,
+so a pairing ends the way it does in any build: the machine is forgotten
+in Config → Trusted machines on either side.
 
 Under the same cfg the kit differs from an ordinary build in three more
 ways, so a test run stays bounded and recognizable:
