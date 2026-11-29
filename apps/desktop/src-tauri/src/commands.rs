@@ -375,6 +375,17 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                 // ceremony, so later connects ride the stronger pairing
                 // proof and the sealed inbox reaches this machine.
                 proof_ok = crate::chat::auto_accept_account(app);
+                if proof_ok {
+                    let installation = account
+                        .as_ref()
+                        .and_then(|a| a.get("installation_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?");
+                    eprintln!(
+                        "[consent] {controller_device_id}: accepted without a prompt — a \
+                         machine of this account ({installation})"
+                    );
+                }
             }
             if verified {
                 // RD-023 (user decision 2, 2026-10-24) + ADR-006 proof:
