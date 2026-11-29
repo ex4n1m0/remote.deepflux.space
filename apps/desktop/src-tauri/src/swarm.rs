@@ -1724,10 +1724,13 @@ fn spawn_sign_in(
                                     .unwrap_or("<unknown>"),
                                 _ => "<unknown>",
                             };
+                            // The app cannot tell whether a move was NEEDED (the
+                            // tracker's answer does not say) — only that the
+                            // user allowed one.
                             eprintln!(
                                 "[swarm] signed in as {signed_in_as}{}",
                                 if move_other {
-                                    " (moved from another account)"
+                                    " (a move was allowed)"
                                 } else {
                                     ""
                                 }
