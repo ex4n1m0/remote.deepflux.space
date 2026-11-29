@@ -197,11 +197,6 @@ export function MachinesRail({
   thisName: string | null;
   hostState: HostStateName;
   sharing: boolean;
-  /** Not shown since 2026-11-29 (the swarm is automatic and has no
-   * controls); optional so callers need not change. */
-  swarmChip?: string | null;
-  swarmJoinable?: boolean;
-  onJoinSwarm?: () => void;
   /** ADR-013 D4/P3 human chat: the room state for the rail card (null
    * before join). Optional — the card renders only when the handlers are
    * wired (App), so the machine-list-only callers are unchanged. */

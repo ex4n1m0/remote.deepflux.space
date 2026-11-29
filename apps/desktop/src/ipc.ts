@@ -191,6 +191,20 @@ export const api = {
   swarmRekey: (): Promise<string> => invoke("swarm_rekey"),
   swarmLeave: (): Promise<void> => invoke("swarm_leave"),
 
+  // Account sign-in (ADR-019): the window shows the sign-in card and
+  // nothing else until it succeeds. The pairing-code bindings above stay
+  // for the Rust side; the window no longer starts them. login/signup
+  // return once the sign-in thread is spawned — the outcome arrives as a
+  // swarm://state event (joined / failed / confirm_move), and a rejection
+  // here means an invalid field. The password crosses as a command
+  // argument and goes no further on this side: never stored, logged, or
+  // kept in state. logout leaves the account (state becomes not_joined).
+  accountLogin: (email: string, password: string, moveOther: boolean): Promise<void> =>
+    invoke("account_login", { email, password, moveOther }),
+  accountSignup: (email: string, password: string, displayName: string): Promise<void> =>
+    invoke("account_signup", { email, password, displayName }),
+  accountLogout: (): Promise<void> => invoke("account_logout"),
+
   // Human chat (ADR-013 D4/P3): humans-only E2E word rooms over the pinned
   // OnlyHumans protocol. The room word is admission material — it goes IN
   // via roomsJoin (like a password) and is persisted Rust-side; it never
