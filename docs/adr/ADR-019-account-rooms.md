@@ -268,11 +268,12 @@ section pointed at the retired signaling-service account.)*
   leaves its room drops its own account-made pairings too (review, S1).
 - **A room change is reported at once.** Saving or clearing a word wakes
   the heartbeat, and the heartbeat of a tick goes out before the directory
-  read: the tracker hears the new room at once and the machine's own list
-  follows on the same tick. The others see the change at their next poll
-  (30 s), the bound accepted at step 1. (Found in review: it took up to 90
-  s, and a machine that had just typed its word saw an empty room for that
-  long.)
+  read: on three real machines the tracker had the new room two seconds
+  after the word changed on a running machine, and the machine's own list
+  followed on the same tick. The others see the change at their next poll
+  (30 s) — measured 20 to 45 seconds, the bound accepted at step 1. (Found
+  in review: it took up to 90 s, and a machine that had just typed its word
+  saw an empty room for that long.)
 - **Moving and leaving.** The room's header has "Change room word…" —
   typing another word moves the machine without leaving the app (found in
   review: before, the only way was Leave). "Leave" asks first: it clears
@@ -307,10 +308,31 @@ section pointed at the retired signaling-service account.)*
   run a dictionary against it (that gives the chat room's key, never the
   account); a machine on the step-1 build sees no machines on a tracker
   with rooms; a live session is not cut when a machine changes rooms; a
-  pairing a human made before the account ignores rooms; a connect that
-  follows a session's end by only a few seconds may drop after about ten
-  seconds (a retry works) — seen in the live tests of step 1, not
-  investigated.
+  pairing a human made before the account ignores rooms; and one that is
+  NOT about rooms but was met in every live test: a connect to a machine
+  that was RESTARTED a few minutes after a session with it fails once
+  within its first minutes (the host accepts, the controller ends
+  "Disconnected"; a later try connects in 3 s). A room change on a running
+  machine — what "Change room word…" does — is not affected: every connect
+  right after such a change connected in 3 to 4 s. Not investigated; it
+  was already there at step 1.
+- **Checked (2026-11-29, night):** Rust format, lint and 1143 tests; the
+  window's type check, lint and 235 tests; the tracker's tests on both
+  stores, its Postgres suites in CI; the Rust client's live smoke test
+  against a local tracker with rooms (two machines in one room, one
+  leaving, rejoining); two independent reviews (security, correctness) —
+  no blocker, their should-fix findings are the fixes above — and live
+  runs on three real machines against a local tracker with rooms: the
+  grouping and the no-prompt accepts in two rooms, the isolation of another
+  room, the pairings dropped on both sides, a new build against a tracker
+  without rooms, and room changes on RUNNING machines (to another room,
+  back, leaving, rejoining) with connects after each. The live runs also
+  found what no test had: a chat thread that died on every start, and the
+  room id that followed the build's chat key — both fixed the same night.
+  Pictures of the window on a server without the chat hub were looked at.
+  NOT run live: the chat inside a room (no server with a chat hub exists
+  yet), and two machines on two different builds in one room (the id is
+  pinned by a test instead).
 - **Not in step 2:** direct messages (step 3), machine talk over OnlyHumans
   chat (step 4).
 
