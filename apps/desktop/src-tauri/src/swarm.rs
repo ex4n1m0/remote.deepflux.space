@@ -1147,7 +1147,8 @@ impl TrackerClient {
     /// MSP1-signed + `x-msp-session`; body carries the P2 contact info
     /// (migration 0011): the signaling mailbox id (present-means-set —
     /// `Some` maps/shares it, `None` clears it for sharing-off machines)
-    /// and the display name (fills an unnamed machine's label once).
+    /// and the display name (fills an unnamed machine's label once);
+    /// ADR-019: the room as [`RoomField`] says.
     /// Returns the HTTP status (200 = alive; 401/404 = session/binding
     /// gone) and, on 200, the session expiry the tracker just moved ahead
     /// (tracker ADR-046: an account machine stays signed in while it
@@ -1158,7 +1159,7 @@ impl TrackerClient {
         session_token: &str,
         signaling_device_id: Option<&str>,
         display_name: &str,
-        room_id: Option<&str>,
+        room: RoomField<'_>,
     ) -> Result<HeartbeatReply, String> {
         let path = format!(
             "/api/v1/account/machines/{}/heartbeat",
@@ -1168,11 +1169,13 @@ impl TrackerClient {
             "signalingDeviceId": signaling_device_id,
             "displayName": display_name,
         });
-        // ADR-019: the room this machine is in — only its id, never the word.
-        // Sent only when there is one: a server without rooms refuses an
-        // unknown key, and it has no room to clear.
-        if let Some(room_id) = room_id {
-            fields["roomId"] = json!(room_id);
+        // ADR-019: the room this machine is in — only its id, never the
+        // word. `null` means "in no room", so a machine that left its room
+        // is dropped from the others' lists at once.
+        match room {
+            RoomField::Id(id) => fields["roomId"] = json!(id),
+            RoomField::NoRoom => fields["roomId"] = serde_json::Value::Null,
+            RoomField::Unreported => {}
         }
         let body =
             canonical_json(&fields).ok_or_else(|| "swarm heartbeat: canonical body".to_owned())?;
@@ -1310,6 +1313,16 @@ fn read_reply_body(resp: ureq::Response) -> String {
     let mut text = String::new();
     let _ = resp.into_reader().take(16_384).read_to_string(&mut text);
     text
+}
+
+/// What the heartbeat says about this machine's room (ADR-019): the room's
+/// id, `null` for "in no room", or no key at all for a server that refused
+/// it (it has no rooms, so the machines are not grouped there).
+#[derive(Clone, Copy)]
+enum RoomField<'a> {
+    Id(&'a str),
+    NoRoom,
+    Unreported,
 }
 
 /// The heartbeat's answer ([`TrackerClient::heartbeat_reply`]).
@@ -2209,22 +2222,28 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                     );
                     room_cache = Some((room_word, room_id));
                 }
-                // A server that said it has no rooms: the room is simply not
-                // reported there (the machines are not grouped).
-                let room_id = room_cache
-                    .as_ref()
-                    .and_then(|(_, id)| id.as_deref())
-                    .filter(|_| !reply_room_refused);
+                // A server that said it has no rooms gets the heartbeat
+                // without the key (the machines are not grouped there).
+                let room_field = if reply_room_refused {
+                    RoomField::Unreported
+                } else {
+                    match room_cache.as_ref().and_then(|(_, id)| id.as_deref()) {
+                        Some(id) => RoomField::Id(id),
+                        None => RoomField::NoRoom,
+                    }
+                };
                 let reply = client
                     .heartbeat_reply(
                         &identity,
                         &session_token,
                         signaling.as_deref(),
                         name,
-                        room_id,
+                        room_field,
                     )
                     .ok();
-                if room_id.is_some() && reply.as_ref().is_some_and(|reply| reply.status == 400) {
+                if !matches!(room_field, RoomField::Unreported)
+                    && reply.as_ref().is_some_and(|reply| reply.status == 400)
+                {
                     eprintln!(
                         "[swarm] the account server refused the room field (400) — it has no \
                          rooms; the room is not reported on this run"
@@ -2805,21 +2824,19 @@ mod tests {
         );
     }
 
-    /// The app's real prover (identity from the seed store) makes a proof
-    /// that the host-side check accepts for the same request fields — the
-    /// live test of 2026-11-29 found the check failing on real machines, and
-    /// nothing connected the two sides in a test before.
-    /// ADR-019: the heartbeat names this machine's room — only its id, and
-    /// only when there is one (a server without rooms refuses an unknown key).
+    /// ADR-019: the heartbeat names this machine's room by its id, or says
+    /// with `null` that it is in none (a machine that left its room must drop
+    /// out of the others' lists); for a server without rooms the key is left
+    /// out. The word itself has no field.
     #[test]
-    fn the_heartbeat_names_the_room_only_when_there_is_one() {
+    fn the_heartbeat_names_the_room_by_id_or_says_none() {
         let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let captured: std::sync::Arc<Mutex<Vec<CapturedRequest>>> = Default::default();
         let sink = captured.clone();
         std::thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let Ok((stream, _)) = listener.accept() else {
                     return;
                 };
@@ -2838,26 +2855,48 @@ mod tests {
         let client = TrackerClient::new();
         let token = "t".repeat(64);
         let room = "ab".repeat(16);
-        for room_id in [None, Some(room.as_str()), None] {
+        let fields = [
+            RoomField::NoRoom,
+            RoomField::Id(room.as_str()),
+            RoomField::Unreported,
+            RoomField::NoRoom,
+        ];
+        for field in fields {
             let reply = client
-                .heartbeat_reply(&identity, &token, None, "Test Rig", room_id)
+                .heartbeat_reply(&identity, &token, None, "Test Rig", field)
                 .unwrap();
             assert_eq!(reply.status, 200);
         }
         unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
         let requests = captured.lock().unwrap_or_else(|p| p.into_inner());
-        assert_eq!(requests.len(), 3);
-        assert!(!requests[0].body.contains("roomId"), "{}", requests[0].body);
+        assert_eq!(requests.len(), 4);
+        // In no room: said out loud.
+        assert!(
+            requests[0].body.contains(r#""roomId":null"#),
+            "{}",
+            requests[0].body
+        );
+        // In a room: only its id.
         assert!(
             requests[1].body.contains(&format!(r#""roomId":"{room}""#)),
             "{}",
             requests[1].body
         );
+        // A server without rooms: no key at all, as before ADR-019.
         assert!(!requests[2].body.contains("roomId"), "{}", requests[2].body);
+        assert!(
+            requests[3].body.contains(r#""roomId":null"#),
+            "{}",
+            requests[3].body
+        );
         // The word itself has no field to appear in.
         assert!(!requests[1].body.contains("word"));
     }
 
+    /// The app's real prover (identity from the seed store) makes a proof
+    /// that the host-side check accepts for the same request fields — the
+    /// live test of 2026-11-29 found the check failing on real machines, and
+    /// nothing connected the two sides in a test before.
     #[test]
     fn the_app_account_prover_makes_a_proof_the_host_accepts() {
         let creds = InMemorySessionStore::default();
@@ -3085,7 +3124,7 @@ mod tests {
         let fresh = parse_iso_ms("2030-03-01T00:00:00.000Z");
         assert_eq!(
             client
-                .heartbeat_reply(&identity, &token, None, "Test Rig", None)
+                .heartbeat_reply(&identity, &token, None, "Test Rig", RoomField::NoRoom)
                 .unwrap(),
             HeartbeatReply {
                 status: 200,
@@ -3095,7 +3134,7 @@ mod tests {
         );
         assert_eq!(
             client
-                .heartbeat_reply(&identity, &token, None, "Test Rig", None)
+                .heartbeat_reply(&identity, &token, None, "Test Rig", RoomField::NoRoom)
                 .unwrap(),
             HeartbeatReply {
                 status: 404,
@@ -3106,7 +3145,7 @@ mod tests {
         );
         assert_eq!(
             client
-                .heartbeat_reply(&identity, &token, None, "Test Rig", None)
+                .heartbeat_reply(&identity, &token, None, "Test Rig", RoomField::NoRoom)
                 .unwrap(),
             HeartbeatReply {
                 status: 404,
@@ -3117,7 +3156,7 @@ mod tests {
         );
         assert_eq!(
             client
-                .heartbeat_reply(&identity, &token, None, "Test Rig", None)
+                .heartbeat_reply(&identity, &token, None, "Test Rig", RoomField::NoRoom)
                 .unwrap(),
             HeartbeatReply {
                 status: 401,
@@ -3685,7 +3724,7 @@ mod tests {
                     &token,
                     Some("0123456789abcdef"),
                     "Test Rig",
-                    None
+                    RoomField::NoRoom
                 )
                 .unwrap()
                 .status,
@@ -3742,10 +3781,11 @@ mod tests {
             format!("{{\"deviceCode\":\"{}\"}}", start.device_code)
         );
         assert_eq!(complete_pending.body, complete_ok.body);
-        // P2: the heartbeat carries the contact mapping (canonical order).
+        // P2: the heartbeat carries the contact mapping (canonical order), and
+        // ADR-019: the room — `null` here, the machine is in none.
         assert_eq!(
             heartbeat_req.body,
-            "{\"displayName\":\"Test Rig\",\"signalingDeviceId\":\"0123456789abcdef\"}"
+            "{\"displayName\":\"Test Rig\",\"roomId\":null,\"signalingDeviceId\":\"0123456789abcdef\"}"
         );
         for request in requests.iter() {
             assert_eq!(request.header("content-type"), Some("application/json"));
@@ -4009,14 +4049,26 @@ mod tests {
         let sig_b = "b1a2c3d4e5f60718";
         assert_eq!(
             client
-                .heartbeat_reply(&identity_a, &token_a, Some(sig_a), "Smoke A", None)
+                .heartbeat_reply(
+                    &identity_a,
+                    &token_a,
+                    Some(sig_a),
+                    "Smoke A",
+                    RoomField::NoRoom
+                )
                 .unwrap()
                 .status,
             200
         );
         assert_eq!(
             client
-                .heartbeat_reply(&identity_b, &token_b, Some(sig_b), "Smoke B", None)
+                .heartbeat_reply(
+                    &identity_b,
+                    &token_b,
+                    Some(sig_b),
+                    "Smoke B",
+                    RoomField::NoRoom
+                )
                 .unwrap()
                 .status,
             200
@@ -4052,7 +4104,13 @@ mod tests {
         assert_eq!(status, 200, "revoke A failed: {body}");
         assert_eq!(
             client
-                .heartbeat_reply(&identity_a, &token_a, Some(sig_a), "Smoke A", None)
+                .heartbeat_reply(
+                    &identity_a,
+                    &token_a,
+                    Some(sig_a),
+                    "Smoke A",
+                    RoomField::NoRoom
+                )
                 .unwrap()
                 .status,
             404
