@@ -54,8 +54,8 @@ const STEP_BUDGET_ERROR: &str = "step budget spent without a report";
 /// for one.
 const NO_ANSWER_TEXT: &str = "(the assistant ended without an answer)";
 /// Sent to a machine whose instruction did not start a turn here.
-pub(crate) const NOT_TAKEN_REPLY: &str = "this machine's assistant is busy, or has taken too \
- many instructions in the last 10 minutes — try again later";
+pub(crate) const NOT_TAKEN_REPLY: &str = "this machine's assistant is busy, or has taken more than 20 \
+ instructions in the last 10 minutes (an emergency stop, not a usage limit) — try again later";
 /// At most one not-taken reply a minute per peer (2026-11-29). Such a
 /// reply is a message an assistant can be woken by on a peer that predates
 /// the reply mark, and its answer is refused again: the rate is what ends
@@ -127,13 +127,14 @@ struct PendingConfirm {
 /// "not allowed" (family reality: the person may not be at the machine).
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// 0.11.1 loop breaker: peer-agent wake budget — at most this many
-/// agent-bit instruction turns per rolling window, machine-wide. Two
-/// assistants instructed to reply deterministically could otherwise
-/// acknowledge each other forever; the wake gate in
-/// `chat::record_incoming` stops the common (human-ask) case, this
-/// bounds everything else. The message still displays when skipped.
-const PEER_AGENT_WAKE_LIMIT: usize = 4;
+/// An emergency stop, not a usage limit (owner, 2026-11-29: "no limit"):
+/// at most this many agent-bit instruction turns per rolling window,
+/// machine-wide. Nothing a person does reaches it — a fleet call is one
+/// wake per machine. It is there for the day two assistants find a way to
+/// keep each other talking with a peer that predates the reply marks
+/// (2026-11-29: they did; see `chat::agent_arrival_wakes`). The message
+/// still displays when skipped.
+const PEER_AGENT_WAKE_LIMIT: usize = 20;
 const PEER_AGENT_WAKE_WINDOW_MS: u64 = 10 * 60 * 1000;
 
 /// How many recent assistant events are kept for the `--mcp` bridge to
@@ -386,7 +387,9 @@ impl AssistantState {
             }
             if times.len() >= PEER_AGENT_WAKE_LIMIT {
                 eprintln!(
-                    "[assistant] peer-agent wake budget spent — displaying instruction from {peer} without a turn"
+                    "[assistant] emergency stop — more than {} instructions in {} minutes: displaying instruction from {peer} without a turn",
+                    PEER_AGENT_WAKE_LIMIT,
+                    PEER_AGENT_WAKE_WINDOW_MS / 60_000,
                 );
                 return false;
             }
@@ -956,7 +959,8 @@ fn send_agent_reply(
         if let Some(handle) = slot.as_ref() {
             return handle
                 .send(crate::engine::EngineCmd::ChatSend {
-                    body: text.to_owned(),
+                    // Marked as a reply (2026-11-29): the peer's assistant is never woken by it.
+                    body: protocol::chat::mark_live_wire_reply(text),
                     agent: true,
                 })
                 .map_err(|e| e.to_string());

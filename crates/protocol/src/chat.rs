@@ -135,6 +135,30 @@ impl ChatPayload {
     }
 }
 
+/// The reply mark on the LIVE chat wire (the session's chat channel,
+/// 2026-11-29). That wire's message layout cannot grow without a version
+/// bump, so the mark rides at the very start of the body: two invisible
+/// format characters (U+2063 INVISIBLE SEPARATOR, U+2064 INVISIBLE PLUS).
+/// A new receiver strips them and knows the line is an assistant's answer
+/// or refusal — which never wakes its assistant; an old receiver shows the
+/// body as before (format characters print as nothing). Only an
+/// assistant's own replies carry it; an instruction or a human's message
+/// never does.
+pub const LIVE_WIRE_REPLY_MARK: &str = "\u{2063}\u{2064}";
+
+/// Mark a reply for the live wire.
+pub fn mark_live_wire_reply(body: &str) -> String {
+    format!("{LIVE_WIRE_REPLY_MARK}{body}")
+}
+
+/// Take the mark off a live-wire body: `(it was a reply, body without it)`.
+pub fn strip_live_wire_reply_mark(body: &str) -> (bool, &str) {
+    match body.strip_prefix(LIVE_WIRE_REPLY_MARK) {
+        Some(rest) => (true, rest),
+        None => (false, body),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +290,32 @@ mod tests {
             ChatPayload::parse("{\"kind\":\"chat-v2\",\"v\":2,\"agent\":true,\"body\":\"hi\"}")
                 .expect("kind + version routes");
         assert!(ok.agent);
+    }
+
+    #[test]
+    fn the_live_wire_reply_mark_is_invisible_and_round_trips() {
+        let marked = mark_live_wire_reply("done: freed 2 GB");
+        assert_eq!(
+            strip_live_wire_reply_mark(&marked),
+            (true, "done: freed 2 GB")
+        );
+        // Nothing else is a reply, and looking never changes a body.
+        assert_eq!(
+            strip_live_wire_reply_mark("run hostname"),
+            (false, "run hostname")
+        );
+        let later = format!("later {LIVE_WIRE_REPLY_MARK} not at the start");
+        assert_eq!(strip_live_wire_reply_mark(&later), (false, later.as_str()));
+        // Two format characters: no width, nothing printed on a peer that
+        // predates the mark.
+        assert_eq!(LIVE_WIRE_REPLY_MARK.chars().count(), 2);
+        // (`char::is_control` would not do: it means Cc, and these are Cf.)
+        assert_eq!(
+            LIVE_WIRE_REPLY_MARK
+                .chars()
+                .map(u32::from)
+                .collect::<Vec<u32>>(),
+            vec![0x2063, 0x2064]
+        );
     }
 }
