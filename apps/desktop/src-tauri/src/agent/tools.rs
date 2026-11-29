@@ -898,7 +898,9 @@ pub fn execute(
                             pairing_secret,
                             requester_name: Some(requester_name),
                             agent: false,
-                            account_prover: None,
+                            // ADR-019: a signed-in machine's session carries
+                            // the account proof, like the window's connect.
+                            account_prover: crate::swarm::account_prover(app),
                         })
                         .map_err(|e| e.to_string())
                 })

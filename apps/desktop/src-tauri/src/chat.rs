@@ -64,6 +64,14 @@ pub struct Pairing {
     /// pre-0.10 rows and until the first session supplies it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// ADR-019: the ACCOUNT installation this peer is, when the pairing was
+    /// made or last seen with a machine of our account directory (its
+    /// signaling code is `code`). Such a pairing lives only while that
+    /// machine is in the account: it vouches only against the directory
+    /// snapshot and is removed when the machine leaves. Absent for a
+    /// pairing a human made with a machine outside the account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_installation: Option<String>,
 }
 
 impl core::fmt::Debug for Pairing {
@@ -75,6 +83,7 @@ impl core::fmt::Debug for Pairing {
             .field("pending_ack", &self.pending_ack)
             .field("role", &self.role)
             .field("name", &self.name)
+            .field("account_installation", &self.account_installation)
             .finish()
     }
 }
@@ -99,6 +108,12 @@ pub struct TrustState {
     /// (ADR-009) is cached onto the host-role pairing row when the
     /// controller's PairOffer lands.
     pub decision: Option<(String, bool, Option<String>)>,
+    /// ADR-019: (controller code, proven account installation) of the
+    /// request this host just accepted because the requester is a machine
+    /// of the account. Consumed with the offer, so the pairing row is marked
+    /// as account-made and lives only while that machine is in the account
+    /// (security review, B1).
+    pub accepted_account: Option<(String, String)>,
     /// The consent prompt currently (or last) shown: (controller, accepted,
     /// rejected) — resolved by the accept command, the reject command, or
     /// host-state inference for the timeout.
@@ -397,13 +412,136 @@ fn purge_stale_pending_in_doc(doc: &mut PairingsDoc, now: u64) -> bool {
 /// the live stored one — the caller acks the offer only when true (acking
 /// a secret we refused to store would desync both sides' "trusted"
 /// forever).
-pub fn record_pairing(app: &AppHandle, code: &str, secret_hex: &str, human_backed: bool) -> bool {
+pub fn record_pairing(
+    app: &AppHandle,
+    code: &str,
+    secret_hex: &str,
+    human_backed: bool,
+    account: Option<&str>,
+) -> bool {
     let mut doc = read_pairings(app);
     let recorded = record_pairing_in_doc(&mut doc, code, secret_hex, now_ms(), human_backed);
+    // ADR-019: an offer the host accepted because the controller is a
+    // machine of the account marks the row with that installation.
+    if recorded && let Some(installation) = account {
+        stamp_account_pairing_in_doc(&mut doc, code, installation);
+    }
     if recorded {
         write_pairings(app, &doc);
     }
     recorded
+}
+
+/// ADR-019: mark the pairing `code` as made with the account machine
+/// `installation` (see [`Pairing::account_installation`]). False when there
+/// is no such pairing or the mark is already there.
+fn stamp_account_pairing_in_doc(doc: &mut PairingsDoc, code: &str, installation: &str) -> bool {
+    let code = code.trim().to_lowercase();
+    match doc.pairings.iter_mut().find(|p| p.code == code) {
+        Some(pairing) if pairing.account_installation.as_deref() != Some(installation) => {
+            pairing.account_installation = Some(installation.to_owned());
+            true
+        }
+        _ => false,
+    }
+}
+
+/// ADR-019 (security review, B1): pairings with the account's machines
+/// live as long as the membership. Called ONLY with a fresh, successful
+/// directory snapshot (never an emptied cache). One read-modify-write (a
+/// concurrent writer cannot resurrect what this removed). Returns the codes
+/// removed.
+pub fn sync_account_pairings(
+    app: &AppHandle,
+    machines: &[crate::account_directory::AccountMachineDto],
+) -> Vec<String> {
+    let listed: Vec<(String, Option<String>)> = machines
+        .iter()
+        .filter(|m| !m.is_self)
+        .map(|m| (m.installation_id.clone(), m.signaling_device_id.clone()))
+        .collect();
+    let mut doc = read_pairings(app);
+    let (removed, marked) = sync_account_pairings_in_doc(&mut doc, &listed);
+    if !removed.is_empty() || marked {
+        write_pairings(app, &doc);
+    }
+    removed
+}
+
+/// Pure core of [`sync_account_pairings`]; `listed` is the account's other
+/// machines as (installation, signaling code). Every pairing whose code is
+/// a listed machine's code is marked with that machine; every pairing marked
+/// with an installation that is no longer listed is removed, with its
+/// standing "Always allow" note. Returns (codes removed, anything marked).
+fn sync_account_pairings_in_doc(
+    doc: &mut PairingsDoc,
+    listed: &[(String, Option<String>)],
+) -> (Vec<String>, bool) {
+    let mut removed: Vec<String> = Vec::new();
+    doc.pairings.retain(|pairing| {
+        // A pairing goes with the machine that left, even when another
+        // installation of the account lists the same code now: that
+        // machine's first session pairs again.
+        let left = pairing
+            .account_installation
+            .as_deref()
+            .is_some_and(|installation| !listed.iter().any(|(id, _)| id == installation));
+        if left {
+            removed.push(pairing.code.clone());
+        }
+        !left
+    });
+    if !removed.is_empty() {
+        doc.remembered.retain(|code| !removed.contains(code));
+    }
+    let mut marked = false;
+    for pairing in doc.pairings.iter_mut() {
+        let Some((installation, _)) = listed
+            .iter()
+            .find(|(_, code)| code.as_deref() == Some(pairing.code.as_str()))
+        else {
+            continue;
+        };
+        if pairing.account_installation.as_deref() != Some(installation.as_str()) {
+            pairing.account_installation = Some(installation.clone());
+            marked = true;
+        }
+    }
+    (removed, marked)
+}
+
+/// ADR-019: may this pairing still vouch for a connect from `code`? A
+/// pairing a human made outside the account always may. One made with a
+/// machine of the account only while that machine is in our directory
+/// snapshot and asks with the code the directory lists for it (a machine
+/// with sharing off lists none, and then its code is not checked).
+pub fn pairing_still_trusted(app: &AppHandle, pairing: &Pairing, code: &str) -> bool {
+    match pairing.account_installation.as_deref() {
+        None => true,
+        Some(installation) => app
+            .state::<crate::commands::AppServices>()
+            .account_directory
+            .member_asks_as(installation, code),
+    }
+}
+
+/// Every pairing and every standing note, in one write (ADR-019: leaving an
+/// account ends the trust made in it). Returns how many pairings there were.
+pub fn forget_all_pairings(app: &AppHandle) -> usize {
+    let mut doc = read_pairings(app);
+    let count = forget_all_pairings_in_doc(&mut doc);
+    if count > 0 || !doc.remembered.is_empty() {
+        write_pairings(app, &doc);
+    }
+    count
+}
+
+/// Pure core of [`forget_all_pairings`].
+fn forget_all_pairings_in_doc(doc: &mut PairingsDoc) -> usize {
+    let count = doc.pairings.len();
+    doc.pairings.clear();
+    doc.remembered.clear();
+    count
 }
 
 /// Pure core of [`record_pairing`] (testable without an app handle).
@@ -452,6 +590,7 @@ fn record_pairing_in_doc(
             pending_ack: false,
             role: "host".to_owned(),
             name: None,
+            account_installation: None,
         }),
     }
     doc.remembered.retain(|c| c != &code);
@@ -523,9 +662,19 @@ fn set_pairing_name_in_doc(doc: &mut PairingsDoc, code: &str, name: &str) -> boo
 }
 
 /// Controller side: our offer was acknowledged — clear the pending flag.
+/// ADR-019: when the host is a machine of our account (its code is in the
+/// directory), the row is marked with its installation.
 pub fn pairing_ack(app: &AppHandle, code: &str) {
+    let installation = app
+        .state::<crate::commands::AppServices>()
+        .account_directory
+        .installation_of_device(&crate::store::normalize_machine_code(code));
     let mut doc = read_pairings(app);
-    if pairing_ack_in_doc(&mut doc, code) {
+    let acked = pairing_ack_in_doc(&mut doc, code);
+    let marked = installation
+        .as_deref()
+        .is_some_and(|installation| stamp_account_pairing_in_doc(&mut doc, code, installation));
+    if acked || marked {
         write_pairings(app, &doc);
     }
 }
@@ -561,8 +710,15 @@ pub fn mint_pairing(app: &AppHandle, code: &str) -> Result<String, String> {
     getrandom::fill(&mut bytes)
         .map_err(|_| "OS CSPRNG unavailable for pairing secret".to_owned())?;
     let secret_hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let installation = app
+        .state::<crate::commands::AppServices>()
+        .account_directory
+        .installation_of_device(&crate::store::normalize_machine_code(code));
     let mut doc = read_pairings(app);
     mint_pairing_in_doc(&mut doc, code, &secret_hex, now_ms());
+    if let Some(installation) = installation {
+        stamp_account_pairing_in_doc(&mut doc, code, &installation);
+    }
     write_pairings(app, &doc);
     Ok(secret_hex)
 }
@@ -584,6 +740,7 @@ fn mint_pairing_in_doc(doc: &mut PairingsDoc, code: &str, secret_hex: &str, now:
             pending_ack: true,
             role: "controller".to_owned(),
             name: None,
+            account_installation: None,
         }),
     }
 }
@@ -1841,6 +1998,7 @@ mod tests {
             pending_ack: false,
             role: "host".to_owned(),
             name: None,
+            account_installation: None,
         }];
         let found = established_pairing(&rows, " 11275E319B21A48C ").expect("the trusted machine");
         assert_eq!(found.code, "11275e319b21a48c");
@@ -1862,6 +2020,7 @@ mod tests {
             pending_ack: true,
             role: "controller".to_owned(),
             name: None,
+            account_installation: None,
         }]);
         d.remembered = vec!["11275e319b21a48c".to_owned(), "d76d546373ad6467".to_owned()];
         assert!(pairing_ack_in_doc(&mut d, " 11275E319B21A48C "));
@@ -1887,6 +2046,7 @@ mod tests {
             pending_ack,
             role: "controller".to_owned(),
             name: None,
+            account_installation: None,
         };
         let pairs = vec![
             row("11275e319b21a48c", SECRET_A, false),
@@ -2650,6 +2810,7 @@ mod tests {
             pending_ack: true,
             role: "controller".to_owned(),
             name: None,
+            account_installation: None,
         }]);
         assert!(set_pairing_name_in_doc(
             &mut d,
@@ -2706,6 +2867,7 @@ mod tests {
                 pending_ack: false,
                 role: "controller".to_owned(),
                 name: None,
+                account_installation: None,
             },
             Pairing {
                 code: "abcdef0123456789".to_owned(),
@@ -2714,6 +2876,7 @@ mod tests {
                 pending_ack: false,
                 role: "host".to_owned(),
                 name: None,
+                account_installation: None,
             },
         ]);
         assert!(purge_dead_pairings_in_doc(&mut d));
@@ -2733,6 +2896,7 @@ mod tests {
             pending_ack: false,
             role: "host".to_owned(),
             name: None,
+            account_installation: None,
         };
         let dbg = format!("{p:?}");
         assert!(
@@ -2751,6 +2915,7 @@ mod tests {
             pending_ack: false,
             role: "host".to_owned(),
             name: None,
+            account_installation: None,
         }]);
         // Same secret re-offered: live, ack it.
         assert!(record_pairing_in_doc(
@@ -2883,6 +3048,7 @@ mod tests {
             pending_ack: false,
             role: "host".to_owned(),
             name: None,
+            account_installation: None,
         }]);
         // A squatter's re-offer: same id, fresh secret — refused AND
         // reported not-live (the caller must not ack it).
@@ -2908,6 +3074,7 @@ mod tests {
             pending_ack: true,
             role: "controller".to_owned(),
             name: None,
+            account_installation: None,
         }]);
         assert!(record_pairing_in_doc(
             &mut d,
@@ -2953,6 +3120,7 @@ mod tests {
             pending_ack: false,
             role: "host".to_owned(),
             name: None,
+            account_installation: None,
         }]);
         assert!(record_pairing_in_doc(
             &mut d,
@@ -3016,6 +3184,7 @@ mod tests {
             pending_ack: false,
             role: "host".to_owned(),
             name: None,
+            account_installation: None,
         }]);
         d.remembered = vec!["abcdef0123456789".to_owned()];
         assert!(remove_pairing_in_doc(&mut d, " ABCDEF0123456789 "));
@@ -3025,6 +3194,132 @@ mod tests {
             !remove_pairing_in_doc(&mut d, "abcdef0123456789"),
             "idempotent"
         );
+    }
+
+    /// ADR-019 (security review, B1): a pairing made with an account
+    /// machine lives only while that machine is in the account.
+    #[test]
+    fn account_pairings_live_with_the_membership() {
+        let secret = "a".repeat(64);
+        let row = |code: &str, account: Option<&str>| Pairing {
+            code: code.to_owned(),
+            secret_hex: secret.clone(),
+            created_ms: 1,
+            pending_ack: false,
+            role: "host".to_owned(),
+            name: None,
+            account_installation: account.map(str::to_owned),
+        };
+        let mut d = doc(vec![
+            row("11275e319b21a48c", Some("InstL1")),
+            // A human-made pairing with a machine outside the account.
+            row("d76d546373ad6467", None),
+            // Made before the peer joined the account.
+            row("abcdef0123456789", None),
+        ]);
+        d.remembered = vec!["11275e319b21a48c".to_owned()];
+        // The directory lists a machine sharing the third pairing's code,
+        // one that shares no code, and no longer lists InstL1.
+        let listed = vec![
+            ("InstL2".to_owned(), Some("abcdef0123456789".to_owned())),
+            ("InstZ".to_owned(), None),
+        ];
+        let (removed, marked) = sync_account_pairings_in_doc(&mut d, &listed);
+        assert_eq!(
+            removed,
+            vec!["11275e319b21a48c"],
+            "the machine left the account"
+        );
+        assert!(marked);
+        let codes: Vec<&str> = d.pairings.iter().map(|p| p.code.as_str()).collect();
+        assert_eq!(codes, vec!["d76d546373ad6467", "abcdef0123456789"]);
+        assert_eq!(
+            d.pairings[0].account_installation, None,
+            "a pairing outside the account is not touched"
+        );
+        assert_eq!(
+            d.pairings[1].account_installation.as_deref(),
+            Some("InstL2"),
+            "a pairing with a listed machine is marked"
+        );
+        assert!(
+            d.remembered.is_empty(),
+            "the removed pairing's note goes with it"
+        );
+        // The same snapshot again: nothing left to do.
+        let (removed, marked) = sync_account_pairings_in_doc(&mut d, &listed);
+        assert!(removed.is_empty() && !marked);
+        // The code now belongs to ANOTHER installation of the account: the
+        // old pairing goes with the machine that left, even though the code
+        // is still listed — the new machine's first session pairs again.
+        let moved = vec![("InstNew".to_owned(), Some("abcdef0123456789".to_owned()))];
+        let (removed, marked) = sync_account_pairings_in_doc(&mut d, &moved);
+        assert_eq!(removed, vec!["abcdef0123456789"]);
+        assert!(!marked);
+        assert_eq!(d.pairings.len(), 1);
+    }
+
+    #[test]
+    fn an_account_accepted_offer_marks_the_pairing() {
+        let mut d = doc(vec![]);
+        let secret = "b".repeat(64);
+        assert!(record_pairing_in_doc(
+            &mut d,
+            "11275e319b21a48c",
+            &secret,
+            1,
+            true
+        ));
+        assert!(stamp_account_pairing_in_doc(
+            &mut d,
+            " 11275E319B21A48C ",
+            "InstL1"
+        ));
+        assert_eq!(
+            d.pairings[0].account_installation.as_deref(),
+            Some("InstL1")
+        );
+        // Already marked: nothing changes. No such pairing: nothing changes.
+        assert!(!stamp_account_pairing_in_doc(
+            &mut d,
+            "11275e319b21a48c",
+            "InstL1"
+        ));
+        assert!(!stamp_account_pairing_in_doc(
+            &mut d,
+            "ffffffffffffffff",
+            "InstX"
+        ));
+        // A row without the field (a file from before it) still carries none.
+        let json = serde_json::to_value(&d.pairings[0]).unwrap();
+        assert_eq!(json["account_installation"], "InstL1");
+        d.pairings[0].account_installation = None;
+        let bare = serde_json::to_string(&d.pairings[0]).unwrap();
+        assert!(!bare.contains("account_installation"));
+    }
+
+    #[test]
+    fn forgetting_every_pairing_is_one_write() {
+        let mut d = doc(vec![]);
+        assert_eq!(forget_all_pairings_in_doc(&mut d), 0);
+        let secret = "c".repeat(64);
+        assert!(record_pairing_in_doc(
+            &mut d,
+            "11275e319b21a48c",
+            &secret,
+            1,
+            true
+        ));
+        assert!(record_pairing_in_doc(
+            &mut d,
+            "d76d546373ad6467",
+            &secret,
+            1,
+            true
+        ));
+        remember_intent_in_doc(&mut d, "abcdef0123456789");
+        assert_eq!(forget_all_pairings_in_doc(&mut d), 2);
+        assert!(d.pairings.is_empty() && d.remembered.is_empty());
     }
 
     #[test]
@@ -3091,6 +3386,7 @@ mod tests {
                 pending_ack: true,
                 role: "controller".to_owned(),
                 name: None,
+                account_installation: None,
             },
             Pairing {
                 code: "0000000000000002".to_owned(),
@@ -3099,6 +3395,7 @@ mod tests {
                 pending_ack: true,
                 role: "controller".to_owned(),
                 name: None,
+                account_installation: None,
             },
             Pairing {
                 code: "0000000000000003".to_owned(),
@@ -3107,6 +3404,7 @@ mod tests {
                 pending_ack: false,
                 role: "host".to_owned(),
                 name: None,
+                account_installation: None,
             },
         ]);
         assert!(purge_stale_pending_in_doc(&mut d, now));

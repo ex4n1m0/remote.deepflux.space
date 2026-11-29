@@ -68,4 +68,33 @@ impl AccountDirectory {
             .find(|m| m.installation_id == installation_id)
             .map(|m| m.label.clone())
     }
+
+    /// ADR-019: the installation of the account machine whose signaling
+    /// code is `device_id` (pairings are marked by it). None when no listed
+    /// machine shares that code.
+    pub fn installation_of_device(&self, device_id: &str) -> Option<String> {
+        self.machines
+            .lock()
+            .expect("account directory")
+            .iter()
+            .find(|m| m.signaling_device_id.as_deref() == Some(device_id))
+            .map(|m| m.installation_id.clone())
+    }
+
+    /// ADR-019 (security review, S2): the account machine `installation_id`
+    /// is in the snapshot AND asks with the signaling code the snapshot
+    /// lists for it. A machine with sharing off lists no code; it is then
+    /// known by its installation alone.
+    pub fn member_asks_as(&self, installation_id: &str, device_id: &str) -> bool {
+        self.machines
+            .lock()
+            .expect("account directory")
+            .iter()
+            .find(|m| m.installation_id == installation_id)
+            .is_some_and(|m| {
+                m.signaling_device_id
+                    .as_deref()
+                    .is_none_or(|code| code == device_id)
+            })
+    }
 }

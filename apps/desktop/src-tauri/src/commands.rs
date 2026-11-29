@@ -320,7 +320,7 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             };
             let pairing = crate::chat::pairing_for(app, &controller_device_id);
             let paired = pairing.is_some();
-            let verified = pairing
+            let proof_ok_pairing = pairing
                 .as_ref()
                 .map(|p| {
                     node_runtime::pairing_proof::verify_pairing_proof(
@@ -334,6 +334,16 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                     )
                 })
                 .unwrap_or(false);
+            // ADR-019 (security review, B1): a pairing made with a machine
+            // of the account vouches only while that machine is IN the
+            // account — a removed machine keeps its copy of the secret, and
+            // the proof would otherwise outlive the membership. Such a
+            // request falls through to the account check and then the
+            // prompt, like a stranger's.
+            let verified = proof_ok_pairing
+                && pairing.as_ref().is_some_and(|p| {
+                    crate::chat::pairing_still_trusted(app, p, &controller_device_id)
+                });
             // ADR-013 P2: account-scope proof — the Ed25519 signature must
             // verify (self-certifying installation id, domain-bound,
             // fresh) AND the installation must be a machine of OUR account
@@ -352,7 +362,25 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                 if !signature_ok {
                     return None;
                 }
-                app.state::<AppServices>()
+                let services = app.state::<AppServices>();
+                // ADR-019 (security review, S2): an account machine vouches
+                // only for ITSELF — it must ask with the signaling code the
+                // directory lists for its installation, and it must not
+                // take over a pairing that belongs to a different one.
+                if !services
+                    .account_directory
+                    .member_asks_as(&proof.installation_id, &controller_device_id)
+                {
+                    return None;
+                }
+                if pairing
+                    .as_ref()
+                    .and_then(|p| p.account_installation.as_deref())
+                    .is_some_and(|owner| owner != proof.installation_id)
+                {
+                    return None;
+                }
+                services
                     .account_directory
                     .lookup(&proof.installation_id)
                     .map(|label| {
@@ -380,11 +408,19 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                         .as_ref()
                         .and_then(|a| a.get("installation_id"))
                         .and_then(|v| v.as_str())
-                        .unwrap_or("?");
+                        .unwrap_or("?")
+                        .to_owned();
                     eprintln!(
                         "[consent] {controller_device_id}: accepted without a prompt — a \
                          machine of this account ({installation})"
                     );
+                    // Remembered for the offer: the pairing is marked as
+                    // account-made, so it ends with the membership (B1).
+                    app.state::<AppServices>()
+                        .trust
+                        .lock()
+                        .expect("trust state")
+                        .accepted_account = Some((controller_device_id.clone(), installation));
                 }
             }
             if verified {
@@ -579,6 +615,7 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                 trust.decision = None;
                 trust.prompt = None;
                 trust.prompt_account = None;
+                trust.accepted_account = None;
             }
             forget_peer_video(app);
             emit(
@@ -696,18 +733,24 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             // ADR-006: apply the owner's "Always allow" when the offer
             // lands — this session's click (trust.decision) or a standing
             // intent from an earlier click whose offer was lost (2026-10-28
-            // amendment; both are explicit human choices for this device
-            // id). Anything else → drop un-acked (the controller's pending
-            // offer expires client-side; nothing is stored).
-            let (click_remembered, peer_name) = {
+            // amendment). Since ADR-019 an account machine's silently
+            // accepted session lands here too (trust.accepted_account names
+            // the installation, and the row is marked account-made).
+            // Anything else → drop un-acked (the controller's pending offer
+            // expires client-side; nothing is stored).
+            let (click_remembered, peer_name, account) = {
                 let services = app.state::<AppServices>();
                 let mut trust = services.trust.lock().expect("trust state");
-                match trust
+                let decision = trust
                     .decision
-                    .take_if(|(controller, _, _)| controller == &controller_device_id)
-                {
-                    Some((_, remember, name)) => (remember, name),
-                    None => (false, None),
+                    .take_if(|(controller, _, _)| controller == &controller_device_id);
+                let account = trust
+                    .accepted_account
+                    .take_if(|(controller, _)| controller == &controller_device_id)
+                    .map(|(_, installation)| installation);
+                match decision {
+                    Some((_, remember, name)) => (remember, name, account),
+                    None => (false, None, account),
                 }
             };
             let remember =
@@ -716,8 +759,13 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                 // Human-backed: a stale secret (controller reinstall, lost
                 // ack) is replaced instead of refused, so one Always-click
                 // re-pairs instead of prompting forever.
-                let live =
-                    crate::chat::record_pairing(app, &controller_device_id, &secret_hex, true);
+                let live = crate::chat::record_pairing(
+                    app,
+                    &controller_device_id,
+                    &secret_hex,
+                    true,
+                    account.as_deref(),
+                );
                 // ADR-009: label the host-role row with the controller's
                 // machine display name from the consent prompt.
                 if live && let Some(name) = peer_name.as_deref() {
@@ -988,22 +1036,13 @@ pub fn connect(app: AppHandle, args: ConnectArgs) -> CmdResult<()> {
     // just claim the (claimable) device id.
     let pairing_secret =
         crate::chat::pairing_for(&app, &code).map(|p| crate::chat::PairingSecret(p.secret_hex));
-    // ADR-013 P2: a live swarm membership signs the connect_request with
-    // the account proof — a host of the SAME account that knows this
-    // installation in its directory trusts it (prompt once, then
-    // silently). No membership = the field stays absent, as on pre-P2
-    // controllers; a pairing proof still wins where one exists.
-    let account_prover = {
-        let services = app.state::<AppServices>();
-        match services.swarm.current() {
-            crate::swarm::SwarmState::Joined { .. } => {
-                crate::swarm::SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore)
-                    .ok()
-                    .map(|identity| std::sync::Arc::new(identity.account_prover()))
-            }
-            _ => None,
-        }
-    };
+    // ADR-013 P2 / ADR-019: a signed-in machine's connect carries the
+    // account proof — a host of the same account that knows this
+    // installation in its directory accepts it with no prompt. No sign-in
+    // = the field stays absent, as on pre-P2 controllers; a pairing proof
+    // still wins where one exists. Every connect path uses the same
+    // helper (the window here, the assistant's tool, the bridge).
+    let account_prover = crate::swarm::account_prover(&app);
     // ADR-006 amendment (2026-10-28): this connect owes the session an
     // outbound pairing offer — consumed at establishment to send it from
     // the CONTROLLER side only (see SessionEstablished). The assistant's

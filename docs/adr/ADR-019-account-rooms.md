@@ -148,15 +148,54 @@ section pointed at the retired signaling-service account.)*
   ends the session; the window returns to the sign-in card.
 - **Trust inside the account.** A connect carrying a valid account proof
   from a machine in the host's account directory is accepted with NO
-  prompt. The accept also completes the pairing, so the sealed inbox and
-  "to all" reach account machines with no code exchange.
+  prompt. Every connect path carries that proof now — the window's button,
+  the assistant's `connect` tool and the `--mcp` bridge (until 2026-11-29
+  only the window's did, so no agent-started session could be accepted on
+  account trust). The accept also completes the pairing, so the sealed
+  inbox and "to all" reach account machines with no code exchange. The
+  assistant's machine list shows the account's machines before that first
+  pairing (`account: true`).
+- **A pairing made through the account lives as long as the membership.**
+  Such a pairing row is marked with the peer's installation id (when the
+  host accepted it as an account machine, and on every directory poll for
+  a pairing whose code is a listed machine's). It vouches only while that
+  installation is in the account and asks with its listed code; when the
+  machine leaves, the next poll removes the pairing. A pairing a human
+  made outside the account keeps its old meaning. (Independent security
+  review, 2026-11-29, its one blocker: a removed machine keeps its copy of
+  the pairing secret, and the proof alone would have outlived the
+  membership.)
+- **An account machine vouches only for itself.** It is accepted on its
+  account proof only when it asks with the signaling code the directory
+  lists for its installation, and never over a pairing that belongs to a
+  different installation (review, S2).
 - **Leaving ends trust** (taken while building; the owner has not ruled
-  on it): when the account really ends for a machine — it signs out, it
-  is moved, the tracker says its session or binding is gone, or its
-  session runs out — every pairing of that machine is forgotten. Account
-  machines pair silently, so a pairing means "this machine was in their
-  account"; a sign-in makes them again. A bare 401/404 from something that
+  on it): when the account really ends for a machine — it signs out, it is
+  moved, the tracker says its session or binding is gone, or its session
+  from the sign-in runs out — every pairing of that machine is forgotten in
+  one write. A sign-in makes them again. A bare 401/404 from something that
   is not the tracker signs out but forgets nothing.
+- **The window.** A sign-in card (email, password, "Create account" turns
+  it into account creation; a computer that is in another account is
+  offered a move) is the whole window until it succeeds. Config → Advanced
+  shows who is signed in and signs out; the pairing-code join modal is
+  gone. The restore of a saved session is decided before the window can
+  ask, so a signed-in machine never sees the card flash. The first
+  directory poll and heartbeat go out at once after a sign-in. The host
+  role, the chat poller and the engine still run behind the card — a
+  machine whose session ran out stays reachable by its paired and account
+  machines, so nobody has to stand at it.
+- **Smaller review findings fixed:** a directory answer that arrives after
+  a sign-out is discarded; a sign-in that lands after a sign-out ends its
+  session on the tracker; a sign-in waits for a sign-out still in flight.
+- **Known limits left (said to the owner):** a rogue account machine can
+  still take over a device id that has no account-made pairing yet (it
+  locks the real machine out to prompts; it gains nothing it did not have
+  as an account machine); a machine with sharing off is vouched by its
+  installation alone (the directory lists no code for it); a removed
+  machine can still connect until the others' next poll (30 s); a machine
+  that leaves an account leaves a dead row — not trust — in the others'
+  lists.
 - **Not in step 1:** the room word (step 2), direct messages (step 3),
   machine talk over OnlyHumans chat (step 4).
 

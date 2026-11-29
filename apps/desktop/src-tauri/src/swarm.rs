@@ -312,6 +312,27 @@ impl SwarmIdentity {
     }
 }
 
+/// The account-proof signer for a connect THIS machine starts, when it is
+/// signed in (ADR-013 P2; ADR-019 made it the way agents reach account
+/// machines): a host of the same account that knows this installation in
+/// its directory accepts the request with no prompt. Every connect path
+/// uses it — the window's command, the assistant's `connect` tool, the
+/// `--mcp` bridge. None when not signed in (the field stays absent, as on
+/// pre-P2 controllers).
+pub fn account_prover(
+    app: &AppHandle,
+) -> Option<std::sync::Arc<node_runtime::account_proof::AccountProver>> {
+    let services = app.state::<crate::commands::AppServices>();
+    match services.swarm.current() {
+        SwarmState::Joined { .. } => {
+            SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore)
+                .ok()
+                .map(|identity| std::sync::Arc::new(identity.account_prover()))
+        }
+        _ => None,
+    }
+}
+
 /// The tracker session mirror stored under [`SESSION_USER`]. `Debug`
 /// redacts the bearer (invariant-6 discipline — it is a secret).
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -431,6 +452,11 @@ pub struct SwarmService {
     /// `swarm_claim_answer`, drained by the join thread (which owns the
     /// deviceCode, so only it can POST the confirm). `None` = no answer yet.
     claim_answer: Mutex<Option<bool>>,
+    /// The tracker-side sign-out still in flight, if any (ADR-019). A
+    /// sign-in waits for it: the tracker's logout is unconditional, and one
+    /// that lands after a fresh sign-in would revoke the new binding
+    /// (security review, N5).
+    sign_out: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Monotonic lifecycle counter: every begin (join / startup restore /
     /// cancel / leave) bumps it, and poller/heartbeat state writes are
     /// only applied while the cycle they were spawned for is still
@@ -444,6 +470,7 @@ impl Default for SwarmService {
             state: Mutex::new(SwarmState::NotJoined),
             join_cancel: AtomicBool::new(false),
             claim_answer: Mutex::new(None),
+            sign_out: Mutex::new(None),
             cycle: AtomicU64::new(0),
         }
     }
@@ -1519,7 +1546,7 @@ pub fn account_logout(app: AppHandle) -> CmdResult<()> {
     if let Some(session) = session {
         match SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore) {
             Ok(identity) => {
-                let _ = std::thread::Builder::new()
+                let worker = std::thread::Builder::new()
                     .name("swarm-sign-out".into())
                     .spawn(move || {
                         if let Err(reason) =
@@ -1528,6 +1555,14 @@ pub fn account_logout(app: AppHandle) -> CmdResult<()> {
                             eprintln!("[swarm] sign-out did not reach the server: {reason}");
                         }
                     });
+                // Kept, so the next sign-in waits for this request (N5).
+                if let Ok(worker) = worker {
+                    *app.state::<crate::commands::AppServices>()
+                        .swarm
+                        .sign_out
+                        .lock()
+                        .expect("swarm sign-out") = Some(worker);
+                }
             }
             Err(reason) => eprintln!("[swarm] sign-out: no device identity: {reason}"),
         }
@@ -1537,21 +1572,38 @@ pub fn account_logout(app: AppHandle) -> CmdResult<()> {
 
 /// Leaving an account ends the trust made in it: account machines pair
 /// with each other silently (ADR-019), so a pairing here means "this
-/// machine was in their account". Every pairing is forgotten — the secret
-/// is shared, so this cuts both directions — with a pairing event per
-/// machine (the window re-reads its list), and a sign-in makes them again
-/// with the new account's machines. Returns how many there were.
+/// machine was in their account". Every pairing is forgotten in one write
+/// — the secret is shared, so this cuts both directions — with a pairing
+/// event per machine (the window re-reads its list), and a sign-in makes
+/// them again with the new account's machines. Returns how many there were.
 fn forget_account_trust(app: &AppHandle) -> usize {
-    let pairings = crate::chat::pairings(app);
-    let count = pairings.len();
-    for pairing in &pairings {
-        crate::chat::remove_pairing(app, &pairing.code);
+    let codes: Vec<String> = crate::chat::pairings(app)
+        .into_iter()
+        .map(|pairing| pairing.code)
+        .collect();
+    let count = crate::chat::forget_all_pairings(app);
+    for code in &codes {
         let _ = app.emit(
             crate::commands::events::PAIRING,
-            Some(json!({ "device_id": pairing.code, "paired": false })),
+            Some(json!({ "device_id": code, "paired": false })),
         );
     }
     count
+}
+
+/// Wait for a sign-out still in flight before this machine signs in again
+/// (the tracker's logout is unconditional — see [`SwarmService::sign_out`]).
+fn wait_for_sign_out(app: &AppHandle) {
+    let pending = app
+        .state::<crate::commands::AppServices>()
+        .swarm
+        .sign_out
+        .lock()
+        .expect("swarm sign-out")
+        .take();
+    if let Some(worker) = pending {
+        let _ = worker.join();
+    }
 }
 
 /// The sign-in worker: identity + (optional) sign-up + the signed login,
@@ -1572,6 +1624,7 @@ fn spawn_sign_in(
             if !apply_state(&app, cycle, SwarmState::SigningIn) {
                 return;
             }
+            wait_for_sign_out(&app);
             let identity = match SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore)
             {
                 Ok(identity) => identity,
@@ -1659,7 +1712,15 @@ fn spawn_sign_in(
                             }
                             let _ = spawn_heartbeat(app, identity, cycle);
                         }
-                        Approval::Stale => {}
+                        Approval::Stale(orphan) => {
+                            // The tracker minted this session after a sign-out won
+                            // here: end it there too, or the machine stays in the
+                            // account with nobody signed in (security review, S5).
+                            eprintln!("[swarm] the sign-in finished after a sign-out — leaving the account again on the server");
+                            if let Err(reason) = client.device_logout(&identity, &orphan.token) {
+                                eprintln!("[swarm] could not end the orphaned session: {reason}");
+                            }
+                        }
                         Approval::SaveFailed(reason) => {
                             eprintln!("[swarm] sign-in: the session could not be saved: {reason}");
                             apply_state(&app, cycle, SwarmState::Failed { reason });
@@ -1736,9 +1797,11 @@ enum Approval {
     /// Session stored + Joined applied; the DTO is the caller's to emit,
     /// and the heartbeat should start.
     Applied(SwarmState),
-    /// The cycle went stale (leave/cancel won mid-flight) — nothing to
-    /// emit; stand down silently.
-    Stale,
+    /// The cycle went stale (a sign-out or cancel won mid-flight) — nothing
+    /// to emit. The session comes back UNSTORED: the tracker already minted
+    /// it, so the caller ends it there (a sign-in that lands after a
+    /// sign-out must not leave a live session and an orphan binding).
+    Stale(SessionDoc),
     /// The session could not be persisted — surface as Failed.
     SaveFailed(String),
 }
@@ -1756,7 +1819,7 @@ fn complete_approved(
     session: SessionDoc,
 ) -> Approval {
     if !swarm.cycle_current(cycle) {
-        return Approval::Stale;
+        return Approval::Stale(session);
     }
     if let Err(err) = save_session(creds, &session) {
         return Approval::SaveFailed(err);
@@ -1774,7 +1837,7 @@ fn complete_approved(
             // The cycle went stale after the save — the membership this
             // session represented is gone; clear what we just wrote.
             clear_session(creds);
-            Approval::Stale
+            Approval::Stale(session)
         }
     }
 }
@@ -1864,7 +1927,7 @@ fn spawn_join(app: AppHandle, cycle: u64) -> CmdResult<()> {
                                 let _ = app.emit(crate::commands::events::SWARM, dto);
                                 let _ = spawn_heartbeat(app, identity, cycle);
                             }
-                            Approval::Stale => {}
+                            Approval::Stale(_) => {}
                             Approval::SaveFailed(reason) => {
                                 apply_state(&app, cycle, SwarmState::Failed { reason });
                             }
@@ -1960,9 +2023,18 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
         .spawn(move || {
             let app = worker_app;
             let client = TrackerClient::new();
-            let mut tick: u32 = 0;
+            // The first tick runs at once — right after a sign-in the list
+            // must not wait a poll period — and is an even one, so the
+            // heartbeat that tells the account this machine is on goes out
+            // with the first directory read.
+            let mut tick: u32 = 1;
+            let mut first_tick = true;
             loop {
-                std::thread::sleep(DIRECTORY_POLL_PERIOD);
+                if first_tick {
+                    first_tick = false;
+                } else {
+                    std::thread::sleep(DIRECTORY_POLL_PERIOD);
+                }
                 tick = tick.wrapping_add(1);
                 let (session_token, session_expires, contact, from_sign_in) = {
                     let services = app.state::<crate::commands::AppServices>();
@@ -2021,13 +2093,33 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             machines.iter().map(|m| m.installation_id.clone()).collect();
                         {
                             let services = app.state::<crate::commands::AppServices>();
+                            // Security review, S4: a sign-out, leave or rekey
+                            // may have run while this poll was in flight — its
+                            // answer must not refill the cache they emptied.
+                            if services.swarm.cycle.load(Ordering::SeqCst) != cycle
+                                || !matches!(services.swarm.current(), SwarmState::Joined { .. })
+                            {
+                                return;
+                            }
                             services
                                 .account_directory
                                 .update(&identity.installation_id(), machines.clone());
                         }
+                        let _ = crate::chat::prune_account_intents(&app, &present);
+                        // ADR-019 (security review, B1): pairings made with
+                        // account machines end when the machine leaves the
+                        // account — and are marked here while it stays.
+                        for code in crate::chat::sync_account_pairings(&app, &machines) {
+                            eprintln!(
+                                "[swarm] {code}: its machine left the account — pairing forgotten"
+                            );
+                            let _ = app.emit(
+                                crate::commands::events::PAIRING,
+                                Some(json!({ "device_id": code, "paired": false })),
+                            );
+                        }
                         let _ =
                             app.emit(crate::commands::events::ACCOUNT_DIRECTORY, Some(machines));
-                        let _ = crate::chat::prune_account_intents(&app, &present);
                     }
                     Err(Some(401)) | Err(Some(404)) => {
                         {
@@ -2201,55 +2293,55 @@ fn refresh_session_expiry(
 /// Startup restore: a surviving credstore session picks up where the last
 /// run left off (Joined + heartbeat), or reports NeedsRejoin when its
 /// window is over (no silent renewal without the tracker — ADR-019: the
-/// sign-in screen returns with the reason). Only runs when nothing else
-/// has touched the swarm yet this run.
+/// sign-in screen returns with the reason). The DECISION is made here, on
+/// the caller's thread, before the window loads: the window's first
+/// `swarm_status` must never say `NotJoined` for a signed-in machine and
+/// show the sign-in card for a moment. The follow-up work (clearing an
+/// expired session, telling the window, the heartbeat) runs on a thread.
+/// Only runs when nothing else has touched the swarm yet this run.
 pub fn spawn_startup(app: AppHandle) {
+    let Some(session) = load_session(&crate::credstore::WindowsCredStore) else {
+        return;
+    };
+    let Ok(identity) = SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore) else {
+        return;
+    };
+    let restored = {
+        let services = app.state::<crate::commands::AppServices>();
+        let swarm = &services.swarm;
+        let mut guard = swarm.state.lock().expect("swarm state");
+        // Only an untouched service restores (a join already in flight, or
+        // a leave, owns the state now).
+        if !matches!(*guard, SwarmState::NotJoined) || swarm.cycle.load(Ordering::SeqCst) != 0 {
+            None
+        } else {
+            // Decide under the lock; the expired-session CLEAR is credstore
+            // I/O and happens on the thread below (the swarm_leave ordering).
+            let expired = now_ms() >= session.expires_at_ms;
+            let cycle = swarm.begin_cycle();
+            let next = if expired {
+                SwarmState::NeedsRejoin {
+                    reason: "The account session on this computer ran out while the app was \
+                             closed — sign in again."
+                        .to_owned(),
+                }
+            } else {
+                SwarmState::Joined {
+                    installation_id: identity.installation_id(),
+                    session_expires_at_ms: session.expires_at_ms,
+                    account: session.account.clone(),
+                }
+            };
+            *guard = next.clone();
+            Some((cycle, next, expired))
+        }
+    };
+    let Some((cycle, next, expired)) = restored else {
+        return;
+    };
     std::thread::Builder::new()
         .name("swarm-restore".into())
         .spawn(move || {
-            let Some(session) = load_session(&crate::credstore::WindowsCredStore) else {
-                return;
-            };
-            let Ok(identity) = SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore)
-            else {
-                return;
-            };
-            let restored = {
-                let services = app.state::<crate::commands::AppServices>();
-                let swarm = &services.swarm;
-                let mut guard = swarm.state.lock().expect("swarm state");
-                // Only an untouched service restores (a join already in
-                // flight, or a leave, owns the state now).
-                if !matches!(*guard, SwarmState::NotJoined)
-                    || swarm.cycle.load(Ordering::SeqCst) != 0
-                {
-                    None
-                } else {
-                    // Decide under the lock; the expired-session CLEAR is
-                    // credstore I/O and happens after the lock drops (the
-                    // swarm_leave ordering).
-                    let expired = now_ms() >= session.expires_at_ms;
-                    let cycle = swarm.begin_cycle();
-                    let next = if expired {
-                        SwarmState::NeedsRejoin {
-                            reason: "The account session on this computer ran out while the app \
-                                     was closed — sign in again."
-                                .to_owned(),
-                        }
-                    } else {
-                        SwarmState::Joined {
-                            installation_id: identity.installation_id(),
-                            session_expires_at_ms: session.expires_at_ms,
-                            account: session.account.clone(),
-                        }
-                    };
-                    *guard = next.clone();
-                    Some((cycle, next, expired))
-                }
-            };
-            let Some((cycle, next, expired)) = restored else {
-                return;
-            };
             if expired {
                 clear_session(&crate::credstore::WindowsCredStore);
                 // A session that came from the sign-in carried the
@@ -3174,7 +3266,7 @@ mod tests {
                 account: None,
             },
         ) {
-            Approval::Stale => {}
+            Approval::Stale(_) => {}
             other => panic!("stale approval must be Stale, got {other:?}"),
         }
         assert_eq!(
