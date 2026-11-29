@@ -1298,6 +1298,13 @@ button.link {
   text-align: center;
 }
 
+/* The room gate's one line under its verb (ADR-019): centered like the
+   verb column; the column's gap sets the distance. */
+.gate-note {
+  margin: 0;
+  text-align: center;
+}
+
 /* ADR-013 D4/P3 human chat (humans-only E2E rooms). */
 
 /* The rail's human-chat card sits below the "This machine" card; the active
@@ -1350,6 +1357,19 @@ button.link {
 
 .human-room-head .row {
   margin-top: 0;
+}
+
+/* Leave asks first: the question and its two answers share one line (the
+   machine page's "Forget" question, in the header). */
+.human-room-leave-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.human-room-leave-confirm .hint {
+  margin: 0;
 }
 
 .human-room-status {

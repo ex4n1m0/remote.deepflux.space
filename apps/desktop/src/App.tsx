@@ -22,7 +22,9 @@
  *
  * ADR-019: the window opens on the account sign-in card and nothing else
  * until the sign-in succeeds (`AccountGate`) — the machine joins the
- * account by itself. The pairing-code join modal is gone. */
+ * account by itself. The pairing-code join modal is gone. Behind that gate
+ * stands the room gate (`RoomGate`): the app opens only once a room word
+ * is saved on this machine, and it opens on the room's conversation. */
 import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { useEngine } from "./hooks/useEngine";
@@ -43,6 +45,7 @@ import { ConsentDialog, TrustedConnectCard } from "./components/ConsentDialog";
 import { MenuBar } from "./components/MenuBar";
 import { ConfigDialog, type ConfigSection } from "./components/ConfigDialog";
 import { AccountGate } from "./components/AccountGate";
+import { RoomGate } from "./components/RoomGate";
 import { AssistantPanel } from "./components/AssistantPanel";
 import { AgentChat } from "./components/AgentChat";
 import { Conversation } from "./components/Conversation";
@@ -54,7 +57,7 @@ import { UpdateBanner } from "./components/UpdateBanner";
 import { useUpdate } from "./hooks/useUpdate";
 import { api, normalizeCode } from "./ipc";
 import { controllerView, disconnectCopy, engineErrorCopy, hostView } from "./state/mapping";
-import { signInGate } from "./state/swarm";
+import { roomGate, signInGate } from "./state/swarm";
 import mark from "./assets/mark.png";
 
 export default function App() {
@@ -74,16 +77,22 @@ export default function App() {
   // ADR-013 D4/P3 human chat: the humans-only E2E room surface (a separate
   // user surface from the machine list — no agent tool reads/posts rooms).
   const humanRooms = useHumanRooms();
-  const [humanRoomOpen, setHumanRoomOpen] = useState(false);
+  // ADR-019: the room is the main view. `humanRoomOpen` is the choice to
+  // show its conversation: it starts open, and every gate that closes the
+  // app puts it back (the reset below), so the app opens ON the room each
+  // time; Close and a rail pick turn it off until then.
+  const [humanRoomOpen, setHumanRoomOpen] = useState(true);
   const [humanJoinOpen, setHumanJoinOpen] = useState(false);
-  // A successful join opens the room's conversation and closes the modal.
-  const humanJoined = !!humanRooms.state?.joined;
-  useEffect(() => {
-    if (humanJoined && humanJoinOpen) {
-      setHumanJoinOpen(false);
-      setHumanRoomOpen(true);
-    }
-  }, [humanJoined, humanJoinOpen]);
+  // The modal's join. A successful one opens the room's conversation and
+  // closes the modal — the command's own promise says so, never "joined":
+  // the modal may stand over a room already joined ("Change room word…"
+  // moves the machine), and there it stays until the user submits or
+  // cancels. A rejected join leaves it open with its error.
+  const joinHumanRoom = async (word: string) => {
+    await humanRooms.join(word);
+    setHumanJoinOpen(false);
+    setHumanRoomOpen(true);
+  };
   // ADR-009: the trusted-host list (pairings) is the trust leg of the
   // machine list — pulled at mount, after consent decisions, and
   // whenever a pairing event lands (offer minted / acked / removed).
@@ -254,25 +263,35 @@ export default function App() {
     }
   };
 
-  // ADR-019 gate: nothing can be used before the sign-in. Signed out, the
-  // sign-in card replaces the app; while the state is unknown under the
-  // bridge the card says "Checking…". The hooks above stay mounted, so
-  // their mirrors are current when the app opens.
+  // ADR-019 gates: nothing can be used before the sign-in, and nothing
+  // before a room word is saved on this machine. Signed out, the sign-in
+  // card replaces the app; with no room word, the room card does; while a
+  // state is unknown under the bridge its card says "Checking…". The hooks
+  // above stay mounted, so their mirrors are current when the app opens.
   const bridgePresent = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   const gate = signInGate(swarm.state, bridgePresent);
-  // The gate replaces the whole app: overlays that were open when it closed
-  // must not come back with the next sign-in.
+  const roomGateState = roomGate(humanRooms.state, bridgePresent);
+  const appOpen = gate === "open" && roomGateState === "open";
+  // The gates replace the whole app: overlays that were open when they
+  // closed must not come back with the next sign-in — and the app opens on
+  // the room again.
   useEffect(() => {
-    if (gate === "open") return;
+    if (appOpen) return;
     setConfigSection(null);
     setAboutOpen(false);
     setHumanJoinOpen(false);
-    setHumanRoomOpen(false);
+    setHumanRoomOpen(true);
     setShowDiag(false);
-  }, [gate]);
+  }, [appOpen]);
   if (gate !== "open") {
     return <AccountGate state={swarm.state} onSignIn={swarm.signIn} onSignUp={swarm.signUp} />;
   }
+  if (roomGateState !== "open") {
+    return <RoomGate state={humanRooms.state} onJoin={humanRooms.join} />;
+  }
+  // The room view needs a room: with no room state at all (no bridge —
+  // jsdom/tests, a plain browser) the machine page shows, as before.
+  const roomViewOpen = humanRoomOpen && humanRooms.state?.room_set === true;
 
   return (
     <div className="app agent-first">
@@ -341,7 +360,7 @@ export default function App() {
           hostState={ui.hostState}
           sharing={sharing}
           humanRoom={humanRooms.state}
-          humanRoomActive={humanRoomOpen}
+          humanRoomActive={roomViewOpen}
           onJoinHumanRoom={() => setHumanJoinOpen(true)}
           onOpenHumanRoom={() => setHumanRoomOpen(true)}
           onPick={(code) => {
@@ -402,13 +421,16 @@ export default function App() {
           ) : null}
 
           {/* ADR-013 D4/P3: the humans-only E2E room conversation replaces
-           * the machine page while the user is viewing a room (the rail
-           * card's Open verb; picking a machine switches back). Consent and
-           * session cards above stay live — they are global interruptions. */}
-          {humanRoomOpen ? (
+           * the machine page while the user is viewing the room (ADR-019:
+           * open by default — the room is the main view; the rail card's
+           * Open verb brings it back). Picking a machine switches back.
+           * Consent and session cards above stay live — they are global
+           * interruptions. */}
+          {roomViewOpen ? (
             <HumanRoomConversation
               rooms={humanRooms}
               onClose={() => setHumanRoomOpen(false)}
+              onChangeRoom={() => setHumanJoinOpen(true)}
             />
           ) : (
             <>
@@ -532,7 +554,7 @@ export default function App() {
 
       {humanJoinOpen ? (
         <HumanRoomJoinModal
-          onJoin={humanRooms.join}
+          onJoin={joinHumanRoom}
           onCancel={() => setHumanJoinOpen(false)}
         />
       ) : null}

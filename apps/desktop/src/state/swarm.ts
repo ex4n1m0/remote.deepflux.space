@@ -1,9 +1,10 @@
 /** Account-membership UI state helpers (ADR-013 / ADR-019): pure functions
  * over the `SwarmState` DTO — the sign-in gate decision, the sign-in
- * card's problem line, and display copy. Transport lives in `useSwarm`;
+ * card's problem line, and display copy — and the room gate decision over
+ * the `HumanRoomState` DTO. Transport lives in `useSwarm` / `useHumanRooms`;
  * this module stays testable with plain values. */
 
-import type { SwarmState } from "../types";
+import type { HumanRoomState, SwarmState } from "../types";
 
 /** The tracker's account dashboard (the Config → Advanced section's link).
  * Production constant (the Rust side's DEEPFLUX_TRACKER_URL env override
@@ -35,6 +36,24 @@ export function signInGate(state: SwarmState | null, bridgePresent: boolean): Si
     case "confirm_claim":
       return "open";
   }
+}
+
+/** What the window shows once the sign-in gate is open: the app (`open`),
+ * the room-word card and nothing else (`closed` — ADR-019: the app opens
+ * only after a room word is saved on this machine), or the wait for the
+ * first room state (`checking`). */
+export type RoomGate = "open" | "closed" | "checking";
+
+/** The room gate decision. `room_set` alone decides: it turns true as soon
+ * as the word is saved, whatever the chat node is doing — a room whose
+ * chat cannot connect on this server is still a room (the machines are
+ * grouped by the word in the background). With no state yet, a present
+ * bridge means the first `rooms_state` pull is on its way; without a
+ * bridge (jsdom/tests, a plain browser) no state ever arrives, so the app
+ * renders. */
+export function roomGate(state: HumanRoomState | null, bridgePresent: boolean): RoomGate {
+  if (state === null) return bridgePresent ? "checking" : "open";
+  return state.room_set ? "open" : "closed";
 }
 
 /** The sentence the sign-in card shows under its fields: why the last

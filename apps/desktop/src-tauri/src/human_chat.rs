@@ -18,7 +18,9 @@
 //! own `NodeEvent` stream is translated into three Tauri events the UI
 //! subscribes to: state, message, log.
 
+use std::io::Read as _;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use onlyhumans_core::net::{self, Command, NodeConfig, NodeEvent, NodeHandle};
 use onlyhumans_core::rooms::{MemberInfo, normalize_passcode};
@@ -55,7 +57,9 @@ impl From<MemberInfo> for HumanMember {
 /// room id hex, `epoch` the current key epoch.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct HumanRoomState {
-    /// A node is running for a joined word (false before join / after leave).
+    /// A room word is joined: true from the join on — also while the node
+    /// is still starting, and on a server without the chat hub, where no
+    /// node runs (false before a join / after leave).
     pub joined: bool,
     /// The derived room id hex (None until the node reports RoomReady).
     pub room: Option<String>,
@@ -64,7 +68,8 @@ pub struct HumanRoomState {
     /// Whether this machine hosts the room (the only role that can rotate).
     pub we_are_host: bool,
     /// Join-flow status line: idle | connecting | searching | joining |
-    /// founding | hosting | connected | sealed | failed.
+    /// founding | hosting | connected | sealed | failed | unavailable (the
+    /// server has no chat hub — ADR-019, see [`HubProbe`]).
     pub status: String,
     /// Room members (peer id + display name).
     pub peers: Vec<HumanMember>,
@@ -75,6 +80,15 @@ pub struct HumanRoomState {
     pub online: u64,
     /// Last fatal error (spawn failure), cleared on the next join.
     pub error: Option<String>,
+    /// ADR-019: a room WORD is saved on this machine (the word itself never
+    /// crosses IPC). The window opens only once this is true.
+    pub room_set: bool,
+    /// ADR-019: the id of the saved word's room — known as soon as the word
+    /// is set, before the chat node is up and where the server has no chat
+    /// hub. The account heartbeat derives the same id on its own (swarm.rs)
+    /// and reports it, so the machines that share a word find each other.
+    /// None while no word is set.
+    pub room_id: Option<String>,
 }
 
 impl Default for HumanRoomState {
@@ -90,8 +104,55 @@ impl Default for HumanRoomState {
             presence_linked: false,
             online: 0,
             error: None,
+            room_set: false,
+            room_id: None,
         }
     }
+}
+
+/// ADR-019: the id of the room a WORD names — for the MACHINES' grouping,
+/// derived here from the word alone, so the account heartbeat can name this
+/// machine's room without the chat node or the hub. Deliberately NOT the
+/// chat room's id: that one follows the build's chat key (a build made
+/// without the release key shares gets a key of its own), and machines on
+/// different builds must still find each other by the word. Slow by design
+/// (one Argon2id, 64 MiB, like the chat's): the id is a verifier of the
+/// word, so a weak word can be guessed from it — the window asks for a long
+/// one. The word itself never leaves this process. Empty for a blank word.
+/// Call it off the WebView thread. The value for a given word must never
+/// change between app versions: a change would split every room between
+/// the machines that updated and those that did not (pinned in the tests).
+pub fn room_id_for_word(word: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let word = normalize_passcode(word);
+    if word.is_empty() {
+        return String::new();
+    }
+    let mut salt_hash = Sha256::new();
+    salt_hash.update(b"DeepMulti-room-v1|");
+    salt_hash.update(word.as_bytes());
+    let salt = salt_hash.finalize();
+    let params = argon2::Params::new(65_536, 3, 1, Some(32)).expect("valid Argon2id parameters");
+    let kdf = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut key = [0u8; 32];
+    kdf.hash_password_into(word.as_bytes(), &salt, &mut key)
+        .expect("argon2 derives 32 bytes");
+    let mut id_hash = Sha256::new();
+    id_hash.update(b"DeepMulti-room-id-v1|");
+    id_hash.update(key);
+    id_hash.finalize()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// ADR-019: the saved room word, normalized; None while this machine is in
+/// no room. Rust + settings only — it never crosses IPC.
+pub fn saved_room_word(app: &AppHandle) -> Option<String> {
+    let services = app.state::<AppServices>();
+    let store = services.store.lock().expect("store");
+    let word = normalize_passcode(&store.settings().human_room_word);
+    (!word.is_empty()).then_some(word)
 }
 
 /// One decrypted room message (the `human-chat://message` payload). `mine`
@@ -169,8 +230,12 @@ impl HumanChatService {
 }
 
 /// Apply + emit a state snapshot: the mirror is updated under its lock, the
-/// emit happens outside it (the swarm.rs `apply_state` discipline).
+/// emit happens outside it (the swarm.rs `apply_state` discipline). `room_set`
+/// is read from the settings here, so it is true as soon as the word is saved
+/// — whatever the node is doing.
 fn push_state(app: &AppHandle, next: HumanRoomState) {
+    let mut next = next;
+    next.room_set = saved_room_word(app).is_some();
     app.state::<AppServices>()
         .human_chat
         .set_state(next.clone());
@@ -187,14 +252,23 @@ type CmdResult<T> = Result<T, String>;
 /// mirrors it).
 #[tauri::command]
 pub fn rooms_state(app: AppHandle) -> CmdResult<HumanRoomState> {
-    Ok(app.state::<AppServices>().human_chat.current())
+    let mut state = app.state::<AppServices>().human_chat.current();
+    state.room_set = saved_room_word(&app).is_some();
+    Ok(state)
 }
 
 /// Join (or re-join) a word room: persists the word, then hands the join to
-/// the node thread, which (re)spawns the node for that word's effective GK.
-/// Returns immediately — progress arrives as `human-chat://state` events.
+/// the node thread, which (re)spawns the node for that word's effective GK
+/// and names the room id. Returns immediately — progress arrives as
+/// `human-chat://state` events.
 #[tauri::command]
 pub fn rooms_join(app: AppHandle, word: String) -> CmdResult<()> {
+    join_word_room(&app, word)
+}
+
+/// What [`rooms_join`] does, for callers that already hold the app handle
+/// (the command; a test kit's start-up hook).
+pub(crate) fn join_word_room(app: &AppHandle, word: String) -> CmdResult<()> {
     let word = normalize_passcode(&word);
     if word.is_empty() {
         return Err("enter a room word to join".to_owned());
@@ -209,6 +283,18 @@ pub fn rooms_join(app: AppHandle, word: String) -> CmdResult<()> {
         };
         store.update_settings(next).map_err(|e| e.to_string())?;
     }
+    // The word is saved, so the gate opens now, whatever the node is doing
+    // (the account heartbeat groups the machines by it) — said before the
+    // join is handed over, so the node thread's own states come after it,
+    // and as joined + "connecting", so the window never says "not in a
+    // room" in between.
+    let mut next = app.state::<AppServices>().human_chat.current();
+    next.joined = true;
+    next.room = None;
+    next.status = "connecting".to_owned();
+    next.error = None;
+    push_state(app, next);
+    crate::swarm::room_word_changed(app);
     app.state::<AppServices>()
         .human_chat
         .send(Ctrl::Join { word })
@@ -251,6 +337,10 @@ pub fn rooms_leave(app: AppHandle) -> CmdResult<()> {
         };
         store.update_settings(next).map_err(|e| e.to_string())?;
     }
+    // The gate closes now (no word is saved) — said before the node's own
+    // state — and the account heartbeat reports it at once.
+    push_state(&app, HumanRoomState::default());
+    crate::swarm::room_word_changed(&app);
     app.state::<AppServices>().human_chat.send(Ctrl::Leave)
 }
 
@@ -299,6 +389,16 @@ pub fn spawn(app: AppHandle) {
     }
 }
 
+/// The wait of the run loop's "look at the server again" branch (ADR-019):
+/// until `at`, or ready at once when there is none — the branch's own
+/// precondition keeps that case from ever being polled. `select!` builds
+/// EVERY branch's future before it looks at any precondition, so the
+/// deadline must not be unwrapped in the branch itself (that killed this
+/// thread on every start, once).
+fn recheck_sleep(at: Option<tokio::time::Instant>) -> tokio::time::Sleep {
+    tokio::time::sleep_until(at.unwrap_or_else(tokio::time::Instant::now))
+}
+
 /// The node thread's run loop: owns the current node + its event forwarder,
 /// pumps control requests out and translated node events in. A generation
 /// counter tags every forwarded event so a torn-down node's late events can
@@ -309,20 +409,64 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
     let mut forward: Option<JoinHandle<()>> = None;
     let mut generation: u64 = 0;
     let mut snap = HumanRoomState::default();
+    // ADR-019: when to look again at a server that has no chat hub.
+    let mut hub_recheck_at: Option<tokio::time::Instant> = None;
 
-    loop {
+    'run: loop {
         tokio::select! {
+            _ = recheck_sleep(hub_recheck_at), if hub_recheck_at.is_some() => {
+                // The join arm looks at the server again; it is not run
+                // when no word is saved any more.
+                hub_recheck_at = None;
+                if let Some(word) = saved_room_word(&app) {
+                    let _ = app
+                        .state::<AppServices>()
+                        .human_chat
+                        .send(Ctrl::Join { word });
+                }
+            }
             ctrl = ctrl_rx.recv() => {
                 let Some(ctrl) = ctrl else { break };
                 match ctrl {
                     Ctrl::Join { word } => {
                         teardown(&mut node, &mut forward).await;
                         generation += 1;
+                        // Said at once, before the id is derived (one
+                        // Argon2id): "not in a room" must not show in between.
                         snap = HumanRoomState {
                             joined: true,
                             status: "connecting".to_owned(),
                             ..HumanRoomState::default()
                         };
+                        push_state(&app, snap.clone());
+                        // ADR-019: the room's id follows from the word alone —
+                        // known before, and independently of, the chat node
+                        // (which needs the server's chat hub; the room id
+                        // does not).
+                        let word_for_id = word.clone();
+                        let room_id = tokio::task::spawn_blocking(move || room_id_for_word(&word_for_id))
+                            .await
+                            .unwrap_or_default();
+                        snap.room_id = (!room_id.is_empty()).then_some(room_id);
+                        push_state(&app, snap.clone());
+                        // ADR-019: a server without the chat hub says so
+                        // here, at once — and no node is started for it (see
+                        // [`HubProbe`]).
+                        let probe = {
+                            let (base, room) = (
+                                crate::swarm::tracker_url(),
+                                snap.room_id.clone().unwrap_or_default(),
+                            );
+                            tokio::task::spawn_blocking(move || probe_hub(&base, &room)).await
+                        }
+                        .unwrap_or(HubProbe::Available);
+                        if probe == HubProbe::NotConfigured {
+                            hub_recheck_at = Some(tokio::time::Instant::now() + HUB_RECHECK);
+                            snap.status = "unavailable".to_owned();
+                            push_state(&app, snap.clone());
+                            continue 'run;
+                        }
+                        hub_recheck_at = None;
                         match spawn_node(&app, &word, generation, &event_tx).await {
                             Ok((handle, fwd)) => {
                                 snap.my_peer = Some(handle.peer_id.to_string());
@@ -354,6 +498,7 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                     }
                     Ctrl::Leave => {
                         teardown(&mut node, &mut forward).await;
+                        hub_recheck_at = None;
                         snap = HumanRoomState::default();
                         push_state(&app, snap.clone());
                     }
@@ -378,6 +523,53 @@ async fn teardown(node: &mut Option<NodeHandle>, forward: &mut Option<JoinHandle
     }
     if let Some(fwd) = forward.take() {
         fwd.abort();
+    }
+}
+
+/// ADR-019: what the account server said about its chat hub when the room
+/// was joined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HubProbe {
+    /// The hub is there — or something else answered: the chat node starts
+    /// as it always did.
+    Available,
+    /// The server answered `503 hub storage not configured`: it has no chat
+    /// hub. No node is started for it — it would retry its registration
+    /// every two seconds for the rest of the run — and the room is looked
+    /// at again later ([`HUB_RECHECK`]). The room itself stands: the
+    /// machines are grouped by the word whatever the chat does.
+    NotConfigured,
+}
+
+/// How long to wait before looking again at a server that has no chat hub.
+const HUB_RECHECK: Duration = Duration::from_secs(600);
+
+/// [`HubProbe`] from the server's answer to `GET /api/hub/room/{id}`.
+fn hub_probe(status: u16, body: &str) -> HubProbe {
+    if status == 503 && body.contains("hub storage not configured") {
+        HubProbe::NotConfigured
+    } else {
+        HubProbe::Available
+    }
+}
+
+/// Ask the server's chat hub about the room once. A request that does not
+/// arrive says nothing: the node starts.
+fn probe_hub(hub_base: &str, room_id: &str) -> HubProbe {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .build();
+    let url = format!("{hub_base}/api/hub/room/{room_id}");
+    let answer = agent.get(&url).call();
+    let read = |resp: ureq::Response| {
+        let mut body = String::new();
+        let _ = resp.into_reader().take(4096).read_to_string(&mut body);
+        body
+    };
+    match answer {
+        Ok(resp) => hub_probe(200, &read(resp)),
+        Err(ureq::Error::Status(status, resp)) => hub_probe(status, &read(resp)),
+        Err(_) => HubProbe::Available,
     }
 }
 
@@ -490,5 +682,84 @@ fn translate(app: &AppHandle, snap: &mut HumanRoomState, ev: NodeEvent) {
         // Listening / ConnectionStateChanged are transport detail the room
         // UI does not surface (presence rides the MembersChanged list).
         NodeEvent::Listening { .. } | NodeEvent::ConnectionStateChanged { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ADR-019: `select!` builds every branch's future before it checks the
+    /// precondition — a branch that is off must still be safe to build. (The
+    /// live run of 2026-11-29 found the recheck branch unwrapping a deadline
+    /// that was not set: the chat thread died on every start.)
+    #[test]
+    fn a_recheck_branch_without_a_deadline_is_safe_to_build() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+        rt.block_on(async {
+            let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+            tx.send(()).expect("the other branch's event");
+            let at: Option<tokio::time::Instant> = None;
+            tokio::select! {
+                _ = recheck_sleep(at), if at.is_some() => panic!("a disabled branch fired"),
+                _ = rx.recv() => {}
+            }
+        });
+    }
+
+    /// ADR-019: only the server's own "hub storage not configured" (503)
+    /// means it has no chat hub; anything else — the hub answering, another
+    /// error, a server without the route — starts the node as always.
+    #[test]
+    fn only_the_servers_own_refusal_says_it_has_no_chat_hub() {
+        assert_eq!(
+            hub_probe(503, r#"{"error":"hub storage not configured"}"#),
+            HubProbe::NotConfigured
+        );
+        for (status, body) in [
+            (200, r#"{"hostPeerId":"12D3"}"#),
+            (404, r#"{"error":"no such room"}"#),
+            (503, r#"{"error":"upstash: timeout"}"#),
+            (500, "internal"),
+            (404, "<html>Not Found</html>"),
+        ] {
+            assert_eq!(
+                hub_probe(status, body),
+                HubProbe::Available,
+                "{status} {body}"
+            );
+        }
+    }
+
+    /// ADR-019: the machines' room id follows from the word ALONE — not
+    /// from the build's chat key — pinned here, because the account
+    /// heartbeat sends this id to the tracker and the machines that share a
+    /// word must land in the same room on every build and every version. A
+    /// change of the pinned value splits every room between the machines
+    /// that updated and those that did not.
+    #[test]
+    fn the_room_id_follows_from_the_word_alone() {
+        let studio = room_id_for_word("Studio");
+        assert_eq!(
+            studio, "e40ee8c99c72b81384d3f09a03de42b7",
+            "the id of a word must never change between app versions"
+        );
+        assert_eq!(studio.len(), 32);
+        assert!(
+            studio
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        // Not the chat room's id: that one follows the build's chat key.
+        let word = normalize_passcode("Studio");
+        let key = onlyhumans_core::rooms::effective_gk(&onlyhumans_core::global_key(), Some(&word));
+        assert_ne!(studio, onlyhumans_core::rooms::global_room_hex(&key));
+        // Case and surrounding space do not matter; another word is another room.
+        assert_eq!(room_id_for_word("  studio "), studio);
+        assert_ne!(room_id_for_word("garage"), studio);
+        assert_eq!(room_id_for_word("   "), "");
     }
 }

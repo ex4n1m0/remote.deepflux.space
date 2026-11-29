@@ -296,20 +296,30 @@ export interface HumanMember {
 
 /** Human-chat room state — mirrors the Rust `human_chat::HumanRoomState`
  * (snake_case). Metadata only: the room WORD never crosses IPC (it lives in
- * Rust state + settings); `room` is the derived room id hex. */
+ * Rust state + settings); `room` is the room id hex the chat node reports
+ * once it is ready, `room_id` the one derived from the saved word. */
 export interface HumanRoomState {
   joined: boolean;
   room: string | null;
   epoch: number;
   we_are_host: boolean;
   /** idle | connecting | searching | joining | founding | hosting |
-   * connected | sealed | failed. */
+   * connected | sealed | failed | unavailable. `failed`: the node could
+   * not start on this machine. `unavailable` (ADR-019): the account server
+   * has no chat hub — said at once, no node started, looked at again later. */
   status: string;
   peers: HumanMember[];
   my_peer: string | null;
   presence_linked: boolean;
   online: number;
   error: string | null;
+  /** ADR-019: a room word is saved on this machine (the word itself never
+   * crosses IPC). The gate signal: the window opens only once it is true. */
+  room_set: boolean;
+  /** ADR-019: the id of the saved word's room (32 hex chars), known as
+   * soon as the word is saved — before the chat node is up, and where the
+   * server has no chat hub. Null while no word is saved. */
+  room_id: string | null;
 }
 
 /** One decrypted room message — the `human-chat://message` payload. */
