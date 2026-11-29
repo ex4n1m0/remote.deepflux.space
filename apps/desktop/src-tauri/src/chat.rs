@@ -476,16 +476,14 @@ pub fn account_path_allowed(pairing: Option<&Pairing>, proven: Option<&str>) -> 
 
 /// ADR-019 (security review, B1): pairings with the account's machines
 /// live as long as the membership. Called ONLY with a fresh, successful
-/// directory snapshot (never an emptied cache, never an empty one — like
-/// [`prune_account_intents`], a reply that lists nothing must not wipe
-/// trust). One read-modify-write. Returns the codes removed.
+/// directory snapshot (never an emptied cache) — and since rooms (ADR-019
+/// step 2) an EMPTY one counts too: it says this machine is in no room,
+/// hence in no group, and every pairing made in the account goes with it
+/// (security review, S1). One read-modify-write. Returns the codes removed.
 pub fn sync_account_pairings(
     app: &AppHandle,
     machines: &[crate::account_directory::AccountMachineDto],
 ) -> Vec<String> {
-    if machines.is_empty() {
-        return Vec::new();
-    }
     let listed: Vec<(String, Option<String>)> = machines
         .iter()
         .filter(|m| !m.is_self)
@@ -905,13 +903,11 @@ pub fn has_account_intent(app: &AppHandle, installation_id: &str) -> bool {
 /// Security review finding 3: armed account intents are revocable after
 /// all — a machine removed from the account (dashboard revoke) vanishes
 /// from every directory snapshot, and the next successful poll prunes its
-/// intent here. Called ONLY with a fresh, successful snapshot (an empty
-/// cache from a failed poll must never prune). Returns whether the doc
-/// changed.
+/// intent here. Called ONLY with a fresh, successful snapshot (an empty cache
+/// from a failed poll must never prune). Since rooms (ADR-019 step 2) an
+/// EMPTY snapshot is a real answer too — this machine is in no room, so
+/// no account "Always allow" stands. Returns whether the doc changed.
 pub fn prune_account_intents(app: &AppHandle, present: &[String]) -> bool {
-    if present.is_empty() {
-        return false; // defensive: never wipe trust on an empty read
-    }
     let mut doc = read_pairings(app);
     let before = doc.account_remembered.len();
     doc.account_remembered
@@ -3226,6 +3222,37 @@ mod tests {
         assert!(
             !remove_pairing_in_doc(&mut d, "abcdef0123456789"),
             "idempotent"
+        );
+    }
+
+    /// ADR-019 step 2 (security review, S1): an EMPTY directory is a real
+    /// answer — this machine is in no room — and every pairing made in the
+    /// account goes with it; one a human made outside the account stays.
+    #[test]
+    fn an_empty_directory_retires_the_pairings_made_in_the_account() {
+        let row = |code: &str, account: Option<&str>| Pairing {
+            code: code.to_owned(),
+            secret_hex: "a".repeat(64),
+            created_ms: 1,
+            pending_ack: false,
+            role: "host".to_owned(),
+            name: None,
+            account_installation: account.map(str::to_owned),
+        };
+        let mut d = doc(vec![
+            row("11275e319b21a48c", Some("InstL1")),
+            // Made by a human, before the account.
+            row("d76d546373ad6467", None),
+        ]);
+        d.remembered = vec!["11275e319b21a48c".to_owned()];
+        let (removed, marked) = sync_account_pairings_in_doc(&mut d, &[]);
+        assert_eq!(removed, vec!["11275e319b21a48c"]);
+        assert!(!marked);
+        let codes: Vec<&str> = d.pairings.iter().map(|p| p.code.as_str()).collect();
+        assert_eq!(codes, vec!["d76d546373ad6467"]);
+        assert!(
+            d.remembered.is_empty(),
+            "the removed pairing's note goes with it"
         );
     }
 
