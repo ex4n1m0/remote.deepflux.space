@@ -347,6 +347,14 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                     )
                 })
                 .unwrap_or(false);
+            // The same diagnostic for a request that carries no account
+            // proof at all (was it never attached, or stripped on the way?).
+            if account_proof.is_none() {
+                eprintln!(
+                    "[consent] {controller_device_id}: no account proof on the request \
+                     (pairing proof ok: {proof_ok_pairing}, paired: {paired})"
+                );
+            }
             // ADR-013 P2: account-scope proof — the Ed25519 signature must
             // verify (self-certifying installation id, domain-bound,
             // fresh) AND the installation must be a machine of OUR account
