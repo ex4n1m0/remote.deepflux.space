@@ -1158,16 +1158,24 @@ impl TrackerClient {
         session_token: &str,
         signaling_device_id: Option<&str>,
         display_name: &str,
+        room_id: Option<&str>,
     ) -> Result<HeartbeatReply, String> {
         let path = format!(
             "/api/v1/account/machines/{}/heartbeat",
             identity.installation_id()
         );
-        let body = canonical_json(&json!({
+        let mut fields = json!({
             "signalingDeviceId": signaling_device_id,
             "displayName": display_name,
-        }))
-        .ok_or_else(|| "swarm heartbeat: canonical body".to_owned())?;
+        });
+        // ADR-019: the room this machine is in — only its id, never the word.
+        // Sent only when there is one: a server without rooms refuses an
+        // unknown key, and it has no room to clear.
+        if let Some(room_id) = room_id {
+            fields["roomId"] = json!(room_id);
+        }
+        let body =
+            canonical_json(&fields).ok_or_else(|| "swarm heartbeat: canonical body".to_owned())?;
         let auth = msp1_authorization(&identity.identity, "POST", &path, &body)?;
         match self
             .agent
@@ -2073,6 +2081,10 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
             // with the first directory read.
             let mut tick: u32 = 1;
             let mut first_tick = true;
+            // ADR-019: (the saved room word, its room id) derived last, and
+            // whether the server said it has no rooms.
+            let mut room_cache: Option<(Option<String>, Option<String>)> = None;
+            let mut reply_room_refused = false;
             loop {
                 if first_tick {
                     first_tick = false;
@@ -2183,9 +2195,43 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                     continue;
                 }
                 let (signaling, name) = &contact;
+                // ADR-019: the room follows the saved word. The id costs one
+                // Argon2id, so it is derived when the word changes, not every
+                // minute.
+                let room_word = crate::human_chat::saved_room_word(&app);
+                if room_cache.as_ref().map(|(word, _)| word) != Some(&room_word) {
+                    let room_id = room_word
+                        .as_deref()
+                        .map(crate::human_chat::room_id_for_word);
+                    eprintln!(
+                        "[swarm] this machine's room: {}",
+                        room_id.as_deref().unwrap_or("none")
+                    );
+                    room_cache = Some((room_word, room_id));
+                }
+                // A server that said it has no rooms: the room is simply not
+                // reported there (the machines are not grouped).
+                let room_id = room_cache
+                    .as_ref()
+                    .and_then(|(_, id)| id.as_deref())
+                    .filter(|_| !reply_room_refused);
                 let reply = client
-                    .heartbeat_reply(&identity, &session_token, signaling.as_deref(), name)
+                    .heartbeat_reply(
+                        &identity,
+                        &session_token,
+                        signaling.as_deref(),
+                        name,
+                        room_id,
+                    )
                     .ok();
+                if room_id.is_some() && reply.as_ref().is_some_and(|reply| reply.status == 400) {
+                    eprintln!(
+                        "[swarm] the account server refused the room field (400) — it has no \
+                         rooms; the room is not reported on this run"
+                    );
+                    reply_room_refused = true;
+                    continue;
+                }
                 let status = reply.as_ref().map(|reply| reply.status);
                 let decision = heartbeat_decision(status, session_expires, now_ms());
                 match decision {
@@ -2763,6 +2809,55 @@ mod tests {
     /// that the host-side check accepts for the same request fields — the
     /// live test of 2026-11-29 found the check failing on real machines, and
     /// nothing connected the two sides in a test before.
+    /// ADR-019: the heartbeat names this machine's room — only its id, and
+    /// only when there is one (a server without rooms refuses an unknown key).
+    #[test]
+    fn the_heartbeat_names_the_room_only_when_there_is_one() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: std::sync::Arc<Mutex<Vec<CapturedRequest>>> = Default::default();
+        let sink = captured.clone();
+        std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let request = serve_exchange(
+                    stream,
+                    Some(&http_response(
+                        "200 OK",
+                        r#"{"seenAt":"2026-11-29T10:00:00.000Z"}"#,
+                    )),
+                );
+                sink.lock().unwrap_or_else(|p| p.into_inner()).push(request);
+            }
+        });
+        unsafe { std::env::set_var("DEEPFLUX_TRACKER_URL", format!("http://{addr}")) };
+        let identity = SwarmIdentity::load_or_create(&InMemorySessionStore::default()).unwrap();
+        let client = TrackerClient::new();
+        let token = "t".repeat(64);
+        let room = "ab".repeat(16);
+        for room_id in [None, Some(room.as_str()), None] {
+            let reply = client
+                .heartbeat_reply(&identity, &token, None, "Test Rig", room_id)
+                .unwrap();
+            assert_eq!(reply.status, 200);
+        }
+        unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
+        let requests = captured.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(requests.len(), 3);
+        assert!(!requests[0].body.contains("roomId"), "{}", requests[0].body);
+        assert!(
+            requests[1].body.contains(&format!(r#""roomId":"{room}""#)),
+            "{}",
+            requests[1].body
+        );
+        assert!(!requests[2].body.contains("roomId"), "{}", requests[2].body);
+        // The word itself has no field to appear in.
+        assert!(!requests[1].body.contains("word"));
+    }
+
     #[test]
     fn the_app_account_prover_makes_a_proof_the_host_accepts() {
         let creds = InMemorySessionStore::default();
@@ -2990,7 +3085,7 @@ mod tests {
         let fresh = parse_iso_ms("2030-03-01T00:00:00.000Z");
         assert_eq!(
             client
-                .heartbeat_reply(&identity, &token, None, "Test Rig")
+                .heartbeat_reply(&identity, &token, None, "Test Rig", None)
                 .unwrap(),
             HeartbeatReply {
                 status: 200,
@@ -3000,7 +3095,7 @@ mod tests {
         );
         assert_eq!(
             client
-                .heartbeat_reply(&identity, &token, None, "Test Rig")
+                .heartbeat_reply(&identity, &token, None, "Test Rig", None)
                 .unwrap(),
             HeartbeatReply {
                 status: 404,
@@ -3011,7 +3106,7 @@ mod tests {
         );
         assert_eq!(
             client
-                .heartbeat_reply(&identity, &token, None, "Test Rig")
+                .heartbeat_reply(&identity, &token, None, "Test Rig", None)
                 .unwrap(),
             HeartbeatReply {
                 status: 404,
@@ -3022,7 +3117,7 @@ mod tests {
         );
         assert_eq!(
             client
-                .heartbeat_reply(&identity, &token, None, "Test Rig")
+                .heartbeat_reply(&identity, &token, None, "Test Rig", None)
                 .unwrap(),
             HeartbeatReply {
                 status: 401,
@@ -3585,7 +3680,13 @@ mod tests {
         // -- heartbeat -------------------------------------------------------
         assert_eq!(
             client
-                .heartbeat_reply(&identity, &token, Some("0123456789abcdef"), "Test Rig")
+                .heartbeat_reply(
+                    &identity,
+                    &token,
+                    Some("0123456789abcdef"),
+                    "Test Rig",
+                    None
+                )
                 .unwrap()
                 .status,
             200
@@ -3908,14 +4009,14 @@ mod tests {
         let sig_b = "b1a2c3d4e5f60718";
         assert_eq!(
             client
-                .heartbeat_reply(&identity_a, &token_a, Some(sig_a), "Smoke A")
+                .heartbeat_reply(&identity_a, &token_a, Some(sig_a), "Smoke A", None)
                 .unwrap()
                 .status,
             200
         );
         assert_eq!(
             client
-                .heartbeat_reply(&identity_b, &token_b, Some(sig_b), "Smoke B")
+                .heartbeat_reply(&identity_b, &token_b, Some(sig_b), "Smoke B", None)
                 .unwrap()
                 .status,
             200
@@ -3951,7 +4052,7 @@ mod tests {
         assert_eq!(status, 200, "revoke A failed: {body}");
         assert_eq!(
             client
-                .heartbeat_reply(&identity_a, &token_a, Some(sig_a), "Smoke A")
+                .heartbeat_reply(&identity_a, &token_a, Some(sig_a), "Smoke A", None)
                 .unwrap()
                 .status,
             404

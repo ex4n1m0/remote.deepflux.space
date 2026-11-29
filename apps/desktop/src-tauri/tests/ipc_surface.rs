@@ -485,6 +485,8 @@ fn human_room_payloads_carry_metadata_only() {
         my_peer: Some("12D3KooWSelfSelfSelfSelfSelfSelfSelfSelfSelfSelfSelfS".into()),
         presence_linked: true,
         online: 2,
+        room_set: true,
+        room_id: Some("cd".repeat(32)),
         error: None,
     };
     let value = serde_json::to_value(&state).expect("serialize human room state");

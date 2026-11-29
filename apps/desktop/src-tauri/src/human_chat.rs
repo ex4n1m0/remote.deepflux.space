@@ -75,6 +75,14 @@ pub struct HumanRoomState {
     pub online: u64,
     /// Last fatal error (spawn failure), cleared on the next join.
     pub error: Option<String>,
+    /// ADR-019: a room WORD is saved on this machine (the word itself never
+    /// crosses IPC). The window opens only once this is true.
+    pub room_set: bool,
+    /// ADR-019: the id of the saved word's room — known as soon as the word
+    /// is set, before the chat node is up and where the server has no chat
+    /// hub. It is what the account heartbeat reports, so the machines that
+    /// share a word find each other. None while no word is set.
+    pub room_id: Option<String>,
 }
 
 impl Default for HumanRoomState {
@@ -90,8 +98,34 @@ impl Default for HumanRoomState {
             presence_linked: false,
             online: 0,
             error: None,
+            room_set: false,
+            room_id: None,
         }
     }
+}
+
+/// The room id a room WORD addresses — the chat node's own derivation (the
+/// channel key mixed with the word), computed here as well so the account
+/// heartbeat can name this machine's room without the chat node or the hub.
+/// The same word in every DeepMulti build gives the same id, and the word
+/// itself never leaves this process. Empty for a blank word. Costs one
+/// Argon2id (64 MiB): call it off the WebView thread.
+pub fn room_id_for_word(word: &str) -> String {
+    let word = normalize_passcode(word);
+    if word.is_empty() {
+        return String::new();
+    }
+    let key = onlyhumans_core::rooms::effective_gk(&onlyhumans_core::global_key(), Some(&word));
+    onlyhumans_core::rooms::global_room_hex(&key)
+}
+
+/// ADR-019: the saved room word, normalized; None while this machine is in
+/// no room. Rust + settings only — it never crosses IPC.
+pub fn saved_room_word(app: &AppHandle) -> Option<String> {
+    let services = app.state::<AppServices>();
+    let store = services.store.lock().expect("store");
+    let word = normalize_passcode(&store.settings().human_room_word);
+    (!word.is_empty()).then_some(word)
 }
 
 /// One decrypted room message (the `human-chat://message` payload). `mine`
@@ -169,8 +203,12 @@ impl HumanChatService {
 }
 
 /// Apply + emit a state snapshot: the mirror is updated under its lock, the
-/// emit happens outside it (the swarm.rs `apply_state` discipline).
+/// emit happens outside it (the swarm.rs `apply_state` discipline). `room_set`
+/// is read from the settings here, so it is true as soon as the word is saved
+/// — whatever the node is doing.
 fn push_state(app: &AppHandle, next: HumanRoomState) {
+    let mut next = next;
+    next.room_set = saved_room_word(app).is_some();
     app.state::<AppServices>()
         .human_chat
         .set_state(next.clone());
@@ -187,14 +225,23 @@ type CmdResult<T> = Result<T, String>;
 /// mirrors it).
 #[tauri::command]
 pub fn rooms_state(app: AppHandle) -> CmdResult<HumanRoomState> {
-    Ok(app.state::<AppServices>().human_chat.current())
+    let mut state = app.state::<AppServices>().human_chat.current();
+    state.room_set = saved_room_word(&app).is_some();
+    Ok(state)
 }
 
 /// Join (or re-join) a word room: persists the word, then hands the join to
-/// the node thread, which (re)spawns the node for that word's effective GK.
-/// Returns immediately — progress arrives as `human-chat://state` events.
+/// the node thread, which (re)spawns the node for that word's effective GK
+/// and names the room id. Returns immediately — progress arrives as
+/// `human-chat://state` events.
 #[tauri::command]
 pub fn rooms_join(app: AppHandle, word: String) -> CmdResult<()> {
+    join_word_room(&app, word)
+}
+
+/// What [`rooms_join`] does, for callers that already hold the app handle
+/// (the command; a test kit's start-up hook).
+pub(crate) fn join_word_room(app: &AppHandle, word: String) -> CmdResult<()> {
     let word = normalize_passcode(&word);
     if word.is_empty() {
         return Err("enter a room word to join".to_owned());
@@ -209,9 +256,16 @@ pub fn rooms_join(app: AppHandle, word: String) -> CmdResult<()> {
         };
         store.update_settings(next).map_err(|e| e.to_string())?;
     }
-    app.state::<AppServices>()
+    let sent = app
+        .state::<AppServices>()
         .human_chat
-        .send(Ctrl::Join { word })
+        .send(Ctrl::Join { word });
+    if sent.is_err() {
+        // No node thread (it is not running yet): the word is saved all the
+        // same — the account heartbeat groups the machines by it.
+        push_state(app, app.state::<AppServices>().human_chat.current());
+    }
+    sent
 }
 
 /// Send a text message to the joined room. Errors before join.
@@ -251,7 +305,11 @@ pub fn rooms_leave(app: AppHandle) -> CmdResult<()> {
         };
         store.update_settings(next).map_err(|e| e.to_string())?;
     }
-    app.state::<AppServices>().human_chat.send(Ctrl::Leave)
+    let sent = app.state::<AppServices>().human_chat.send(Ctrl::Leave);
+    if sent.is_err() {
+        push_state(&app, app.state::<AppServices>().human_chat.current());
+    }
+    sent
 }
 
 // ---------------------------------------------------------------------------
@@ -318,11 +376,21 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                     Ctrl::Join { word } => {
                         teardown(&mut node, &mut forward).await;
                         generation += 1;
+                        // ADR-019: the room's id follows from the word alone —
+                        // known before, and independently of, the chat node
+                        // (which needs the server's chat hub; the room id
+                        // does not).
+                        let word_for_id = word.clone();
+                        let room_id = tokio::task::spawn_blocking(move || room_id_for_word(&word_for_id))
+                            .await
+                            .unwrap_or_default();
                         snap = HumanRoomState {
                             joined: true,
+                            room_id: (!room_id.is_empty()).then_some(room_id),
                             status: "connecting".to_owned(),
                             ..HumanRoomState::default()
                         };
+                        push_state(&app, snap.clone());
                         match spawn_node(&app, &word, generation, &event_tx).await {
                             Ok((handle, fwd)) => {
                                 snap.my_peer = Some(handle.peer_id.to_string());
@@ -490,5 +558,33 @@ fn translate(app: &AppHandle, snap: &mut HumanRoomState, ev: NodeEvent) {
         // Listening / ConnectionStateChanged are transport detail the room
         // UI does not surface (presence rides the MembersChanged list).
         NodeEvent::Listening { .. } | NodeEvent::ConnectionStateChanged { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ADR-019: the room id follows from the word alone, the way the chat
+    /// node derives it — pinned here, because the account heartbeat sends
+    /// this id to the tracker and the machines that share a word must land
+    /// in the same room.
+    #[test]
+    fn the_room_id_follows_from_the_word_alone() {
+        let studio = room_id_for_word("Studio");
+        assert_eq!(studio.len(), 32);
+        assert!(
+            studio
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        // The node's own derivation.
+        let word = normalize_passcode("Studio");
+        let key = onlyhumans_core::rooms::effective_gk(&onlyhumans_core::global_key(), Some(&word));
+        assert_eq!(studio, onlyhumans_core::rooms::global_room_hex(&key));
+        // Case and surrounding space do not matter; another word is another room.
+        assert_eq!(room_id_for_word("  studio "), studio);
+        assert_ne!(room_id_for_word("garage"), studio);
+        assert_eq!(room_id_for_word("   "), "");
     }
 }
