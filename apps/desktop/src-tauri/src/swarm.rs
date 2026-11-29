@@ -2936,8 +2936,7 @@ mod tests {
             assert_eq!(reply.status, 200);
         }
         unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
-        let requests = captured.lock().unwrap_or_else(|p| p.into_inner());
-        assert_eq!(requests.len(), 4);
+        let requests = recorded(&captured, 4);
         // In no room: said out loud.
         assert!(
             requests[0].body.contains(r#""roomId":null"#),
@@ -3282,8 +3281,7 @@ mod tests {
 
         unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
 
-        let requests = captured.lock().unwrap_or_else(|p| p.into_inner());
-        assert_eq!(requests.len(), 9);
+        let requests = recorded(&captured, 9);
         let paths: Vec<String> = requests.iter().map(|r| r.path.clone()).collect();
         assert_eq!(
             paths,
@@ -3652,6 +3650,30 @@ mod tests {
     /// + Content-Length body), then writes `response`.
     ///
     /// `None` closes the socket without answering (a transport drop).
+    /// The requests the stub recorded, once there are `count` of them. The
+    /// stub ANSWERS a request before its thread records it, so a count taken
+    /// right after the test's last call can be one short on a loaded machine
+    /// (CI, 2026-11-29: 8 where 9 were expected — once in ten runs).
+    fn recorded(
+        captured: &std::sync::Arc<Mutex<Vec<CapturedRequest>>>,
+        count: usize,
+    ) -> Vec<CapturedRequest> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            {
+                let requests = captured.lock().unwrap_or_else(|p| p.into_inner());
+                if requests.len() >= count {
+                    return requests.clone();
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stub recorded fewer than {count} requests"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn serve_exchange(mut stream: std::net::TcpStream, response: Option<&str>) -> CapturedRequest {
         let mut buffer = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -3848,8 +3870,7 @@ mod tests {
         unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
 
         // -- captured-wire assertions ----------------------------------------
-        let requests = captured.lock().unwrap_or_else(|p| p.into_inner());
-        assert_eq!(requests.len(), 7);
+        let requests = recorded(&captured, 7);
         let (
             start_req,
             complete_pending,
