@@ -110,19 +110,40 @@ impl Default for HumanRoomState {
     }
 }
 
-/// The room id a room WORD addresses — the chat node's own derivation (the
-/// channel key mixed with the word), computed here as well so the account
-/// heartbeat can name this machine's room without the chat node or the hub.
-/// The same word in every DeepMulti build gives the same id, and the word
-/// itself never leaves this process. Empty for a blank word. Costs one
-/// Argon2id (64 MiB): call it off the WebView thread.
+/// ADR-019: the id of the room a WORD names — for the MACHINES' grouping,
+/// derived here from the word alone, so the account heartbeat can name this
+/// machine's room without the chat node or the hub. Deliberately NOT the
+/// chat room's id: that one follows the build's chat key (a build made
+/// without the release key shares gets a key of its own), and machines on
+/// different builds must still find each other by the word. Slow by design
+/// (one Argon2id, 64 MiB, like the chat's): the id is a verifier of the
+/// word, so a weak word can be guessed from it — the window asks for a long
+/// one. The word itself never leaves this process. Empty for a blank word.
+/// Call it off the WebView thread. The value for a given word must never
+/// change between app versions: a change would split every room between
+/// the machines that updated and those that did not (pinned in the tests).
 pub fn room_id_for_word(word: &str) -> String {
+    use sha2::{Digest, Sha256};
     let word = normalize_passcode(word);
     if word.is_empty() {
         return String::new();
     }
-    let key = onlyhumans_core::rooms::effective_gk(&onlyhumans_core::global_key(), Some(&word));
-    onlyhumans_core::rooms::global_room_hex(&key)
+    let mut salt_hash = Sha256::new();
+    salt_hash.update(b"DeepMulti-room-v1|");
+    salt_hash.update(word.as_bytes());
+    let salt = salt_hash.finalize();
+    let params = argon2::Params::new(65_536, 3, 1, Some(32)).expect("valid Argon2id parameters");
+    let kdf = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut key = [0u8; 32];
+    kdf.hash_password_into(word.as_bytes(), &salt, &mut key)
+        .expect("argon2 derives 32 bytes");
+    let mut id_hash = Sha256::new();
+    id_hash.update(b"DeepMulti-room-id-v1|");
+    id_hash.update(key);
+    id_hash.finalize()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// ADR-019: the saved room word, normalized; None while this machine is in
@@ -713,23 +734,29 @@ mod tests {
         }
     }
 
-    /// ADR-019: the room id follows from the word alone, the way the chat
-    /// node derives it — pinned here, because the account heartbeat sends
-    /// this id to the tracker and the machines that share a word must land
-    /// in the same room.
+    /// ADR-019: the machines' room id follows from the word ALONE — not
+    /// from the build's chat key — pinned here, because the account
+    /// heartbeat sends this id to the tracker and the machines that share a
+    /// word must land in the same room on every build and every version. A
+    /// change of the pinned value splits every room between the machines
+    /// that updated and those that did not.
     #[test]
     fn the_room_id_follows_from_the_word_alone() {
         let studio = room_id_for_word("Studio");
+        assert_eq!(
+            studio, "e40ee8c99c72b81384d3f09a03de42b7",
+            "the id of a word must never change between app versions"
+        );
         assert_eq!(studio.len(), 32);
         assert!(
             studio
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         );
-        // The node's own derivation.
+        // Not the chat room's id: that one follows the build's chat key.
         let word = normalize_passcode("Studio");
         let key = onlyhumans_core::rooms::effective_gk(&onlyhumans_core::global_key(), Some(&word));
-        assert_eq!(studio, onlyhumans_core::rooms::global_room_hex(&key));
+        assert_ne!(studio, onlyhumans_core::rooms::global_room_hex(&key));
         // Case and surrounding space do not matter; another word is another room.
         assert_eq!(room_id_for_word("  studio "), studio);
         assert_ne!(room_id_for_word("garage"), studio);

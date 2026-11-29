@@ -245,10 +245,16 @@ section pointed at the retired signaling-service account.)*
   machine types the same one. The app then opens on the room's
   conversation; a machine page is one pick away.
 - **The tracker never sees the word.** The app derives the room's id from
-  the word alone — the OnlyHumans chat room's own derivation — and reports
+  the word alone — its own derivation, NOT the chat room's — and reports
   only that id in its signed heartbeat (`roomId`; `null` when the machine
   is in no room, so a machine that left its room drops out of the others'
-  lists). The tracker keeps it on the machine's row (its migration 0013)
+  lists). (Found in the live test: the first build used the chat room's
+  id, which follows the build's chat key — a build made without the
+  release key shares gets a key of its own, so the same word had a
+  different id in every test build, and machines on two builds would not
+  have found each other. The machines' id is now pinned by a test: a
+  change would split every room between app versions.) The tracker keeps
+  the id on the machine's row (its migration 0013)
   and answers the machine directory scoped to the caller's room: a machine
   sees only the account's machines that are in ITS room. A machine in no
   room sees none and is seen by none. The website's machine list stays
@@ -289,9 +295,10 @@ section pointed at the retired signaling-service account.)*
   folder, a busy port) says that instead.
 - **Taken while building (the owner has not ruled on these):** a machine in
   no room sees no machines of its account; the website's machine list is
-  not room-scoped; the machines' room and the chat's room are one room
-  (one id); a lost machine is removed by revoking it on the account
-  website (see "Open in implementation").
+  not room-scoped; the machines' group and the chat's room are two ids
+  made from one word — the chat needs the build's chat key and the hub,
+  the machine group needs neither; a lost machine is removed by revoking
+  it on the account website (see "Open in implementation").
 - **Known limits left (said to the owner):** the room word has no strength
   rule — a short or common word can be guessed by a machine that is still
   in the account, so a lost machine must be revoked, not re-worded; the
