@@ -1,7 +1,8 @@
 # ADR-019: One account, rooms as machine groups — login, the room word, and OnlyHumans chat as the main window
 
 - Status: Accepted (the owner, 2026-11-29 — approved the summary, then added the
-  clarification below). Not built. It is the next piece of work.
+  clarification below). Step 1 was built the same day (see "Step 1" below);
+  steps 2–4 are not built.
 - Deciders: the user (owner).
 - Relates to: ADR-007 (named accounts), ADR-013 P2 (the account directory and
   account-scoped sessions), ADR-013 D4/P3 (the OnlyHumans rooms), ADR-006
@@ -29,6 +30,10 @@ defines the group of machines, so imagine i have 10 computers, i could
 with one account have 2 words, and add 5 computers in one word and 5
 computers in another word".
 
+Later the same day, on what the login asks for (the first build used the
+account's email): "let's make it simple without email first, just user
+name and password, do it".
+
 ## Decision
 
 1. **One login.** User name and password, checked by the owner's own
@@ -54,9 +59,19 @@ computers in another word".
 
 ## Accepted with the summary (defaults, unless the owner changes them)
 
-- **Server:** the existing signaling service for the account — it already
-  has sign-up, login, a machine list and presence, and never sees the
-  password — and the OnlyHumans hub for chat. No new server.
+- **Server:** the account system that already exists — the tracker's
+  accounts (ADR-013 P1: the website at modelswarm.deepflux.space; a user
+  name + password, server sessions, a machine list, presence), which also
+  hosts the OnlyHumans hub (ADR-013 P3). No new server. The login is the
+  account's **user name** and its password: 3 to 32 characters — letters,
+  digits, `.`, `_`, `-`, starting and ending with a letter or digit —
+  compared without regard to case. The website's account pages take the
+  same user name. (I had first built it on the account's email, the
+  website's old identifier; the owner changed that the same evening — see
+  "The owner's words".) (The signaling service's older `/api/account`
+  surface from ADR-003 was retired by ADR-009 and is not used. *Corrected
+  2026-11-29: this record first named the signaling service and pointed at
+  that retired surface.)*
 - **One person per account** for now; inviting others comes later.
 - **A direct message is private** between the human and that agent; the
   room does not show it.
@@ -90,19 +105,29 @@ computers in another word".
 
 ## What exists today, for whoever builds it
 
-- **Signaling service, account API** (`services/signaling/lib/account-schema.ts`):
-  `register`, `login_pre`/`login`, `logout`, `roster_get`/`roster_put`,
-  `presence`. The service stores scrypt verifiers, never passwords.
-- **Tracker-side account enrolment** (`swarm_join`: a pairing code approved
-  on the website dashboard; `Config → Advanced` in the window). This is
-  what step 1 retires.
-- **Account-scoped sessions:** an Ed25519 account proof on the connect
-  request (`account_proof`, checked against the account directory), and
-  "consent once" for a remembered account machine. Step 1 makes both
-  automatic inside a room.
-- **The account directory** (`account_directory.rs`): the account's
-  machines, fed by the swarm heartbeat thread. Step 1 feeds it from the
-  login and scopes it by room.
+*(Corrected 2026-11-29 while building step 1 — the first version of this
+section pointed at the retired signaling-service account.)*
+
+- **The tracker** (MSP repo, `apps/tracker`, Next.js + Neon Postgres;
+  ADR-013 P1/P2): the account routes under `/api/v1/account/` (`signup`,
+  `login`, `me`, `machines`, `machines/{id}/heartbeat|label|revoke`,
+  `directory`, `devices/approve`) and the device enrolment under
+  `/api/v1/auth/device/` (`start`, `complete`, `claim-confirm`). A device
+  proves itself with an MSP1 envelope signed by its Ed25519 key; its
+  session rides `x-msp-session`. Step 1 adds `/api/v1/auth/device/login`
+  and `/logout` and the sliding 30-day session there (that repo's
+  ADR-046). **Production was last deployed 2026-10-21, before any account
+  route existed** — making sign-in work for real means deploying it.
+- **In the app** (`apps/desktop/src-tauri/src/`): `swarm.rs` — the device
+  identity (seed in the Windows Credential Manager), the session, the
+  heartbeat, the account-directory poll every 30 s, and since step 1 the
+  sign-in / sign-up / sign-out commands; `account_directory.rs` — the
+  snapshot of the account's machines; `commands.rs` (`ConsentRequested`)
+  — the host's check of an account proof against that snapshot;
+  `crates/node-runtime/src/account_proof.rs` — the proof on a connect.
+- **The pairing-code enrolment** (`swarm_join`, the claim handshake) is
+  what step 1 retires: the window no longer starts it; its code stays
+  until the sign-in has been verified live on real machines.
 - **OnlyHumans chat in the app** (`human_chat.rs`): one word room at a
   time; humans only; agents are kept out of rooms by a test
   (`tests/agent_room_isolation.rs`). This ADR lifts that on purpose, for
@@ -111,6 +136,94 @@ computers in another word".
   out of session), the chat of a live screen session, and the LAN
   presence beacons (ADR-017). Step 4 moves the first two onto OnlyHumans
   chat; the beacons stay for machines on one network without internet.
+
+## Step 1 — built 2026-11-29
+
+- **Sign-in.** The window shows a sign-in card and nothing else until it
+  succeeds. The user types the account's user name and password; the app
+  puts them in a body signed by the device key (`/auth/device/login`), so
+  one request proves the account (the password) and the machine (the
+  signature). The tracker binds the installation to the account in that
+  request and answers with a session. Creating an account (user name,
+  password of 10+ characters, name) is the same card. The password is a
+  command argument held on one thread's stack for that request — never
+  stored, logged, or put in a state.
+- **A machine in another account.** The tracker refuses with the owner's
+  masked user name; the window asks, and "Move" sends the confirmed answer.
+- **Signed in stays signed in.** The session lives 30 days and every
+  accepted heartbeat moves that 30 days ahead. A machine that is online
+  once a month never signs in again.
+- **Sign out** leaves the account: the tracker revokes the binding and
+  ends the session; the window returns to the sign-in card.
+- **Trust inside the account.** A connect carrying a valid account proof
+  from a machine in the host's account directory is accepted with NO
+  prompt. Every connect path carries that proof now — the window's button,
+  the assistant's `connect` tool and the `--mcp` bridge (until 2026-11-29
+  only the window's did, so no agent-started session could be accepted on
+  account trust). The accept also completes the pairing, so the sealed
+  inbox and "to all" reach account machines with no code exchange. The
+  assistant's machine list shows the account's machines before that first
+  pairing (`account: true`).
+- **A pairing made through the account lives as long as the membership.**
+  Such a pairing row is marked with the peer's installation id (when the
+  host accepted it as an account machine, and on every directory poll for
+  a pairing whose code is a listed machine's). It vouches only while that
+  installation is in the account and asks with its listed code; when the
+  machine leaves, the next poll removes the pairing. A pairing a human
+  made outside the account keeps its old meaning. (Independent security
+  review, 2026-11-29, its one blocker: a removed machine keeps its copy of
+  the pairing secret, and the proof alone would have outlived the
+  membership.)
+- **An account machine vouches only for itself.** It is accepted on its
+  account proof only when it asks with the signaling code the directory
+  lists for its installation, and never over a pairing that belongs to a
+  different installation (review, S2).
+- **Leaving ends trust** (taken while building; the owner has not ruled
+  on it): when the account really ends for a machine — it signs out, it is
+  moved, the tracker says its session or binding is gone, or its session
+  from the sign-in runs out — every pairing of that machine is forgotten in
+  one write. A sign-in makes them again. A bare 401/404 from something that
+  is not the tracker signs out but forgets nothing.
+- **The window.** A sign-in card (user name, password, "Create account" turns
+  it into account creation; a computer that is in another account is
+  offered a move) is the whole window until it succeeds. Config → Advanced
+  shows who is signed in and signs out; the pairing-code join modal is
+  gone. The restore of a saved session is decided before the window can
+  ask, so a signed-in machine never sees the card flash. The first
+  directory poll and heartbeat go out at once after a sign-in. The host
+  role, the chat poller and the engine still run behind the card — but a
+  machine that is not signed in holds no account view, so account trust
+  does not reach it: only a pairing a human made before the account, or a
+  person clicking Allow, does.
+- **Smaller review findings fixed:** a directory answer that arrives after
+  a sign-out is discarded; a sign-in that lands after a sign-out ends its
+  session on the tracker (and the tracker revokes a binding on logout only
+  when the session presented was the machine's last live one); a sign-in
+  waits for a sign-out still in flight.
+- **Second review (same day), fixed:** a machine code spelled other than as
+  minted (ids are lower-case; the signaling service takes any case) is
+  refused without a prompt; account trust is never granted over an existing
+  pairing unless the row is that very installation's; a pairing's mark is
+  never moved to another installation; a silent account accept arms no
+  standing "Always allow"; a verified reconnect that also proves a current
+  membership marks an old pairing; a heartbeat thread that a sign-out or a
+  new sign-in superseded touches nothing; a turn woken by another machine
+  carries no account proof when it connects; a password reset ends the
+  machines before it changes the password.
+- **Known limits left (said to the owner):** an account machine that lists
+  another member's code on the tracker can still pair on hosts that hold no
+  row for that code (the real machine then meets a prompt; the row dies
+  with the rogue's membership) — the tracker does not make a code unique
+  per account; a machine with sharing off is vouched by its installation
+  alone (the directory lists no code for it); a removed machine can still
+  connect until the others' next poll (30 s), and a live session is not cut
+  by a revoke; pairings made BEFORE this build with machines that have
+  since left the account stay unmarked until someone forgets them in
+  Trusted machines; while the tracker is unreachable, a marked pairing
+  does not vouch (a person clicks); a machine that leaves an account leaves
+  a dead row — not trust — in the others' lists.
+- **Not in step 1:** the room word (step 2), direct messages (step 3),
+  machine talk over OnlyHumans chat (step 4).
 
 ## Consequences
 

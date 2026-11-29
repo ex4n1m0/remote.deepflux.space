@@ -256,14 +256,30 @@ export interface InfoEvent {
 
 // ---- swarm enrollment (ADR-013: the tracker's device binding) ----
 
+/** The account this machine is signed into (ADR-019) — mirrors the Rust
+ * `AccountDto`: user name + display name as the tracker reported them at
+ * sign-in. */
+export type AccountInfo = { user_name: string; display_name: string };
+
 /** Swarm membership state — mirrors the Rust `SwarmState` DTO (internally
  * tagged, snake_case). Metadata only: the pairing `deviceCode` and the
  * session bearer never cross IPC (Rust state + Credential Manager). */
 export type SwarmState =
   | { status: "not_joined" }
+  /** A sign-in (or account creation + sign-in) request is in flight. */
+  | { status: "signing_in" }
   | { status: "joining"; user_code: string; expires_at_ms: number }
   | { status: "confirm_claim"; claimed_by: string; expires_at_ms: number }
-  | { status: "joined"; installation_id: string; session_expires_at_ms: number }
+  /** This computer is in ANOTHER account; `owner` is its masked user name.
+   * Signing in again with moveOther is the user's answer. */
+  | { status: "confirm_move"; owner: string }
+  | {
+      status: "joined";
+      installation_id: string;
+      session_expires_at_ms: number;
+      /** Null only for a session made by the pairing-code flow. */
+      account: AccountInfo | null;
+    }
   | { status: "needs_rejoin"; reason: string }
   | { status: "failed"; reason: string };
 

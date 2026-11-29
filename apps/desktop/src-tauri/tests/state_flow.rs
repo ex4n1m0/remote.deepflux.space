@@ -638,3 +638,202 @@ fn agent_session_runs_chat_only_and_attaches_the_viewer_on_demand() {
     host.shutdown();
     ctrl.shutdown();
 }
+
+/// Wall-clock milliseconds (Unix epoch), as the app layer reads it.
+fn wall_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Start both engines and wait until each role is Online.
+fn online_pair() -> (
+    engine::EngineHandle,
+    std::sync::mpsc::Receiver<EngineEvent>,
+    engine::EngineHandle,
+    std::sync::mpsc::Receiver<EngineEvent>,
+    Instant,
+) {
+    let hub = SignalingHub::new();
+    let (host, host_events) = spawn_engine(&hub, HOST_DEVICE);
+    let (ctrl, ctrl_events) = spawn_engine(&hub, CTRL_DEVICE);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut host_log = Vec::new();
+    let mut ctrl_log = Vec::new();
+    host.send(EngineCmd::HostStart).expect("host start");
+    wait_for("host Online", deadline, || {
+        collect(&host_events, &mut host_log);
+        host.status().host_state == "Online"
+    });
+    ctrl.send(EngineCmd::ControllerStart)
+        .expect("controller start");
+    wait_for("controller Online", deadline, || {
+        collect(&ctrl_events, &mut ctrl_log);
+        ctrl.status().controller_state == "Online"
+    });
+    (host, host_events, ctrl, ctrl_events, deadline)
+}
+
+/// Everything the host's consent handler receives for the one request.
+type ConsentFields = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<protocol::signaling::AccountProof>,
+);
+
+fn consent_fields(sink: &[EngineEvent]) -> ConsentFields {
+    sink.iter()
+        .rev()
+        .find_map(|event| match event {
+            EngineEvent::ConsentRequested {
+                controller_device_id,
+                session_id,
+                message_id,
+                pairing_proof_hex,
+                account_proof,
+                ..
+            } => Some((
+                controller_device_id.clone(),
+                session_id.clone(),
+                message_id.clone(),
+                pairing_proof_hex.clone(),
+                account_proof.clone(),
+            )),
+            _ => None,
+        })
+        .expect("a consent request")
+}
+
+/// ADR-013 P2 / ADR-019: an account proof stamped by a controller through
+/// the REAL engine path (command → node → observer → event) verifies with
+/// the exact fields the host's consent handler uses. Until 2026-11-29 no
+/// test joined the two sides, and on real machines the check failed: the
+/// node stamped the proof with its own start-relative time.
+#[test]
+fn an_account_proof_from_the_controller_verifies_at_the_host() {
+    let (mut host, host_events, mut ctrl, _ctrl_events, deadline) = online_pair();
+    let mut host_log = Vec::new();
+
+    let identity = modelswarm_identity::InstallationIdentity::generate();
+    let signing = identity.clone();
+    let prover = std::sync::Arc::new(node_runtime::account_proof::AccountProver::new(
+        identity.installation_id(),
+        identity.pub_key_b58(),
+        std::sync::Arc::new(move |domain: &str| {
+            let mut hex = String::with_capacity(128);
+            for byte in signing.sign_raw(domain.as_bytes()).to_bytes() {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{byte:02x}");
+            }
+            Ok(hex)
+        }),
+    ));
+    ctrl.send(EngineCmd::Connect {
+        code: HOST_DEVICE.to_owned(),
+        pairing_secret: None,
+        requester_name: None,
+        agent: false,
+        account_prover: Some(prover),
+    })
+    .expect("connect");
+    wait_for("consent prompt", deadline, || {
+        collect(&host_events, &mut host_log);
+        host.status().host_state == "ConsentPrompted"
+    });
+    let (controller, session_id, message_id, pairing_proof_hex, proof) = consent_fields(&host_log);
+    assert!(pairing_proof_hex.is_none());
+    let proof = proof.expect("the request carried an account proof");
+    assert_eq!(
+        (proof.installation_id.clone(), proof.pub_key_b58.clone()),
+        (identity.installation_id(), identity.pub_key_b58())
+    );
+    assert!(
+        node_runtime::account_proof::verify_account_proof(
+            Some(&proof),
+            &controller,
+            HOST_DEVICE,
+            &session_id,
+            &message_id,
+            wall_now_ms(),
+        ),
+        "the host must verify the proof with the fields it received"
+    );
+    // And nothing else: another host, another session, another message.
+    assert!(!node_runtime::account_proof::verify_account_proof(
+        Some(&proof),
+        &controller,
+        "some-other-host",
+        &session_id,
+        &message_id,
+        wall_now_ms(),
+    ));
+    assert!(!node_runtime::account_proof::verify_account_proof(
+        Some(&proof),
+        &controller,
+        HOST_DEVICE,
+        &session_id,
+        "another-message",
+        wall_now_ms(),
+    ));
+
+    host.shutdown();
+    ctrl.shutdown();
+}
+
+/// ADR-006: the pairing proof makes the same trip. It carried the same
+/// clock bug (stamped with node time, checked against the wall clock), so
+/// on real machines a trusted machine's proof never verified and it was
+/// asked again on every connect.
+#[test]
+fn a_pairing_proof_from_the_controller_verifies_at_the_host() {
+    let (mut host, host_events, mut ctrl, _ctrl_events, deadline) = online_pair();
+    let mut host_log = Vec::new();
+    let secret = "ab".repeat(32);
+
+    ctrl.send(EngineCmd::Connect {
+        code: HOST_DEVICE.to_owned(),
+        pairing_secret: Some(remote_desktop_app_lib::chat::PairingSecret(secret.clone())),
+        requester_name: None,
+        agent: false,
+        account_prover: None,
+    })
+    .expect("connect");
+    wait_for("consent prompt", deadline, || {
+        collect(&host_events, &mut host_log);
+        host.status().host_state == "ConsentPrompted"
+    });
+    let (controller, session_id, message_id, pairing_proof_hex, account_proof) =
+        consent_fields(&host_log);
+    assert!(account_proof.is_none());
+    let proof_hex = pairing_proof_hex.expect("the request carried a pairing proof");
+    assert!(
+        node_runtime::pairing_proof::verify_pairing_proof(
+            &secret,
+            &controller,
+            HOST_DEVICE,
+            &session_id,
+            &message_id,
+            Some(&proof_hex),
+            wall_now_ms(),
+        ),
+        "the host must verify the proof with the fields it received"
+    );
+    assert!(
+        !node_runtime::pairing_proof::verify_pairing_proof(
+            &"cd".repeat(32),
+            &controller,
+            HOST_DEVICE,
+            &session_id,
+            &message_id,
+            Some(&proof_hex),
+            wall_now_ms(),
+        ),
+        "another secret's copy does not verify"
+    );
+
+    host.shutdown();
+    ctrl.shutdown();
+}

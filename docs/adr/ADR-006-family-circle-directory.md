@@ -422,3 +422,23 @@ Still by design, and worth knowing: a standing intent from a real "Always
 allow" click whose offer never arrived can replace an established
 pairing's secret on a later "Allow once" — that is the lost-ack recovery
 the 2026-10-28 amendment exists for.
+
+## Addendum — the pairing proof never verified in the real app until 2026-11-29
+
+Found while testing the account sign-in live (ADR-019): the host logged
+every account proof as "signature false", and the same defect sat under
+the pairing proof. The engine's node clock counts from the node's start;
+a proof's timestamp was stamped with it, and the host checks that
+timestamp against the wall clock with a ten-minute window. On a real
+machine a proof therefore always read as stale. By the code, a trusted
+machine's reconnect was asked again on every connect — the "approved
+forever, asked again" the 2026-10-28 amendment set out to end; the
+standing intent let the next click complete the pairing, which hid it,
+and the no-ask test kit (ADR-014) accepted everything, which hid it
+again. No test joined the two sides: the unit tests signed and verified
+with one clock.
+
+Since 2026-11-29 the node stamps both proofs with wall time
+(`node_runtime::Clock::wall_ms`; a settable test clock reports its own
+time), and `tests/state_flow.rs` pushes a pairing proof and an account
+proof through two real engines, controller command to host event.

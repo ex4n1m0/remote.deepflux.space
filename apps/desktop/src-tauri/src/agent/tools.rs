@@ -883,6 +883,17 @@ pub fn execute(
             // runs — the host's "Always allow" completes at a later
             // locally started one). Nor may it inherit what a local
             // connect to the same machine left behind.
+            // ADR-019: a signed-in machine's session carries the account
+            // proof, like the window's connect — from a turn that started
+            // here only. A remotely-woken turn must not open a session a
+            // far host accepts on this machine's account trust and then
+            // drive it (security review): its session asks like a
+            // stranger's, or rides an existing pairing.
+            let account_prover = if matches!(origin, TurnOrigin::Local) {
+                crate::swarm::account_prover(app)
+            } else {
+                None
+            };
             match origin {
                 TurnOrigin::Local => crate::chat::owe_pair_offer(app, &code),
                 TurnOrigin::Remote => crate::chat::drop_owed_offer(app, &code),
@@ -898,7 +909,7 @@ pub fn execute(
                             pairing_secret,
                             requester_name: Some(requester_name),
                             agent: false,
-                            account_prover: None,
+                            account_prover,
                         })
                         .map_err(|e| e.to_string())
                 })
@@ -2326,20 +2337,27 @@ fn screenshot_failure_text(
 
 /// The trusted-machines list as an agent or the bridge reads it: one row
 /// per pairing (ADR-009: the trusted-host list IS the machine list) with
-/// what presence knows right now. A trusted machine is `online: true`
-/// while a session with it is live or its sealed LAN beacons arrive
-/// (`presence.rs`), and `null` when nothing says so (off, another network,
-/// or a firewall letting none in — never `false`, which the app cannot
-/// know) and for a row that is not trusted yet: both ends hold the secret
-/// only once the host acked, so no beacon can exist. `sharing` says
-/// whether the machine allows being controlled (its "share this machine"
-/// setting), not that a session is live.
+/// what presence knows right now, and then (ADR-019) one row per machine of
+/// the account that is not paired yet, marked `account: true` — the window
+/// lists those too. A trusted machine is `online: true` while a session
+/// with it is live or its sealed LAN beacons arrive (`presence.rs`), and
+/// `null` when nothing says so (off, another network, or a firewall letting
+/// none in — never `false`, which the app cannot know) and for a row that
+/// is not trusted yet: both ends hold the secret only once the host acked,
+/// so no beacon can exist. An account row is online while the tracker saw
+/// its heartbeat recently. `sharing` says whether the machine allows being
+/// controlled (its "share this machine" setting), not that a session is
+/// live. An account machine's first session pairs the two machines; the
+/// sealed inbox (`fleet_run`) needs that pairing.
 pub(crate) fn machines_rows(app: &AppHandle) -> Vec<Value> {
+    // The account heartbeat comes every 60 s; longer silence means off.
+    const ACCOUNT_ONLINE_WINDOW_MS: u64 = 90_000;
     let now_ms = crate::chat::now_ms();
     let services = app.state::<crate::AppServices>();
     let presence = &services.presence;
-    crate::chat::pairings(app)
-        .into_iter()
+    let pairings = crate::chat::pairings(app);
+    let mut rows: Vec<Value> = pairings
+        .iter()
         .map(|p| {
             let trusted = !p.pending_ack;
             let online = trusted && presence.is_online(&p.code, now_ms);
@@ -2352,7 +2370,37 @@ pub(crate) fn machines_rows(app: &AppHandle) -> Vec<Value> {
                 "sharing": presence.sharing(&p.code, now_ms),
             })
         })
-        .collect()
+        .collect();
+    let listed: Vec<String> = pairings
+        .iter()
+        .map(|p| crate::store::normalize_machine_code(&p.code))
+        .collect();
+    for machine in services.account_directory.machines() {
+        // Not this machine itself; not one the pairings already list; one
+        // that shares a signaling code (null = sharing off: nothing to
+        // connect to yet).
+        if machine.is_self {
+            continue;
+        }
+        let Some(code) = machine.signaling_device_id.as_deref() else {
+            continue;
+        };
+        if listed.contains(&crate::store::normalize_machine_code(code)) {
+            continue;
+        }
+        rows.push(serde_json::json!({
+            "code": code,
+            "name": machine.label,
+            "account": true,
+            "trusted": true,
+            "online": machine
+                .last_seen_at_ms
+                .is_some_and(|seen| now_ms.saturating_sub(seen) < ACCOUNT_ONLINE_WINDOW_MS)
+                .then_some(true),
+            "sharing": true,
+        }));
+    }
+    rows
 }
 
 fn machines_list(app: &AppHandle) -> ToolOutput {

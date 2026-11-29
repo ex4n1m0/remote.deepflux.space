@@ -1239,29 +1239,65 @@ button.link {
   color: var(--muted);
 }
 
-/* ADR-013 swarm enrollment. */
+/* ── Account sign-in gate (ADR-019; the pairing-code join modal is gone) ── */
 
-/* The join modal's big pairing code — read across devices, so it is the
- * loudest thing on the card. */
-.join-code {
-  font-family: Consolas, "Cascadia Mono", monospace;
-  font-size: 34px;
-  letter-spacing: 0.3em;
-  color: var(--text);
-  background: var(--panel-2);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 12px 14px 12px 22px;
-  user-select: all;
-}
-
-.swarm-code-row {
+/* The card is the whole window until the sign-in succeeds. */
+.gate {
+  min-height: 100vh;
+  display: flex;
   align-items: center;
+  justify-content: center;
+  padding: 24px;
 }
 
-/* "This machine" card: the account-swarm membership chip sits beside the
- * host-status chip. */
-/* The rail's join entry under the connection-code box. */
+.gate-card {
+  width: 100%;
+  max-width: 380px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gate-card h1 {
+  font-size: 20px;
+  margin: 0;
+}
+
+.gate-card h2 {
+  font-size: 16px;
+  margin: 4px 0 0;
+}
+
+.gate-card form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gate-card label,
+.gate-card .form-error {
+  margin: 0;
+}
+
+/* The verb column: the primary action full width, the switch (create
+   account / sign in instead) as a text link under it. */
+.gate-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.gate-actions .link {
+  text-align: center;
+}
+
 /* ADR-013 D4/P3 human chat (humans-only E2E rooms). */
 
 /* The rail's human-chat card sits below the "This machine" card; the active

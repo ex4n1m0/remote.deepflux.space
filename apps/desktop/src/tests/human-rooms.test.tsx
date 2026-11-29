@@ -240,9 +240,6 @@ describe("MachinesRail human-chat entry (ADR-013 D4/P3)", () => {
         thisName={null}
         hostState="Online"
         sharing={false}
-        swarmChip={null}
-        swarmJoinable={false}
-        onJoinSwarm={() => {}}
         onPick={() => {}}
         onConnect={() => {}}
         onShare={() => {}}

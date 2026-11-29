@@ -299,7 +299,11 @@ impl AgentBridge {
                 pairing_secret,
                 requester_name: Some(requester_name),
                 agent: false,
-                account_prover: None,
+                // ADR-019: a signed-in machine's session carries the account
+                // proof, like the window's connect (until 2026-11-29 the
+                // bridge sent none, so no bridge-started session could be
+                // accepted on account trust).
+                account_prover: crate::swarm::account_prover(&self.app),
             })
         }) {
             Ok(()) => {

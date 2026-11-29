@@ -1,35 +1,96 @@
-/** Pure-helper tests for the account-link state behind Config → Advanced
- * (ADR-013): the link-entry decision, the status line, and the join-modal
- * countdown. (The rail's chip and button are gone since 2026-11-29.) */
+/** Pure-helper tests for the account sign-in gate and the Config →
+ * Advanced status line (ADR-013 / ADR-019): the gate decision for every
+ * state with and without the bridge, the sign-in card's problem line, and
+ * the status copy. */
 
 import { describe, expect, it } from "vitest";
-import {
-  joinCountdownText,
-  sessionExpiryText,
-  shouldCloseJoinModal,
-  swarmJoinable,
-  swarmStatusLine,
-} from "./swarm";
+import { signInGate, signInProblem, swarmStatusLine } from "./swarm";
+import type { SwarmState } from "../types";
 
-describe("swarmJoinable", () => {
-  it("offers the join entry before membership, after failures, and on rejoin", () => {
-    expect(swarmJoinable(null)).toBe(true);
-    expect(swarmJoinable({ status: "not_joined" })).toBe(true);
-    expect(swarmJoinable({ status: "needs_rejoin", reason: "expired" })).toBe(true);
-    expect(swarmJoinable({ status: "failed", reason: "offline" })).toBe(true);
+const joined: SwarmState = {
+  status: "joined",
+  installation_id: "9ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2",
+  session_expires_at_ms: Date.now() + 12 * 60 * 60 * 1000,
+  account: { user_name: "someone", display_name: "Someone" },
+};
+
+/** Every state the Rust side can report. */
+const everyState: SwarmState[] = [
+  { status: "not_joined" },
+  { status: "signing_in" },
+  { status: "joining", user_code: "AB2CDEFG", expires_at_ms: 1 },
+  { status: "confirm_claim", claimed_by: "i***@example.com", expires_at_ms: 1 },
+  { status: "confirm_move", owner: "a***@example.com" },
+  joined,
+  { status: "needs_rejoin", reason: "removed on the website" },
+  { status: "failed", reason: "Wrong user name or password." },
+];
+
+describe("signInGate", () => {
+  const signedOut = new Set<SwarmState["status"]>([
+    "not_joined",
+    "needs_rejoin",
+    "failed",
+    "signing_in",
+    "confirm_move",
+  ]);
+
+  it("closes the app on every signed-out state, with and without the bridge", () => {
+    for (const bridgePresent of [true, false]) {
+      for (const state of everyState.filter((s) => signedOut.has(s.status))) {
+        expect(signInGate(state, bridgePresent)).toBe("closed");
+      }
+    }
   });
 
-  it("never offers a second join while one is live or the machine is joined", () => {
-    expect(
-      swarmJoinable({ status: "joining", user_code: "AB2CDEFG", expires_at_ms: 1 }),
-    ).toBe(false);
-    expect(
-      swarmJoinable({
-        status: "joined",
-        installation_id: "9ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2",
-        session_expires_at_ms: 1,
-      }),
-    ).toBe(false);
+  it("opens the app once the machine is in its account, with and without the bridge", () => {
+    // joined (both session kinds) + the retired pairing-code handshake.
+    const open: SwarmState[] = [
+      joined,
+      { ...joined, account: null },
+      { status: "joining", user_code: "AB2CDEFG", expires_at_ms: 1 },
+      { status: "confirm_claim", claimed_by: "i***@example.com", expires_at_ms: 1 },
+    ];
+    for (const bridgePresent of [true, false]) {
+      for (const state of open) {
+        expect(signInGate(state, bridgePresent)).toBe("open");
+      }
+    }
+  });
+
+  it("covers every status exactly once", () => {
+    const decided = new Set(everyState.map((s) => s.status));
+    expect(decided.size).toBe(everyState.length);
+    expect([...decided].sort()).toEqual(
+      [...signedOut, "joined", "joining", "confirm_claim"].sort(),
+    );
+  });
+
+  it("waits for the first state under the bridge", () => {
+    expect(signInGate(null, true)).toBe("checking");
+  });
+
+  it("renders the app with no bridge and no state (jsdom/tests)", () => {
+    expect(signInGate(null, false)).toBe("open");
+  });
+});
+
+describe("signInProblem", () => {
+  it("carries the backend's sentence for a failed attempt and for a session that ended", () => {
+    expect(signInProblem({ status: "failed", reason: "Wrong user name or password." })).toBe(
+      "Wrong user name or password.",
+    );
+    expect(signInProblem({ status: "needs_rejoin", reason: "removed on the website" })).toBe(
+      "removed on the website",
+    );
+  });
+
+  it("says nothing in every other state, and before the first state", () => {
+    expect(signInProblem(null)).toBeNull();
+    for (const state of everyState) {
+      if (state.status === "failed" || state.status === "needs_rejoin") continue;
+      expect(signInProblem(state)).toBeNull();
+    }
   });
 });
 
@@ -37,16 +98,16 @@ describe("swarmStatusLine", () => {
   it("words each state for the Config section", () => {
     expect(swarmStatusLine(null)).toMatch(/Checking/i);
     expect(swarmStatusLine({ status: "not_joined" })).toMatch(/Not linked to an account/);
+    expect(swarmStatusLine({ status: "signing_in" })).toMatch(/Signing in/i);
     expect(
       swarmStatusLine({ status: "joining", user_code: "AB2CDEFG", expires_at_ms: 1 }),
     ).toContain("AB2CDEFG");
     expect(
-      swarmStatusLine({
-        status: "joined",
-        installation_id: "9ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2",
-        session_expires_at_ms: 1,
-      }),
-    ).toContain("9ZkdqFPe");
+      swarmStatusLine({ status: "confirm_claim", claimed_by: "i***@example.com", expires_at_ms: 1 }),
+    ).toContain("i***@example.com");
+    expect(swarmStatusLine({ status: "confirm_move", owner: "a***@example.com" })).toContain(
+      "a***@example.com",
+    );
     // needs_rejoin/failed surface the backend's reason verbatim.
     expect(swarmStatusLine({ status: "needs_rejoin", reason: "revoked on the website" })).toBe(
       "revoked on the website",
@@ -55,55 +116,14 @@ describe("swarmStatusLine", () => {
       "swarm enroll: HTTP 502",
     );
   });
-});
 
-describe("joinCountdownText", () => {
-  const expires = 1_000_000;
-
-  it("counts down minutes and zero-padded seconds", () => {
-    expect(joinCountdownText(expires, expires - 59_500)).toBe("1:00");
-    expect(joinCountdownText(expires, expires - 9_000)).toBe("0:09");
-    expect(joinCountdownText(expires, expires - 60_000)).toBe("1:00");
-    expect(joinCountdownText(expires, expires - 599_000)).toBe("9:59");
-    expect(joinCountdownText(expires, expires - 600_000)).toBe("10:00");
+  it("names who is signed in", () => {
+    expect(swarmStatusLine(joined)).toBe("Signed in as someone");
   });
 
-  it("hits expired at and past the boundary", () => {
-    expect(joinCountdownText(expires, expires)).toBe("expired");
-    expect(joinCountdownText(expires, expires + 1)).toBe("expired");
-  });
-});
-
-describe("sessionExpiryText", () => {
-  it("renders the local time of the 24 h session end", () => {
-    const text = sessionExpiryText(Date.UTC(2026, 10, 19, 12, 0, 0));
-    expect(text).toContain("2026");
-  });
-});
-
-describe("shouldCloseJoinModal", () => {
-  it("closes when an open join resolves (leaving joining)", () => {
-    expect(shouldCloseJoinModal("joining", "joined")).toBe(true);
-    expect(shouldCloseJoinModal("joining", "failed")).toBe(true);
-    expect(shouldCloseJoinModal("joining", "not_joined")).toBe(true);
-  });
-
-  it("closes on a terminal failure that never entered joining (failed start)", () => {
-    expect(shouldCloseJoinModal("not_joined", "failed")).toBe(true);
-    expect(shouldCloseJoinModal(undefined, "failed")).toBe(true);
-  });
-
-  it("stays open while the start POST is in flight (not joining yet)", () => {
-    // The modal opens before the joining state lands — "not joining"
-    // alone must never close it.
-    expect(shouldCloseJoinModal("not_joined", "not_joined")).toBe(false);
-    expect(shouldCloseJoinModal(undefined, "not_joined")).toBe(false);
-    expect(shouldCloseJoinModal("not_joined", "joining")).toBe(false);
-  });
-
-  it("stays open through non-terminal states", () => {
-    expect(shouldCloseJoinModal("joining", "joining")).toBe(false);
-    expect(shouldCloseJoinModal("joined", "joined")).toBe(false);
-    expect(shouldCloseJoinModal("not_joined", "needs_rejoin")).toBe(false);
+  it("keeps the installation text for a pairing-code session (no account)", () => {
+    expect(swarmStatusLine({ ...joined, account: null })).toBe(
+      "Linked to an account as 9ZkdqFPe…",
+    );
   });
 });

@@ -172,7 +172,13 @@ impl NodeObserver for EngineObserver {
         // check, the rows and the panel's keys all compare lower-case
         // codes, and a request that spelled a trusted machine's id in
         // another case used to read as a stranger's here — and as the
-        // trusted machine everywhere else.
+        // trusted machine everywhere else. Since 2026-11-29 the app layer
+        // refuses a request whose id was not already canonical
+        // (`canonical_id`): honest ids are minted lower-case, and the
+        // signaling service would otherwise let an alias spelling speak as
+        // a trusted machine.
+        let canonical_id =
+            controller_device_id == crate::store::normalize_machine_code(controller_device_id);
         let controller_device_id = crate::store::normalize_machine_code(controller_device_id);
         let controller_device_id = controller_device_id.as_str();
         self.shared
@@ -183,6 +189,7 @@ impl NodeObserver for EngineObserver {
             .set_current_peer(Some(controller_device_id.to_owned()));
         self.emit(EngineEvent::ConsentRequested {
             controller_device_id: controller_device_id.to_owned(),
+            canonical_id,
             session_id: session_id.to_owned(),
             ai_session,
             pairing_proof_hex: pairing_proof_hex.map(str::to_owned),

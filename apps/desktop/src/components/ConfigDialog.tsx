@@ -8,12 +8,7 @@ import { useEffect, useRef, useState } from "react";
 import type { AssistantBinding } from "../hooks/useAssistant";
 import { SettingsPanel } from "./IdentityCard";
 import { TrustedMachinesSection } from "./TrustedMachines";
-import {
-  SWARM_DASHBOARD_URL,
-  sessionExpiryText,
-  swarmJoinable,
-  swarmStatusLine,
-} from "../state/swarm";
+import { SWARM_DASHBOARD_URL, swarmStatusLine } from "../state/swarm";
 import type { Settings, SwarmState } from "../types";
 
 export type ConfigSection = "settings" | "trusted" | "assistant" | "swarm";
@@ -26,11 +21,9 @@ export interface ConfigDialogProps {
   version: string | null;
   assistant: AssistantBinding;
   onRevokedTrusted: () => void;
-  /** ADR-013: swarm membership state + the join/leave verbs. */
+  /** ADR-013 / ADR-019: account membership state + the sign-out verb. */
   swarm: SwarmState | null;
-  onJoinSwarm: () => void;
-  onLeaveSwarm: () => void;
-  onRekeySwarm: () => Promise<string>;
+  onSignOut: () => void;
   onClose: () => void;
 }
 
@@ -50,9 +43,7 @@ export function ConfigDialog({
   assistant,
   onRevokedTrusted,
   swarm,
-  onJoinSwarm,
-  onLeaveSwarm,
-  onRekeySwarm,
+  onSignOut,
   onClose,
 }: ConfigDialogProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -136,7 +127,7 @@ export function ConfigDialog({
             <AssistantSection assistant={assistant} />
           </section>
           <section id={sectionAnchor("swarm")}>
-            <SwarmSection state={swarm} onJoin={onJoinSwarm} onLeave={onLeaveSwarm} onRekey={onRekeySwarm} />
+            <SwarmSection state={swarm} onSignOut={onSignOut} />
           </section>
         </div>
       </div>
@@ -254,51 +245,33 @@ export function AssistantSection({ assistant }: { assistant: AssistantBinding })
   );
 }
 
-/** Swarm membership (ADR-013): one status line, the join/leave/re-key
- * verbs, and the dashboard link. Join opens the modal that carries the
- * 8-char pairing code (the Config dialog itself closes — App's
- * onJoinSwarm). Leave is LOCAL only: the website dashboard's revoke stays
- * authoritative for the account binding. Re-key (gate (d) recovery)
- * mints a fresh device identity — the nuclear option when this machine's
- * never-rotating seed is suspected stolen. */
+/** Account membership (ADR-013 / ADR-019): the status line, the sign-out
+ * verb, and the dashboard link. Sign out ends the account on this computer
+ * (the window returns to the sign-in card) and asks the tracker to revoke
+ * the binding; if that request is lost, the dashboard's revoke is the
+ * fallback. The pairing-code join and the identity reset are no longer
+ * offered here: joining is the sign-in card's job. */
 export function SwarmSection({
   state,
-  onJoin,
-  onLeave,
-  onRekey,
+  onSignOut,
 }: {
   state: SwarmState | null;
-  onJoin: () => void;
-  onLeave: () => void;
-  /** Mint a fresh device identity; receives the NEW installation id (for
-   * the completion copy) once the Rust side has persisted it. */
-  onRekey: () => Promise<string>;
+  onSignOut: () => void;
 }) {
   const joined = state?.status === "joined" ? state : null;
-  const needsRejoin = state?.status === "needs_rejoin";
-  const [rekeyArmed, setRekeyArmed] = useState(false);
-  const [rekeyNote, setRekeyNote] = useState<string | null>(null);
   return (
     <div className="settings-section">
       <h3>Advanced</h3>
       <p className="muted">{swarmStatusLine(state)}</p>
-      {joined ? (
-        <p className="muted small">Session valid until {sessionExpiryText(joined.session_expires_at_ms)}.</p>
-      ) : null}
-      {needsRejoin ? (
-        <div className="banner banner-info" role="status">
-          <p>This machine needs to be linked to its account again — start again below.</p>
-        </div>
-      ) : null}
       <div className="row">
-        {swarmJoinable(state) ? (
-          <button type="button" className="primary" onClick={onJoin}>
-            Link this machine to an account
-          </button>
-        ) : null}
         {joined ? (
-          <button type="button" className="danger" onClick={onLeave}>
-            Unlink this account
+          <button
+            type="button"
+            className="danger"
+            onClick={onSignOut}
+            title="Signs this computer out of the account and forgets the machines paired through it"
+          >
+            Sign out
           </button>
         ) : null}
         <button
@@ -310,49 +283,6 @@ export function SwarmSection({
           Open the dashboard
         </button>
       </div>
-      {rekeyArmed ? (
-        <div className="banner banner-warn" role="alert">
-          <p>
-            Reset this machine's device identity? This is the recovery path
-            when its secret key is suspected stolen: the current identity is
-            destroyed locally, and every trust it carried (account binding,
-            consent on other machines) dies with it. You re-enroll from
-            scratch, and the old machine row must be revoked on the dashboard.
-          </p>
-          <div className="row">
-            <button
-              type="button"
-              className="danger"
-              onClick={() => {
-                setRekeyArmed(false);
-                onRekey().then(
-                  (id) => setRekeyNote(`New device identity minted (${id.slice(0, 8)}…) — link it to an account to enroll it.`),
-                  () => setRekeyNote("The identity reset failed — nothing changed."),
-                );
-              }}
-            >
-              Yes, reset the identity
-            </button>
-            <button type="button" className="ghost" onClick={() => setRekeyArmed(false)}>
-              Keep it
-            </button>
-          </div>
-        </div>
-      ) : (
-        <button type="button" className="ghost small" onClick={() => setRekeyArmed(true)}>
-          Reset this machine's identity…
-        </button>
-      )}
-      {rekeyNote ? (
-        <p className="hint" role="status">
-          {rekeyNote}
-        </p>
-      ) : null}
-      <p className="hint">
-        Linking asks you to confirm the claiming account here before this
-        machine binds to it. Unlinking here only removes it from this
-        machine; removing the machine for good happens on the dashboard.
-      </p>
     </div>
   );
 }

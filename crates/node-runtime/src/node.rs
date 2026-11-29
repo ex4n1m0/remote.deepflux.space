@@ -507,14 +507,18 @@ impl Node {
             },
             observer,
         ) {
+            // Both proofs carry a timestamp the HOST checks against its own
+            // wall clock, so they are stamped with wall time — not with node
+            // time, which counts from this node's start and made every proof
+            // read as stale on a real machine until 2026-11-29.
             if let Some(secret) = pairing_secret_hex {
-                stamp_pairing_proof(&mut actions, secret, host_device_id, self.clock.now_ms());
+                stamp_pairing_proof(&mut actions, secret, host_device_id, self.clock.wall_ms());
             }
             if let Some(name) = requester_name {
                 stamp_requester_name(&mut actions, name);
             }
             if let Some(prover) = account_prover {
-                stamp_account_proof(&mut actions, prover, host_device_id, self.clock.now_ms());
+                stamp_account_proof(&mut actions, prover, host_device_id, self.clock.wall_ms());
             }
             self.apply(MachineKind::Controller, actions, observer);
         }
