@@ -232,8 +232,9 @@ Now:
 - a machine sends any one peer at most one "not taken" reply a minute (a
   report about a turn it did take always goes out; a clock that stepped
   back does not silence it);
-- the refusal says what the limit is ("too many instructions in the last
-  10 minutes"), not "try again in a minute";
+- the refusal says what stopped it (then "too many instructions in the
+  last 10 minutes"; since the emergency stop below, "more than 20
+  instructions in the last 10 minutes"), not "try again in a minute";
 - text that imitates a refusal is refused where it is written — the
   `chat_send` tool, `fleet_run`, the window's command — because on the
   other side it would be shown but never acted on.
@@ -261,3 +262,16 @@ person does reaches it — a fleet call is one wake per machine. It stays
 for a pairing with a build that predates the marks, where a late answer
 can still wake, and so that a loop of a kind not yet seen cannot run on
 the owner's key.
+
+**Verified live the same day** (kit build `1617d85`, which is this change
+on the kit branch; three machines, remote instructions on). "To all" from
+laptop 1 reached both other machines (15.6 s); "to one" reached laptop 2
+only (9.4 s); an in-session ask with laptop 2 as controller got laptop
+1's assistant's answer over the session (11.0 s). Laptop 2 took six
+instructions within 75 seconds — more than the old limit of 4 in 10
+minutes allowed — and answered each. Then five minutes with nothing sent:
+no conversation on any of the three machines was written after the last
+instruction, and no app logged a "wake budget spent" line. The check read
+the time of the newest entry of every stored conversation, not only line
+counts: the laptop 2 ↔ this computer conversation sits at its 500-line
+cap, where the count stands still while the file changes.
