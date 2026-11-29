@@ -70,6 +70,12 @@ pub struct AppServices {
     /// fetched manifest (input for the download step).
     pub update: crate::updater::UpdateEngine,
     pub update_manifest: Mutex<Option<crate::updater::UpdateManifest>>,
+    /// Trusted machines whose sealed LAN beacons are being heard right now
+    /// (`presence::Presence`): who is on without a session or an account.
+    pub presence: crate::presence::Presence,
+    /// Whether the machine of the live session sends a picture (`None`
+    /// before its capabilities arrived). False when it shares without video.
+    pub peer_video: Mutex<Option<bool>>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -111,6 +117,10 @@ pub(crate) fn start_engine(app: &AppHandle) -> CmdResult<EngineStatusDto> {
                     status.host_state != "Idle",
                 );
                 *guard = None; // drop the zombie handle
+                // Its sessions died with it: no machine stays "in session"
+                // here (ADR-017 — it would never be reported gone).
+                services.presence.sessions_ended();
+                forget_peer_video(app);
                 Some(replay)
             }
             None => None,
@@ -215,6 +225,15 @@ pub(crate) fn start_engine(app: &AppHandle) -> CmdResult<EngineStatusDto> {
     Ok(status)
 }
 
+/// Nothing is known about whether the session's machine sends a picture —
+/// at session start, at session end, and when the engine is replaced.
+fn forget_peer_video(app: &AppHandle) {
+    *app.state::<AppServices>()
+        .peer_video
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
 /// Map one engine event onto a Tauri event. Returns false when the engine
 /// event channel closed (forwarder exits).
 fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
@@ -230,24 +249,47 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             // ADR-006 B3: a host consent prompt that fell back to Online
             // without an accept or an explicit reject was a TIMEOUT — cool
             // the controller down so an unanswered prompt cannot be
-            // re-spammed.
-            if machine == "Host" && state == "Online" {
+            // re-spammed. The engine names the role with
+            // `MachineKind::name()` (lowercase); comparing against "Host"
+            // never matched, so the cooldown never fired until 2026-11-27.
+            if machine == node_runtime::MachineKind::Host.name() && state == "Online" {
                 let now = crate::chat::now_ms();
                 let services = app.state::<AppServices>();
                 let mut trust = services.trust.lock().expect("trust state");
-                trust.sweep(now);
-                // ADR-013 P2 (security review finding 1): the prompt's
-                // account claim dies WITH the prompt — a later accept for a
-                // different machine (e.g. a paired auto-accept) must never
-                // arm a remembered account intent the user never answered.
-                trust.prompt_account = None;
-                if let Some((controller, accepted, rejected)) = trust.prompt.take()
-                    && !accepted
-                    && !rejected
-                    && !trust.blocked(&controller, now)
-                {
-                    trust.block(&controller, now + crate::chat::TIMEOUT_COOLDOWN_MS);
-                }
+                trust.note_host_back_online(now);
+            }
+            // A host back at rest (no session): whoever last asked to
+            // control it was reported online at the request, and a request
+            // that was declined, timed out or cancelled never reported
+            // anything else — say what presence knows about it now.
+            if machine == node_runtime::MachineKind::Host.name()
+                && matches!(state.as_str(), "Online" | "Idle" | "Disconnected")
+                && let Some(asker) = app.state::<AppServices>().presence.take_consent()
+            {
+                let online = app
+                    .state::<AppServices>()
+                    .presence
+                    .is_online(&asker, crate::chat::now_ms());
+                emit(
+                    events::PEER,
+                    Some(serde_json::json!({ "device_id": asker, "online": online })),
+                );
+            }
+            // ADR-006: a connect that never established owes nothing any
+            // more. The controller back at rest after it (Disconnected —
+            // where a refused, timed-out, cancelled or ended connect lands)
+            // drops its owed pairing offer; an established one already
+            // consumed it. Left behind, the flag could pass for the next
+            // session's — the machine it named, now controlling us
+            // (security review 2026-11-28). Not Idle: a connect queued
+            // while the role cannot register is still owed when the
+            // watchdog drops the role to Idle and re-drives it.
+            if machine == node_runtime::MachineKind::Controller.name() && state == "Disconnected" {
+                app.state::<AppServices>()
+                    .trust
+                    .lock()
+                    .expect("trust state")
+                    .owed_pair_offer = None;
             }
             emit(
                 events::STATE,
@@ -396,6 +438,9 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                     return true;
                 }
                 trust.prompt = Some((controller_device_id.clone(), false, false));
+                // When it went up: the timeout cooldown (ADR-006 B3) must
+                // tell an expired prompt from one the requester cancelled.
+                trust.prompt_shown_ms = now;
                 // The account prompt's Always/Decline keys on the PROVEN
                 // installation id, not the (rotatable) signaling id.
                 trust.prompt_account = account
@@ -486,24 +531,44 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             session_id,
             peer,
             peer_name,
+            we_are_controller,
         } => {
+            // A new session: whether its machine sends a picture is not
+            // known until its capabilities arrive.
+            forget_peer_video(app);
             // RD-023 + ADR-006 amendment (2026-10-28): offer pairing only
             // when THIS machine is the controller of the session. The owed
-            // flag was set by our own connect command for this peer; a
-            // host-side establish (we're being controlled) has none — the
-            // host must never mint/offer pairings toward its controller
-            // (spurious offers cross-wired the two sides' secrets and
-            // could strand both at endless prompts).
+            // flag was set by our own connect for this peer (the window's,
+            // the assistant's `connect` tool, or the `--mcp` bridge — all
+            // through `chat::owe_pair_offer`); a host-side establish (we're
+            // being controlled) offers nothing — the host must never
+            // mint/offer pairings toward its controller (spurious offers
+            // cross-wired the two sides' secrets and could strand both at
+            // endless prompts).
+            // The role is the node's word (`we_are_controller`), not the
+            // flag's: until 2026-11-28 the flag alone stood for it, and a
+            // connect that never established left its flag behind for the
+            // next session — the machine it named, now controlling us
+            // (security review 2026-11-28). A flag for another peer is
+            // left in place: that peer's own connect may still be in
+            // flight.
             let controller_session = {
                 let services = app.state::<AppServices>();
                 let mut trust = services.trust.lock().expect("trust state");
-                trust
-                    .owed_pair_offer
-                    .take()
-                    .is_some_and(|owed| Some(owed) == peer)
+                let applies = crate::chat::owed_offer_applies(
+                    trust.owed_pair_offer.as_deref(),
+                    peer.as_deref(),
+                    we_are_controller,
+                );
+                applies && trust.owed_pair_offer.take().is_some()
             };
             if controller_session && let Some(peer) = peer.as_deref() {
                 crate::chat::offer_pairing_if_new(app, peer);
+            }
+            // ADR-017: a live session vouches for the peer until it ends —
+            // its beacons falling silent meanwhile must not show it gone.
+            if let Some(peer) = peer.as_deref() {
+                app.state::<AppServices>().presence.session_started(peer);
             }
             // ADR-009: the controller caches the host's display name
             // (accept.host_name) onto its pairing row — the trusted-host
@@ -533,6 +598,7 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                 trust.prompt = None;
                 trust.prompt_account = None;
             }
+            forget_peer_video(app);
             emit(
                 events::SESSION_ENDED,
                 Some(
@@ -540,22 +606,58 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                 ),
             )
         }
-        EngineEvent::PeerOnline { device_id } => emit(
-            events::PEER,
-            Some(serde_json::json!({ "device_id": device_id, "online": true })),
-        ),
-        EngineEvent::PeerOffline { device_id } => emit(
-            events::PEER,
-            Some(serde_json::json!({ "device_id": device_id, "online": false })),
-        ),
+        EngineEvent::PeerOnline { device_id } => {
+            // The session's own presence, from the request on (ADR-017
+            // remembers who asked, until the host is back at rest).
+            app.state::<AppServices>()
+                .presence
+                .consent_requested(&device_id);
+            emit(
+                events::PEER,
+                Some(serde_json::json!({ "device_id": device_id, "online": true })),
+            )
+        }
+        EngineEvent::PeerOffline { device_id } => {
+            // The session ended, but the machine may still be right there:
+            // while its beacons arrive (`presence.rs`) it stays online in
+            // the list — only a machine gone silent shows offline.
+            let services = app.state::<AppServices>();
+            services.presence.session_ended(&device_id);
+            let online = services.presence.is_online(
+                &crate::store::normalize_machine_code(&device_id),
+                crate::chat::now_ms(),
+            );
+            emit(
+                events::PEER,
+                Some(serde_json::json!({ "device_id": device_id, "online": online })),
+            )
+        }
         EngineEvent::HostCaps { monitors } => emit(
             events::CAPS,
             Some(serde_json::json!({ "origin": "host", "monitors": monitors })),
         ),
-        EngineEvent::PeerCaps { monitors } => emit(
-            events::CAPS,
-            Some(serde_json::json!({ "origin": "peer", "monitors": monitors })),
-        ),
+        EngineEvent::PeerCaps { monitors, video } => {
+            // Whether the other machine sends a picture at all — it may share
+            // without video. Kept for the screenshot tools, which say so
+            // instead of "no live session" when no frame ever arrives. Only
+            // a session this machine CONTROLS says that: when this machine is
+            // the host, the "peer" is the controller, which sends no picture.
+            let services = app.state::<AppServices>();
+            let we_control = services
+                .engine
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .is_some_and(|handle| handle.status().controller_state == "Connected");
+            *services
+                .peer_video
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = we_control.then_some(video);
+            emit(
+                events::CAPS,
+                Some(serde_json::json!({ "origin": "peer", "monitors": monitors, "video": video })),
+            )
+        }
         EngineEvent::Diagnostics { snapshot } => emit(
             events::DIAGNOSTICS,
             Some(serde_json::json!({ "snapshot": snapshot })),
@@ -922,12 +1024,9 @@ pub fn connect(app: AppHandle, args: ConnectArgs) -> CmdResult<()> {
     };
     // ADR-006 amendment (2026-10-28): this connect owes the session an
     // outbound pairing offer — consumed at establishment to send it from
-    // the CONTROLLER side only (see SessionEstablished).
-    {
-        let services = app.state::<AppServices>();
-        services.trust.lock().expect("trust state").owed_pair_offer =
-            Some(crate::store::normalize_machine_code(&code));
-    }
+    // the CONTROLLER side only (see SessionEstablished). The assistant's
+    // `connect` tool and the `--mcp` bridge owe it through the same call.
+    crate::chat::owe_pair_offer(&app, &code);
     with_engine(&app, |handle| {
         handle.send(EngineCmd::Connect {
             code,
@@ -1056,7 +1155,7 @@ pub fn list_monitors(app: AppHandle) -> CmdResult<serde_json::Value> {
 
 // -- machine chat + pairing (ADR-005, RD-022/RD-023) -----------------------
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ChatSendArgs {
     pub code: String,
     pub text: String,
@@ -1078,9 +1177,18 @@ pub fn chat_send(app: AppHandle, args: ChatSendArgs) -> CmdResult<()> {
     if text.is_empty() {
         return Err("empty message".to_owned());
     }
+    // Addressed to the peer's assistant: text that looks like a machine's
+    // own refusal would be shown there without waking one (2026-11-29).
+    if args.agent && crate::chat::imitates_a_refusal(text) {
+        return Err(format!(
+            "chat_send refused: {}",
+            crate::chat::REFUSAL_LOOKALIKE
+        ));
+    }
     // Local perspective: the human typed it, addressed to the peer's
     // assistant ("to-agent" renders as "you → their assistant"). The
-    // local assistant authoring a message records "agent" on its own path.
+    // local assistant records the same "to-agent" for an instruction it
+    // sends on the human's behalf, and "agent" for its own replies.
     let sender = if args.agent { "to-agent" } else { "user" };
     crate::chat::record_outgoing(&app, &code, sender, text);
     let (in_session, base_url, token, me) = {
