@@ -15,7 +15,7 @@
 //! state.
 //!
 //! Sign-in (ADR-019, 2026-11-29) is the way into an account now: the user
-//! types the account's email + password in the window, this module proves
+//! types the account's user name + password in the window, this module proves
 //! both sides to the tracker in one signed request (`/auth/device/login`:
 //! the password in a body signed by the device key), and the machine joins
 //! the account by itself — no pairing code, nothing on the website. The
@@ -401,7 +401,7 @@ fn clear_session(creds: &dyn SessionStore) {
 /// sign-in. No secrets (walked by the ipc_surface test).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccountDto {
-    pub email: String,
+    pub user_name: String,
     pub display_name: String,
 }
 
@@ -424,7 +424,7 @@ pub enum SwarmState {
     },
     /// An account claimed this machine's pairing code (gate (a) handshake):
     /// the dashboard approve no longer binds directly — the person AT this
-    /// machine decides. `claimed_by` is the tracker's masked claimer email.
+    /// machine decides. `claimed_by` is the tracker's masked claimer (its user name).
     /// `swarm_claim_answer` resolves it (Allow → binding + enrollment;
     /// Deny → the code returns to pending for the right owner).
     ConfirmClaim {
@@ -432,7 +432,7 @@ pub enum SwarmState {
         expires_at_ms: u64,
     },
     /// This computer is active under ANOTHER account; `owner` is the
-    /// tracker's masked email for it. Signing in again with "move" answers
+    /// tracker's masked name for it. Signing in again with "move" answers
     /// it; the window asks first.
     ConfirmMove {
         owner: String,
@@ -699,10 +699,10 @@ enum LoginOutcome {
         account: AccountDto,
     },
     /// 401 invalid_credentials — the same answer for a wrong password and
-    /// an unknown email, so the window can say only that.
+    /// an unknown user name, so the window can say only that.
     BadCredentials,
     /// 409 already_bound: this computer is active under another account.
-    /// `owner` is the masked email from the message, when it reads as one.
+    /// `owner` is the masked name from the message, when it reads as one.
     AlreadyBound { owner: Option<String> },
     /// 429 — too many attempts; a minute later it works again.
     Busy,
@@ -752,9 +752,9 @@ fn tracker_error(body: &str) -> (Option<String>, String) {
     )
 }
 
-/// The masked email inside an already_bound message — "device is already
-/// bound to another account (a***@example.com)" — or None when the message
-/// carries nothing that reads as one (the window then names no account).
+/// The masked user name inside an already_bound message — "device is already
+/// bound to another account (a***)" — or None when the message carries
+/// nothing that reads as one (the window then names no account).
 fn masked_owner(message: &str) -> Option<String> {
     let open = message.rfind('(')?;
     let close = message.rfind(')')?;
@@ -763,7 +763,7 @@ fn masked_owner(message: &str) -> Option<String> {
     }
     let inner = &message[open + 1..close];
     let reads_as_masked =
-        inner.contains("***@") && inner.len() <= 254 && inner.bytes().all(|b| b.is_ascii_graphic());
+        inner.contains("***") && inner.len() <= 64 && inner.bytes().all(|b| b.is_ascii_graphic());
     reads_as_masked.then(|| inner.to_owned())
 }
 
@@ -791,7 +791,7 @@ fn login_outcome(status: u16, body: &str) -> LoginOutcome {
     }
 }
 
-/// Parse a 200 sign-in body: `{token, expiresAt, account:{email,
+/// Parse a 200 sign-in body: `{token, expiresAt, account:{userName,
 /// displayName}}` (ADR-046).
 fn parse_login_reply(body: &str) -> Result<(String, u64, AccountDto), String> {
     let value: serde_json::Value =
@@ -811,11 +811,11 @@ fn parse_login_reply(body: &str) -> Result<(String, u64, AccountDto), String> {
     let account = value
         .get("account")
         .ok_or("swarm sign-in: reply missing account")?;
-    let email = account
-        .get("email")
+    let user_name = account
+        .get("userName")
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
-        .ok_or("swarm sign-in: reply missing account email")?;
+        .ok_or("swarm sign-in: reply missing account user name")?;
     let display_name = account
         .get("displayName")
         .and_then(|v| v.as_str())
@@ -824,7 +824,7 @@ fn parse_login_reply(body: &str) -> Result<(String, u64, AccountDto), String> {
         token.to_owned(),
         expires_at_ms,
         AccountDto {
-            email: email.to_owned(),
+            user_name: user_name.to_owned(),
             display_name: display_name.to_owned(),
         },
     ))
@@ -834,14 +834,14 @@ fn parse_login_reply(body: &str) -> Result<(String, u64, AccountDto), String> {
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum SignupOutcome {
     Created,
-    /// 409 email_taken — an account with that email exists; sign in instead.
+    /// 409 name_taken — an account with that user name exists; sign in instead.
     Taken,
     /// 403 signup_closed — the server does not take new accounts.
     Closed,
     /// 429.
     Busy,
     Offline(String),
-    /// Anything else (400: the email, a password under 10 characters, or
+    /// Anything else (400: the user name, a password under 10 characters, or
     /// the name did not pass).
     Denied(String),
 }
@@ -849,11 +849,11 @@ enum SignupOutcome {
 fn signup_outcome(status: u16, body: &str) -> SignupOutcome {
     let (code, _) = tracker_error(body);
     match (status, code.as_deref()) {
-        (409, Some("email_taken")) => SignupOutcome::Taken,
+        (409, Some("name_taken")) => SignupOutcome::Taken,
         (403, Some("signup_closed")) => SignupOutcome::Closed,
         (429, _) => SignupOutcome::Busy,
         (400, _) => SignupOutcome::Denied(
-            "The account was not created — check the email, a password of at least 10 characters, and a name."
+            "The account was not created — check the user name (3 to 32 letters, digits or . _ -), the password (at least 10 characters) and the name."
                 .to_owned(),
         ),
         (_, Some(code)) => SignupOutcome::Denied(format!(
@@ -977,7 +977,7 @@ impl TrackerClient {
                     .map_err(|e| format!("swarm enroll: bad reply: {e}"))?;
                 // Gate (a) handshake: a claimed-but-unconfirmed code answers
                 // claim_pending INSTEAD of a session — the claimer's masked
-                // email rides along for the ConfirmClaim prompt.
+                // user name (masked) rides along for the ConfirmClaim prompt.
                 if value.get("status").and_then(|v| v.as_str()) == Some("claim_pending") {
                     let claimed_by = value
                         .get("claimedBy")
@@ -1051,19 +1051,19 @@ impl TrackerClient {
 
     /// POST /api/v1/auth/device/login (ADR-019 / tracker ADR-046) —
     /// MSP1-signed exactly like `device_complete` (no session yet): the
-    /// account's email + password ride in a body signed by the device key,
+    /// account's user name + password ride in a body signed by the device key,
     /// and the tracker binds this installation to the account in the same
     /// request. `move_other` is the user's confirmed answer to an
     /// [`LoginOutcome::AlreadyBound`].
     fn device_login(
         &self,
         identity: &SwarmIdentity,
-        email: &str,
+        user_name: &str,
         password: &str,
         move_other: bool,
     ) -> LoginOutcome {
         const LOGIN_PATH: &str = "/api/v1/auth/device/login";
-        let mut fields = json!({ "email": email, "password": password });
+        let mut fields = json!({ "userName": user_name, "password": password });
         if move_other {
             fields["move"] = json!(true);
         }
@@ -1097,10 +1097,10 @@ impl TrackerClient {
     /// POST /api/v1/account/signup — plain JSON (the website route takes no
     /// envelope). The cookie it sets is dropped; the sign-in that follows
     /// carries the same credentials.
-    fn device_signup(&self, email: &str, password: &str, display_name: &str) -> SignupOutcome {
+    fn device_signup(&self, user_name: &str, password: &str, display_name: &str) -> SignupOutcome {
         const SIGNUP_PATH: &str = "/api/v1/account/signup";
         let Some(body) = canonical_json(&json!({
-            "email": email,
+            "userName": user_name,
             "password": password,
             "displayName": display_name,
         })) else {
@@ -1446,20 +1446,24 @@ pub fn swarm_rekey(app: AppHandle) -> CmdResult<String> {
 // Sign-in / sign-out (ADR-019)
 // ---------------------------------------------------------------------------
 
-/// The account server's own bound on an email, checked here so the window
-/// gets a plain message instead of a tracker 400. Lower-cased like the
-/// server does. The server has the final word on the shape.
-fn check_email(email: &str) -> Result<String, String> {
-    let email = email.trim();
-    let reads_as_email = email.len() <= 254
-        && email.bytes().all(|b| b.is_ascii_graphic())
-        && email.matches('@').count() == 1
-        && !email.starts_with('@')
-        && !email.ends_with('@');
-    if reads_as_email {
-        Ok(email.to_ascii_lowercase())
+/// The account server's own bound on a user name, checked here so the
+/// window gets a plain message instead of a tracker 400: 3 to 32
+/// characters — letters, digits, `.`, `_`, `-` — starting and ending with a
+/// letter or digit. Lower-cased like the server does ("Alice" and "alice"
+/// are one account). The server has the final word.
+fn check_user_name(user_name: &str) -> Result<String, String> {
+    let user_name = user_name.trim();
+    let count = user_name.chars().count();
+    let reads_as_user_name = (3..=32).contains(&count)
+        && user_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && user_name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && user_name.ends_with(|c: char| c.is_ascii_alphanumeric());
+    if reads_as_user_name {
+        Ok(user_name.to_ascii_lowercase())
     } else {
-        Err("Enter the account's email address.".to_owned())
+        Err("Enter a user name of 3 to 32 characters: letters, digits, . _ -".to_owned())
     }
 }
 
@@ -1485,17 +1489,17 @@ fn check_password(password: &str, minimum: usize) -> Result<(), String> {
 #[tauri::command]
 pub fn account_login(
     app: AppHandle,
-    email: String,
+    user_name: String,
     password: String,
     move_other: bool,
 ) -> CmdResult<()> {
-    let email = check_email(&email)?;
+    let user_name = check_user_name(&user_name)?;
     check_password(&password, 1)?;
     let cycle = {
         let services = app.state::<crate::commands::AppServices>();
         services.swarm.begin_cycle()
     };
-    spawn_sign_in(app, cycle, email, password, None, move_other)
+    spawn_sign_in(app, cycle, user_name, password, None, move_other)
 }
 
 /// Create an account and sign into it. One thread: the sign-up request,
@@ -1503,11 +1507,11 @@ pub fn account_login(
 #[tauri::command]
 pub fn account_signup(
     app: AppHandle,
-    email: String,
+    user_name: String,
     password: String,
     display_name: String,
 ) -> CmdResult<()> {
-    let email = check_email(&email)?;
+    let user_name = check_user_name(&user_name)?;
     check_password(&password, 10)?;
     let display_name = display_name.trim();
     if display_name.is_empty() || display_name.chars().count() > 64 {
@@ -1520,7 +1524,7 @@ pub fn account_signup(
     spawn_sign_in(
         app,
         cycle,
-        email,
+        user_name,
         password,
         Some(display_name.to_owned()),
         false,
@@ -1637,7 +1641,7 @@ fn heartbeat_owns_account(app: &AppHandle, cycle: u64, session_token: &str) -> b
 fn spawn_sign_in(
     app: AppHandle,
     cycle: u64,
-    email: String,
+    user_name: String,
     password: String,
     display_name: Option<String>,
     move_other: bool,
@@ -1659,10 +1663,10 @@ fn spawn_sign_in(
             };
             let client = TrackerClient::new();
             if let Some(name) = display_name.as_deref() {
-                let failure = match client.device_signup(&email, &password, name) {
+                let failure = match client.device_signup(&user_name, &password, name) {
                     SignupOutcome::Created => None,
                     SignupOutcome::Taken => Some(SwarmState::Failed {
-                        reason: "An account with that email already exists — sign in instead."
+                        reason: "An account with that user name already exists — sign in instead."
                             .to_owned(),
                     }),
                     SignupOutcome::Closed => Some(SwarmState::Failed {
@@ -1690,7 +1694,7 @@ fn spawn_sign_in(
                 apply_state(&app, cycle, failure);
                 return;
             }
-            match client.device_login(&identity, &email, &password, move_other) {
+            match client.device_login(&identity, &user_name, &password, move_other) {
                 LoginOutcome::SignedIn {
                     token,
                     expires_at_ms,
@@ -1716,7 +1720,7 @@ fn spawn_sign_in(
                             let signed_in_as = match &dto {
                                 SwarmState::Joined { account, .. } => account
                                     .as_ref()
-                                    .map(|account| account.email.as_str())
+                                    .map(|account| account.user_name.as_str())
                                     .unwrap_or("<unknown>"),
                                 _ => "<unknown>",
                             };
@@ -1752,12 +1756,12 @@ fn spawn_sign_in(
                     }
                 }
                 LoginOutcome::BadCredentials => {
-                    eprintln!("[swarm] sign-in: wrong email or password");
+                    eprintln!("[swarm] sign-in: wrong user name or password");
                     apply_state(
                         &app,
                         cycle,
                         SwarmState::Failed {
-                            reason: "Wrong email or password.".to_owned(),
+                            reason: "Wrong user name or password.".to_owned(),
                         },
                     );
                 }
@@ -2616,7 +2620,7 @@ mod tests {
         assert_eq!(
             login_outcome(
                 401,
-                r#"{"error":{"code":"invalid_credentials","message":"invalid email or password"}}"#
+                r#"{"error":{"code":"invalid_credentials","message":"invalid user name or password"}}"#
             ),
             LoginOutcome::BadCredentials
         );
@@ -2629,7 +2633,7 @@ mod tests {
                 owner: Some("a***@example.com".to_owned())
             }
         );
-        // No readable masked email in the message: the window names no account.
+        // No readable masked name in the message: the window names no account.
         assert_eq!(
             login_outcome(
                 409,
@@ -2663,31 +2667,25 @@ mod tests {
     }
 
     #[test]
-    fn masked_owner_reads_only_a_masked_email() {
+    fn masked_owner_reads_only_a_masked_name() {
         assert_eq!(
-            masked_owner("device is already bound to another account (a***@example.com)")
-                .as_deref(),
-            Some("a***@example.com")
+            masked_owner("device is already bound to another account (a***)").as_deref(),
+            Some("a***")
         );
-        // Two addresses, an empty pair, none at all, an overlong one, and a
-        // string without the mask are all "no readable account".
-        assert_eq!(
-            masked_owner("bound (a***@example.com, b***@example.com)"),
-            None
-        );
+        // Two names, an empty pair, none at all, an overlong one, one with a
+        // space and one without the mask: no readable account.
+        assert_eq!(masked_owner("bound (a***, b***)"), None);
         assert_eq!(masked_owner("bound ()"), None);
         assert_eq!(masked_owner("bound to another account"), None);
-        assert_eq!(
-            masked_owner(&format!("({}***@example.com)", "x".repeat(300))),
-            None
-        );
-        assert_eq!(masked_owner("bound (someone@example.com)"), None);
+        assert_eq!(masked_owner(&format!("({}***)", "x".repeat(300))), None);
+        assert_eq!(masked_owner("bound (a*** extra)"), None);
+        assert_eq!(masked_owner("bound (someone)"), None);
     }
 
     #[test]
     fn login_reply_parses_and_fails_closed() {
         let ok = parse_login_reply(
-            r#"{"token":"ab","expiresAt":"2030-01-01T00:00:00.000Z","account":{"userId":"u1","email":"someone@example.com","displayName":"Someone"}}"#,
+            r#"{"token":"ab","expiresAt":"2030-01-01T00:00:00.000Z","account":{"userId":"u1","userName":"someone","displayName":"Someone"}}"#,
         )
         .unwrap();
         assert_eq!(
@@ -2696,14 +2694,14 @@ mod tests {
                 "ab".to_owned(),
                 parse_iso_ms("2030-01-01T00:00:00.000Z").unwrap(),
                 AccountDto {
-                    email: "someone@example.com".to_owned(),
+                    user_name: "someone".to_owned(),
                     display_name: "Someone".to_owned(),
                 }
             )
         );
         assert!(
             parse_login_reply(
-                r#"{"expiresAt":"2030-01-01T00:00:00.000Z","account":{"email":"e@x.com"}}"#
+                r#"{"expiresAt":"2030-01-01T00:00:00.000Z","account":{"userName":"someone"}}"#
             )
             .is_err(),
             "no token"
@@ -2717,11 +2715,11 @@ mod tests {
                 r#"{"token":"ab","expiresAt":"2030-01-01T00:00:00.000Z","account":{}}"#
             )
             .is_err(),
-            "no account email"
+            "no account user name"
         );
         assert!(
             parse_login_reply(
-                r#"{"token":"ab","expiresAt":"yesterday","account":{"email":"e@x.com"}}"#
+                r#"{"token":"ab","expiresAt":"yesterday","account":{"userName":"someone"}}"#
             )
             .is_err(),
             "no ISO expiry"
@@ -2732,7 +2730,7 @@ mod tests {
     #[test]
     fn signup_outcome_classifies_the_trackers_answers() {
         assert_eq!(
-            signup_outcome(409, r#"{"error":{"code":"email_taken"}}"#),
+            signup_outcome(409, r#"{"error":{"code":"name_taken"}}"#),
             SignupOutcome::Taken
         );
         assert_eq!(
@@ -2793,15 +2791,17 @@ mod tests {
 
     #[test]
     fn sign_in_fields_are_checked_before_any_request() {
-        assert_eq!(
-            check_email("  Someone@Example.COM ").unwrap(),
-            "someone@example.com"
-        );
-        assert!(check_email("no-at-sign").is_err());
-        assert!(check_email("a@b@c").is_err());
-        assert!(check_email("@example.com").is_err());
-        assert!(check_email(&format!("{}@example.com", "a".repeat(254))).is_err());
-        assert!(check_email("ünïcode@example.com").is_err());
+        assert_eq!(check_user_name("  Someone ").unwrap(), "someone");
+        assert_eq!(check_user_name("IGOR_2.x-1").unwrap(), "igor_2.x-1");
+        // An address, a space, a too-short or too-long name, one that starts
+        // or ends with a dot or dash, and non-ASCII letters are refused here.
+        assert!(check_user_name("no@sign").is_err());
+        assert!(check_user_name("two words").is_err());
+        assert!(check_user_name("ab").is_err());
+        assert!(check_user_name(&"x".repeat(33)).is_err());
+        assert!(check_user_name(".starts-with-dot").is_err());
+        assert!(check_user_name("ends-with-dash-").is_err());
+        assert!(check_user_name("ünïcode").is_err());
         assert_eq!(check_password("x", 1), Ok(()));
         assert_eq!(check_password("", 1), Err("Enter the password.".to_owned()));
         assert_eq!(
@@ -2831,12 +2831,21 @@ mod tests {
         assert_eq!(doc.account, None);
         assert_eq!(doc.expires_at_ms, 5);
         let with_account: SessionDoc = serde_json::from_str(
-            r#"{"v":1,"token":"abc","expires_at_ms":5,"account":{"email":"e@x.com","display_name":"E"}}"#,
+            r#"{"v":1,"token":"abc","expires_at_ms":5,"account":{"user_name":"someone","display_name":"E"}}"#,
         )
         .unwrap();
         assert_eq!(
-            with_account.account.map(|account| account.email),
-            Some("e@x.com".to_owned())
+            with_account.account.map(|account| account.user_name),
+            Some("someone".to_owned())
+        );
+        // A document saved by the email build of the same day (never
+        // released) does not read back: the session is treated as missing
+        // and the machine signs in again with its user name.
+        assert!(
+            serde_json::from_str::<SessionDoc>(
+                r#"{"v":1,"token":"abc","expires_at_ms":5,"account":{"email":"someone","display_name":"E"}}"#
+            )
+            .is_err()
         );
     }
 
@@ -2857,7 +2866,7 @@ mod tests {
             installation_id: "i".to_owned(),
             session_expires_at_ms: 1,
             account: Some(AccountDto {
-                email: "e@x.com".to_owned(),
+                user_name: "someone".to_owned(),
                 display_name: "E".to_owned(),
             }),
         })
@@ -2865,7 +2874,7 @@ mod tests {
         assert_eq!(joined["status"], "joined");
         assert_eq!(
             joined["account"],
-            json!({ "email": "e@x.com", "display_name": "E" })
+            json!({ "user_name": "someone", "display_name": "E" })
         );
     }
 
@@ -2883,7 +2892,7 @@ mod tests {
         std::thread::spawn(move || {
             let created = http_response(
                 "201 Created",
-                r#"{"userId":"u1","email":"someone@example.com","displayName":"Test User","signedIn":true}"#,
+                r#"{"userId":"u1","userName":"someone","displayName":"Test User","signedIn":true}"#,
             );
             let start = http_response(
                 "200 OK",
@@ -2895,7 +2904,7 @@ mod tests {
             );
             let signed_in = http_response(
                 "200 OK",
-                r#"{"token":"77aa11223344556677889900aabbccddeeff00112233445566778899aabbccdd","expiresAt":"2030-01-01T00:00:00.000Z","account":{"userId":"u1","email":"someone@example.com","displayName":"Test User"}}"#,
+                r#"{"token":"77aa11223344556677889900aabbccddeeff00112233445566778899aabbccdd","expiresAt":"2030-01-01T00:00:00.000Z","account":{"userId":"u1","userName":"someone","displayName":"Test User"}}"#,
             );
             let beat = http_response(
                 "200 OK",
@@ -2931,31 +2940,21 @@ mod tests {
         let client = TrackerClient::new();
 
         assert_eq!(
-            client.device_signup("someone@example.com", "correct-horse-battery", "Test User"),
+            client.device_signup("someone", "correct-horse-battery", "Test User"),
             SignupOutcome::Created
         );
         client.device_start(&identity).unwrap();
         assert_eq!(
-            client.device_login(
-                &identity,
-                "someone@example.com",
-                "correct-horse-battery",
-                false
-            ),
+            client.device_login(&identity, "someone", "correct-horse-battery", false),
             LoginOutcome::AlreadyBound {
                 owner: Some("a***@example.com".to_owned())
             }
         );
         let account = AccountDto {
-            email: "someone@example.com".to_owned(),
+            user_name: "someone".to_owned(),
             display_name: "Test User".to_owned(),
         };
-        let token = match client.device_login(
-            &identity,
-            "someone@example.com",
-            "correct-horse-battery",
-            true,
-        ) {
+        let token = match client.device_login(&identity, "someone", "correct-horse-battery", true) {
             LoginOutcome::SignedIn {
                 token,
                 expires_at_ms,
@@ -3055,7 +3054,7 @@ mod tests {
         assert_eq!(
             requests[0].body,
             canonical_json(&json!({
-                "email": "someone@example.com",
+                "userName": "someone",
                 "password": "correct-horse-battery",
                 "displayName": "Test User",
             }))
@@ -3063,11 +3062,11 @@ mod tests {
         );
         assert_eq!(
             requests[2].body,
-            r#"{"email":"someone@example.com","password":"correct-horse-battery"}"#
+            r#"{"password":"correct-horse-battery","userName":"someone"}"#
         );
         assert_eq!(
             requests[3].body,
-            r#"{"email":"someone@example.com","move":true,"password":"correct-horse-battery"}"#
+            r#"{"move":true,"password":"correct-horse-battery","userName":"someone"}"#
         );
         assert_eq!(requests[8].body, "{}");
         for request in requests.iter() {
@@ -3812,12 +3811,12 @@ mod tests {
 
         // -- the website account ------------------------------------------
         let tag = now_ms();
-        let email = format!("p2smoke-{tag}@example.com");
+        let user_name = format!("p2smoke-{tag}");
         let (status, _, set_cookie) = web(
             "POST",
             "/api/v1/account/signup",
             Some(&format!(
-                "{{\"email\":\"{email}\",\"password\":\"correct-horse-battery\",\"displayName\":\"P2 Smoke\"}}"
+                "{{\"userName\":\"{user_name}\",\"password\":\"correct-horse-battery\",\"displayName\":\"P2 Smoke\"}}"
             )),
             None,
         );
@@ -3849,8 +3848,8 @@ mod tests {
             .unwrap()
         {
             CompleteOutcome::ClaimPending { claimed_by } => {
-                // The masked claimer: first char + domain (maskEmail).
-                assert_eq!(claimed_by, "p***@example.com", "mask");
+                // The masked claimer: first char + *** (maskName).
+                assert_eq!(claimed_by, "p***", "mask");
             }
             other => panic!("A complete must be claim_pending, got {other:?}"),
         }

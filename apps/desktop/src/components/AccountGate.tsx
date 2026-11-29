@@ -1,6 +1,6 @@
 /** The account sign-in card (ADR-019): the whole window until the sign-in
  * succeeds — nothing else can be used before it. The user types the
- * account's email and password; the machine then joins the account by
+ * account's user name and password; the machine then joins the account by
  * itself, and the state event that follows opens the app (App unmounts
  * this card). "Create account" turns the same card into account creation.
  * When the computer is in ANOTHER account (`confirm_move`) the card names
@@ -24,11 +24,11 @@ export function AccountGate({
 }: {
   /** Current swarm state; null while it is not known yet. */
   state: SwarmState | null;
-  onSignIn: (email: string, password: string, moveOther?: boolean) => Promise<void>;
-  onSignUp: (email: string, password: string, displayName: string) => Promise<void>;
+  onSignIn: (userName: string, password: string, moveOther?: boolean) => Promise<void>;
+  onSignUp: (userName: string, password: string, displayName: string) => Promise<void>;
 }) {
   const [creating, setCreating] = useState(false);
-  const [email, setEmail] = useState("");
+  const [userName, setUserName] = useState("");
   const [password, setPassword] = useState("");
   const [name, setName] = useState("");
   /** The invalid-field message of the last submit. */
@@ -75,8 +75,8 @@ export function AccountGate({
     if (busy) return;
     void attempt(() =>
       creating
-        ? onSignUp(email.trim(), password, name.trim())
-        : onSignIn(email.trim(), password, false),
+        ? onSignUp(userName.trim(), password, name.trim())
+        : onSignIn(userName.trim(), password, false),
     );
   };
 
@@ -100,9 +100,9 @@ export function AccountGate({
               <button
                 type="button"
                 className="primary"
-                onClick={() => void attempt(() => onSignIn(email.trim(), password, true))}
+                onClick={() => void attempt(() => onSignIn(userName.trim(), password, true))}
               >
-                Move it to {email.trim()}
+                Move it to {userName.trim()}
               </button>
               <button
                 type="button"
@@ -133,11 +133,11 @@ export function AccountGate({
               </label>
             ) : null}
             <label>
-              Email
+              User name
               <input
-                type="email"
-                value={email}
-                onChange={edit(setEmail)}
+                type="text"
+                value={userName}
+                onChange={edit(setUserName)}
                 disabled={busy}
                 autoComplete="username"
                 spellCheck={false}

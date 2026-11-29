@@ -11,7 +11,7 @@ const joined: SwarmState = {
   status: "joined",
   installation_id: "9ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2",
   session_expires_at_ms: Date.now() + 12 * 60 * 60 * 1000,
-  account: { email: "someone@example.com", display_name: "Someone" },
+  account: { user_name: "someone", display_name: "Someone" },
 };
 
 /** Every state the Rust side can report. */
@@ -23,7 +23,7 @@ const everyState: SwarmState[] = [
   { status: "confirm_move", owner: "a***@example.com" },
   joined,
   { status: "needs_rejoin", reason: "removed on the website" },
-  { status: "failed", reason: "Wrong email or password." },
+  { status: "failed", reason: "Wrong user name or password." },
 ];
 
 describe("signInGate", () => {
@@ -77,8 +77,8 @@ describe("signInGate", () => {
 
 describe("signInProblem", () => {
   it("carries the backend's sentence for a failed attempt and for a session that ended", () => {
-    expect(signInProblem({ status: "failed", reason: "Wrong email or password." })).toBe(
-      "Wrong email or password.",
+    expect(signInProblem({ status: "failed", reason: "Wrong user name or password." })).toBe(
+      "Wrong user name or password.",
     );
     expect(signInProblem({ status: "needs_rejoin", reason: "removed on the website" })).toBe(
       "removed on the website",
@@ -118,7 +118,7 @@ describe("swarmStatusLine", () => {
   });
 
   it("names who is signed in", () => {
-    expect(swarmStatusLine(joined)).toBe("Signed in as someone@example.com");
+    expect(swarmStatusLine(joined)).toBe("Signed in as someone");
   });
 
   it("keeps the installation text for a pairing-code session (no account)", () => {

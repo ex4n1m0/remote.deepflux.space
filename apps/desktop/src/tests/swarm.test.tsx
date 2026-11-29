@@ -49,7 +49,7 @@ const joined: SwarmState = {
   status: "joined",
   installation_id: "9ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2",
   session_expires_at_ms: Date.now() + 12 * 60 * 60 * 1000,
-  account: { email: "someone@example.com", display_name: "Someone" },
+  account: { user_name: "someone", display_name: "Someone" },
 };
 
 afterEach(cleanup);
@@ -58,7 +58,7 @@ describe("SwarmSection (Config → Advanced)", () => {
   it("joined: the status line names the account, Sign out fires, no join verb", () => {
     const onSignOut = vi.fn();
     render(<SwarmSection state={joined} onSignOut={onSignOut} />);
-    expect(screen.getByText("Signed in as someone@example.com")).toBeTruthy();
+    expect(screen.getByText("Signed in as someone")).toBeTruthy();
     // The session renews itself, so no date is shown; Sign out says what it does.
     expect(screen.queryByText(/Session valid until/i)).toBeNull();
     expect(screen.getByRole("button", { name: "Sign out" }).getAttribute("title")).toContain(
@@ -162,31 +162,31 @@ describe("useSwarm", () => {
   it("signIn forwards to account_login — no move unless it is the answer", async () => {
     const { result } = renderHook(() => useSwarm());
     await act(async () => {
-      await result.current.signIn("someone@example.com", "secret");
+      await result.current.signIn("someone", "secret");
     });
-    expect(api.accountLogin).toHaveBeenCalledWith("someone@example.com", "secret", false);
+    expect(api.accountLogin).toHaveBeenCalledWith("someone", "secret", false);
     await act(async () => {
-      await result.current.signIn("someone@example.com", "secret", true);
+      await result.current.signIn("someone", "secret", true);
     });
-    expect(api.accountLogin).toHaveBeenLastCalledWith("someone@example.com", "secret", true);
+    expect(api.accountLogin).toHaveBeenLastCalledWith("someone", "secret", true);
     expect(api.accountSignup).not.toHaveBeenCalled();
   });
 
   it("signUp forwards to account_signup", async () => {
     const { result } = renderHook(() => useSwarm());
     await act(async () => {
-      await result.current.signUp("someone@example.com", "secret", "Someone");
+      await result.current.signUp("someone", "secret", "Someone");
     });
-    expect(api.accountSignup).toHaveBeenCalledWith("someone@example.com", "secret", "Someone");
+    expect(api.accountSignup).toHaveBeenCalledWith("someone", "secret", "Someone");
     expect(api.accountLogin).not.toHaveBeenCalled();
   });
 
   it("an invalid-field rejection reaches the caller (the sign-in card shows it)", async () => {
     vi.mocked(api.accountLogin).mockImplementationOnce(async () => {
-      throw "Enter the account's email address.";
+      throw "Enter a user name of 3 to 32 characters: letters, digits, . _ -";
     });
     const { result } = renderHook(() => useSwarm());
-    await expect(result.current.signIn("", "x")).rejects.toBe("Enter the account's email address.");
+    await expect(result.current.signIn("", "x")).rejects.toBe("Enter a user name of 3 to 32 characters: letters, digits, . _ -");
   });
 
   it("signOut forwards to account_logout and survives its rejection", async () => {
@@ -209,15 +209,15 @@ describe("the account commands on the Tauri bridge", () => {
     // camelCase (`move_other` → `moveOther`), so the keys are part of the
     // contract with the Rust side; the command bodies are Rust's.
     const { api: real } = await vi.importActual<typeof import("../ipc")>("../ipc");
-    await real.accountLogin("someone@example.com", "secret", true);
+    await real.accountLogin("someone", "secret", true);
     expect(invoke).toHaveBeenLastCalledWith("account_login", {
-      email: "someone@example.com",
+      userName: "someone",
       password: "secret",
       moveOther: true,
     });
-    await real.accountSignup("someone@example.com", "secret", "Someone");
+    await real.accountSignup("someone", "secret", "Someone");
     expect(invoke).toHaveBeenLastCalledWith("account_signup", {
-      email: "someone@example.com",
+      userName: "someone",
       password: "secret",
       displayName: "Someone",
     });
@@ -227,9 +227,9 @@ describe("the account commands on the Tauri bridge", () => {
 
   it("sign in without a move still states the answer (false, not absent)", async () => {
     const { api: real } = await vi.importActual<typeof import("../ipc")>("../ipc");
-    await real.accountLogin("someone@example.com", "secret", false);
+    await real.accountLogin("someone", "secret", false);
     expect(invoke).toHaveBeenLastCalledWith("account_login", {
-      email: "someone@example.com",
+      userName: "someone",
       password: "secret",
       moveOther: false,
     });

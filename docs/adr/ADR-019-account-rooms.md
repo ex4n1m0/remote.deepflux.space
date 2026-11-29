@@ -30,6 +30,10 @@ defines the group of machines, so imagine i have 10 computers, i could
 with one account have 2 words, and add 5 computers in one word and 5
 computers in another word".
 
+Later the same day, on what the login asks for (the first build used the
+account's email): "let's make it simple without email first, just user
+name and password, do it".
+
 ## Decision
 
 1. **One login.** User name and password, checked by the owner's own
@@ -56,13 +60,18 @@ computers in another word".
 ## Accepted with the summary (defaults, unless the owner changes them)
 
 - **Server:** the account system that already exists — the tracker's
-  accounts (ADR-013 P1: the website at modelswarm.deepflux.space; email +
-  password, server sessions, a machine list, presence), which also hosts
-  the OnlyHumans hub (ADR-013 P3). No new server. The login is the
-  account's **email** — the same one as the website — and its password.
-  (The signaling service's older `/api/account` surface from ADR-003 was
-  retired by ADR-009 and is not used. *Corrected 2026-11-29: this record
-  first named the signaling service and pointed at that retired surface.)*
+  accounts (ADR-013 P1: the website at modelswarm.deepflux.space; a user
+  name + password, server sessions, a machine list, presence), which also
+  hosts the OnlyHumans hub (ADR-013 P3). No new server. The login is the
+  account's **user name** and its password: 3 to 32 characters — letters,
+  digits, `.`, `_`, `-`, starting and ending with a letter or digit —
+  compared without regard to case. The website's account pages take the
+  same user name. (I had first built it on the account's email, the
+  website's old identifier; the owner changed that the same evening — see
+  "The owner's words".) (The signaling service's older `/api/account`
+  surface from ADR-003 was retired by ADR-009 and is not used. *Corrected
+  2026-11-29: this record first named the signaling service and pointed at
+  that retired surface.)*
 - **One person per account** for now; inviting others comes later.
 - **A direct message is private** between the human and that agent; the
   room does not show it.
@@ -131,16 +140,16 @@ section pointed at the retired signaling-service account.)*
 ## Step 1 — built 2026-11-29
 
 - **Sign-in.** The window shows a sign-in card and nothing else until it
-  succeeds. The user types the account's email and password; the app puts
-  them in a body signed by the device key (`/auth/device/login`), so one
-  request proves the account (the password) and the machine (the
+  succeeds. The user types the account's user name and password; the app
+  puts them in a body signed by the device key (`/auth/device/login`), so
+  one request proves the account (the password) and the machine (the
   signature). The tracker binds the installation to the account in that
-  request and answers with a session. Creating an account (email,
+  request and answers with a session. Creating an account (user name,
   password of 10+ characters, name) is the same card. The password is a
   command argument held on one thread's stack for that request — never
   stored, logged, or put in a state.
 - **A machine in another account.** The tracker refuses with the owner's
-  masked email; the window asks, and "Move" sends the confirmed answer.
+  masked user name; the window asks, and "Move" sends the confirmed answer.
 - **Signed in stays signed in.** The session lives 30 days and every
   accepted heartbeat moves that 30 days ahead. A machine that is online
   once a month never signs in again.
@@ -175,7 +184,7 @@ section pointed at the retired signaling-service account.)*
   from the sign-in runs out — every pairing of that machine is forgotten in
   one write. A sign-in makes them again. A bare 401/404 from something that
   is not the tracker signs out but forgets nothing.
-- **The window.** A sign-in card (email, password, "Create account" turns
+- **The window.** A sign-in card (user name, password, "Create account" turns
   it into account creation; a computer that is in another account is
   offered a move) is the whole window until it succeeds. Config → Advanced
   shows who is signed in and signs out; the pairing-code join modal is

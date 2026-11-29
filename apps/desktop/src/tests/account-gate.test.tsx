@@ -119,7 +119,7 @@ const joined: SwarmState = {
   status: "joined",
   installation_id: "9ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2",
   session_expires_at_ms: Date.now() + 12 * 60 * 60 * 1000,
-  account: { email: "someone@example.com", display_name: "Someone" },
+  account: { user_name: "someone", display_name: "Someone" },
 };
 const otherAccount: SwarmState = { status: "confirm_move", owner: "a***@example.com" };
 
@@ -153,18 +153,18 @@ describe("AccountGate (the card on its own)", () => {
     view: render(<AccountGate state={state} onSignIn={v.onSignIn} onSignUp={v.onSignUp} />),
   });
 
-  it("signed out: the brand, a Sign in heading, email + password, one primary verb, the create switch", () => {
+  it("signed out: the brand, a Sign in heading, user name + password, one primary verb, the create switch", () => {
     card(notJoined);
     expect(screen.getByRole("heading", { name: "DeepFlux" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Sign in" })).toBeTruthy();
-    const email = screen.getByLabelText("Email");
+    const userName = screen.getByLabelText("User name");
     const password = screen.getByLabelText("Password");
-    expect(email).toHaveProperty("type", "email");
-    expect(autocomplete("Email")).toBe("username");
+    expect(userName).toHaveProperty("type", "text");
+    expect(autocomplete("User name")).toBe("username");
     expect(password).toHaveProperty("type", "password");
     expect(autocomplete("Password")).toBe("current-password");
-    // The email field has focus as soon as the card shows.
-    expect(document.activeElement).toBe(email);
+    // The user name field has focus as soon as the card shows.
+    expect(document.activeElement).toBe(userName);
     expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Create account" })).toBeTruthy();
     expect(screen.queryByLabelText("Name")).toBeNull();
@@ -173,20 +173,20 @@ describe("AccountGate (the card on its own)", () => {
     expect(document.querySelectorAll(".gate-card p")).toHaveLength(0);
   });
 
-  it("typing + Sign in submits the email and the password (no move)", async () => {
+  it("typing + Sign in submits the user name and the password (no move)", async () => {
     const { onSignIn, onSignUp } = card(notJoined);
-    type("Email", "someone@example.com");
+    type("User name", "someone");
     type("Password", "secret");
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() =>
-      expect(onSignIn).toHaveBeenCalledWith("someone@example.com", "secret", false),
+      expect(onSignIn).toHaveBeenCalledWith("someone", "secret", false),
     );
     expect(onSignUp).not.toHaveBeenCalled();
   });
 
   it("submitting the form from a field (the Enter path) signs in", async () => {
     const { onSignIn } = card(notJoined);
-    type("Email", "  someone@example.com ");
+    type("User name", "  someone ");
     type("Password", "secret");
     // A real form with a submit button: Enter in a field submits it.
     const button = screen.getByRole("button", { name: "Sign in" }) as HTMLButtonElement;
@@ -195,21 +195,21 @@ describe("AccountGate (the card on its own)", () => {
     expect(form).not.toBeNull();
     fireEvent.submit(form!);
     await waitFor(() =>
-      // The email is trimmed; the password is not touched.
-      expect(onSignIn).toHaveBeenCalledWith("someone@example.com", "secret", false),
+      // The user name is trimmed; the password is not touched.
+      expect(onSignIn).toHaveBeenCalledWith("someone", "secret", false),
     );
   });
 
   it("Create account switches the card to creation mode, and its verb signs up", async () => {
     const { onSignIn, onSignUp } = card(notJoined);
-    type("Email", "someone@example.com");
+    type("User name", "someone");
     type("Password", "secret-secret");
     fireEvent.click(screen.getByRole("button", { name: "Create account" }));
     expect(screen.getByRole("heading", { name: "Create account" })).toBeTruthy();
     expect(screen.getByLabelText("Name")).toBeTruthy();
-    // The typed email and password carry over; a new account gets the
+    // The typed user name and password carry over; a new account gets the
     // browser's "new password" hint.
-    expect(value("Email")).toBe("someone@example.com");
+    expect(value("User name")).toBe("someone");
     expect(value("Password")).toBe("secret-secret");
     expect(autocomplete("Password")).toBe("new-password");
     expect(screen.getByRole("button", { name: "Create account and sign in" })).toBeTruthy();
@@ -218,7 +218,7 @@ describe("AccountGate (the card on its own)", () => {
     type("Name", " Someone ");
     fireEvent.click(screen.getByRole("button", { name: "Create account and sign in" }));
     await waitFor(() =>
-      expect(onSignUp).toHaveBeenCalledWith("someone@example.com", "secret-secret", "Someone"),
+      expect(onSignUp).toHaveBeenCalledWith("someone", "secret-secret", "Someone"),
     );
     expect(onSignIn).not.toHaveBeenCalled();
   });
@@ -233,9 +233,9 @@ describe("AccountGate (the card on its own)", () => {
     expect(screen.getByRole("button", { name: "Create account" })).toBeTruthy();
   });
 
-  it("confirm_move: names the other account, and Move it to <email> signs in with the move answer", async () => {
+  it("confirm_move: names the other account, and Move it to <user name> signs in with the move answer", async () => {
     const { onSignIn, view, onSignUp } = card(notJoined);
-    type("Email", "someone@example.com");
+    type("User name", "someone");
     type("Password", "secret");
     view.rerender(<AccountGate state={otherAccount} onSignIn={onSignIn} onSignUp={onSignUp} />);
     expect(
@@ -244,22 +244,22 @@ describe("AccountGate (the card on its own)", () => {
     // The form is away while the prompt is up; the verb names the target.
     expect(screen.queryByLabelText("Password")).toBeNull();
     expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Move it to someone@example.com" }));
+    fireEvent.click(screen.getByRole("button", { name: "Move it to someone" }));
     await waitFor(() =>
-      expect(onSignIn).toHaveBeenCalledWith("someone@example.com", "secret", true),
+      expect(onSignIn).toHaveBeenCalledWith("someone", "secret", true),
     );
   });
 
   it("confirm_move: Cancel returns to the form with the password cleared and nothing sent", () => {
     const { onSignIn, view, onSignUp } = card(notJoined);
-    type("Email", "someone@example.com");
+    type("User name", "someone");
     type("Password", "secret");
     view.rerender(<AccountGate state={otherAccount} onSignIn={onSignIn} onSignUp={onSignUp} />);
     // A stray Enter lands on Cancel, never on the move.
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.getByRole("heading", { name: "Sign in" })).toBeTruthy();
-    expect(value("Email")).toBe("someone@example.com");
+    expect(value("User name")).toBe("someone");
     expect(value("Password")).toBe("");
     expect(screen.queryByRole("button", { name: /Move it to/ })).toBeNull();
     expect(onSignIn).not.toHaveBeenCalled();
@@ -267,7 +267,7 @@ describe("AccountGate (the card on its own)", () => {
 
   it("a cancelled prompt returns when the tracker asks again", () => {
     const { onSignIn, view, onSignUp } = card(notJoined);
-    type("Email", "someone@example.com");
+    type("User name", "someone");
     type("Password", "secret");
     view.rerender(<AccountGate state={otherAccount} onSignIn={onSignIn} onSignUp={onSignUp} />);
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -277,12 +277,12 @@ describe("AccountGate (the card on its own)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     view.rerender(<AccountGate state={{ status: "signing_in" }} onSignIn={onSignIn} onSignUp={onSignUp} />);
     view.rerender(<AccountGate state={otherAccount} onSignIn={onSignIn} onSignUp={onSignUp} />);
-    expect(screen.getByRole("button", { name: "Move it to someone@example.com" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Move it to someone" })).toBeTruthy();
   });
 
   it("a failed attempt shows its reason as the error line", () => {
-    card({ status: "failed", reason: "Wrong email or password." });
-    expect(screen.getByRole("alert").textContent).toBe("Wrong email or password.");
+    card({ status: "failed", reason: "Wrong user name or password." });
+    expect(screen.getByRole("alert").textContent).toBe("Wrong user name or password.");
     expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
   });
 
@@ -295,14 +295,14 @@ describe("AccountGate (the card on its own)", () => {
 
   it("an invalid-field rejection lands in the same error line and clears on the next edit", async () => {
     const onSignIn = vi.fn(async () => {
-      throw "Enter the account's email address.";
+      throw "Enter a user name of 3 to 32 characters: letters, digits, . _ -";
     });
     card(notJoined, { onSignIn, onSignUp: vi.fn(async () => {}) });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() =>
-      expect(screen.getByRole("alert").textContent).toBe("Enter the account's email address."),
+      expect(screen.getByRole("alert").textContent).toBe("Enter a user name of 3 to 32 characters: letters, digits, . _ -"),
     );
-    type("Email", "s");
+    type("User name", "s");
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
@@ -310,7 +310,7 @@ describe("AccountGate (the card on its own)", () => {
     card({ status: "signing_in" });
     const button = screen.getByRole("button", { name: "Signing in…" }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
-    expect(screen.getByLabelText("Email")).toHaveProperty("disabled", true);
+    expect(screen.getByLabelText("User name")).toHaveProperty("disabled", true);
     expect(screen.getByLabelText("Password")).toHaveProperty("disabled", true);
     expect(screen.queryByRole("alert")).toBeNull();
   });
@@ -320,7 +320,7 @@ describe("AccountGate (the card on its own)", () => {
     expect(screen.getByRole("status").textContent).toBe("Checking…");
     expect(screen.getByRole("heading", { name: "DeepFlux" })).toBeTruthy();
     expect(screen.queryByRole("button")).toBeNull();
-    expect(screen.queryByLabelText("Email")).toBeNull();
+    expect(screen.queryByLabelText("User name")).toBeNull();
   });
 });
 
@@ -350,27 +350,27 @@ describe("App behind the gate", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("typing + submit reaches api.accountLogin(email, password, false)", async () => {
+  it("typing + submit reaches api.accountLogin(userName, password, false)", async () => {
     await signedOutApp();
-    type("Email", "someone@example.com");
+    type("User name", "someone");
     type("Password", "secret");
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() =>
-      expect(api.accountLogin).toHaveBeenCalledWith("someone@example.com", "secret", false),
+      expect(api.accountLogin).toHaveBeenCalledWith("someone", "secret", false),
     );
     expect(api.accountSignup).not.toHaveBeenCalled();
   });
 
-  it("the create-account path reaches api.accountSignup(email, password, name)", async () => {
+  it("the create-account path reaches api.accountSignup(userName, password, name)", async () => {
     await signedOutApp();
     fireEvent.click(screen.getByRole("button", { name: "Create account" }));
     type("Name", "Someone");
-    type("Email", "someone@example.com");
+    type("User name", "someone");
     type("Password", "secret-secret");
     fireEvent.click(screen.getByRole("button", { name: "Create account and sign in" }));
     await waitFor(() =>
       expect(api.accountSignup).toHaveBeenCalledWith(
-        "someone@example.com",
+        "someone",
         "secret-secret",
         "Someone",
       ),
@@ -381,7 +381,7 @@ describe("App behind the gate", () => {
   it("confirm_move over the state event: the owner shows, Move signs in with the move answer", async () => {
     await signedOutApp();
     await listenerArmed();
-    type("Email", "someone@example.com");
+    type("User name", "someone");
     type("Password", "secret");
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() => expect(api.accountLogin).toHaveBeenCalledTimes(1));
@@ -392,15 +392,15 @@ describe("App behind the gate", () => {
     pushState(otherAccount);
     expect(screen.getByText("a***@example.com")).toBeTruthy();
     expect(rail()).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Move it to someone@example.com" }));
-    expect(api.accountLogin).toHaveBeenLastCalledWith("someone@example.com", "secret", true);
+    fireEvent.click(screen.getByRole("button", { name: "Move it to someone" }));
+    expect(api.accountLogin).toHaveBeenLastCalledWith("someone", "secret", true);
   });
 
   it("a failed attempt shows its reason on the card — there is no app banner any more", async () => {
     await signedOutApp();
     await listenerArmed();
-    pushState({ status: "failed", reason: "Wrong email or password." });
-    expect(screen.getByRole("alert").textContent).toBe("Wrong email or password.");
+    pushState({ status: "failed", reason: "Wrong user name or password." });
+    expect(screen.getByRole("alert").textContent).toBe("Wrong user name or password.");
     expect(screen.queryByText("Couldn't link this machine to its account")).toBeNull();
     expect(rail()).toBeNull();
   });
@@ -450,7 +450,7 @@ describe("App behind the gate", () => {
     await listenerArmed();
     fireEvent.click(screen.getByRole("button", { name: "Config" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Advanced…" }));
-    expect(screen.getByText("Signed in as someone@example.com")).toBeTruthy();
+    expect(screen.getByText("Signed in as someone")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
     expect(api.accountLogout).toHaveBeenCalledTimes(1);
     // Rust answers with the state event: the card replaces the app.

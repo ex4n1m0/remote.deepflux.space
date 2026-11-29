@@ -419,13 +419,13 @@ fn swarm_state_carries_metadata_only() {
             session_expires_at_ms: 2,
             account: None,
         },
-        // ADR-019: signed in — the account's email and display name are
+        // ADR-019: signed in — the account's user name and display name are
         // metadata; the password never has a field to appear in.
         SwarmState::Joined {
             installation_id: "9ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2".into(),
             session_expires_at_ms: 3,
             account: Some(AccountDto {
-                email: "someone@example.com".into(),
+                user_name: "someone".into(),
                 display_name: "Someone".into(),
             }),
         },

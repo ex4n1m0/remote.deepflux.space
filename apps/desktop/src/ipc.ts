@@ -199,10 +199,10 @@ export const api = {
   // here means an invalid field. The password crosses as a command
   // argument and goes no further on this side: never stored, logged, or
   // kept in state. logout leaves the account (state becomes not_joined).
-  accountLogin: (email: string, password: string, moveOther: boolean): Promise<void> =>
-    invoke("account_login", { email, password, moveOther }),
-  accountSignup: (email: string, password: string, displayName: string): Promise<void> =>
-    invoke("account_signup", { email, password, displayName }),
+  accountLogin: (userName: string, password: string, moveOther: boolean): Promise<void> =>
+    invoke("account_login", { userName, password, moveOther }),
+  accountSignup: (userName: string, password: string, displayName: string): Promise<void> =>
+    invoke("account_signup", { userName, password, displayName }),
   accountLogout: (): Promise<void> => invoke("account_logout"),
 
   // Human chat (ADR-013 D4/P3): humans-only E2E word rooms over the pinned

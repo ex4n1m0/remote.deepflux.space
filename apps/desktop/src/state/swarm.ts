@@ -64,7 +64,7 @@ export function swarmStatusLine(state: SwarmState | null): string {
       return `This machine is in the account ${state.owner}.`;
     case "joined":
       return state.account
-        ? `Signed in as ${state.account.email}`
+        ? `Signed in as ${state.account.user_name}`
         : `Linked to an account as ${state.installation_id.slice(0, 8)}…`;
     case "needs_rejoin":
       return state.reason;

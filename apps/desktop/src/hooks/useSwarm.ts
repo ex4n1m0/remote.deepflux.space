@@ -15,9 +15,9 @@ export interface SwarmBinding {
    * arrives as a state event (joined / failed / confirm_move). A rejection
    * here means an invalid field — the sign-in card shows the message.
    * `moveOther` is the user's confirmed answer to a `confirm_move` state. */
-  signIn: (email: string, password: string, moveOther?: boolean) => Promise<void>;
+  signIn: (userName: string, password: string, moveOther?: boolean) => Promise<void>;
   /** Create the account, then sign in to it. Rejects on an invalid field. */
-  signUp: (email: string, password: string, displayName: string) => Promise<void>;
+  signUp: (userName: string, password: string, displayName: string) => Promise<void>;
   /** Sign out: this computer leaves its account (the next state is
    * not_joined). Rejections are swallowed — the state event decides. */
   signOut: () => void;
@@ -56,8 +56,8 @@ export function useSwarm(): SwarmBinding {
 
   return {
     state: ui.state,
-    signIn: (email, password, moveOther = false) => api.accountLogin(email, password, moveOther),
-    signUp: (email, password, displayName) => api.accountSignup(email, password, displayName),
+    signIn: (userName, password, moveOther = false) => api.accountLogin(userName, password, moveOther),
+    signUp: (userName, password, displayName) => api.accountSignup(userName, password, displayName),
     signOut: () => run(api.accountLogout),
   };
 }
