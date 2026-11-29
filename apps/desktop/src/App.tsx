@@ -18,14 +18,18 @@
  * P2 (ADR-013): the discovery source is the ACCOUNT directory — the
  * website account's machines (account-proof connect, consent once per
  * installation). The sealed circle directory is retired from the rail;
- * sealed machine-chat and pairings stay. */
+ * sealed machine-chat and pairings stay.
+ *
+ * ADR-019: the window opens on the account sign-in card and nothing else
+ * until the sign-in succeeds (`AccountGate`) — the machine joins the
+ * account by itself. The pairing-code join modal is gone. */
 import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { useEngine } from "./hooks/useEngine";
 import { useAssistant } from "./hooks/useAssistant";
 import { useChat } from "./hooks/useChat";
 import { useAccountDirectory } from "./hooks/useAccountDirectory";
-import { useSwarm, useSwarmJoinModal } from "./hooks/useSwarm";
+import { useSwarm } from "./hooks/useSwarm";
 import { useHumanRooms } from "./hooks/useHumanRooms";
 import {
   MachinesRail,
@@ -38,18 +42,19 @@ import { HumanRoomJoinModal } from "./components/HumanRoomJoinModal";
 import { ConsentDialog, TrustedConnectCard } from "./components/ConsentDialog";
 import { MenuBar } from "./components/MenuBar";
 import { ConfigDialog, type ConfigSection } from "./components/ConfigDialog";
-import { SwarmJoinModal } from "./components/SwarmJoinModal";
+import { AccountGate } from "./components/AccountGate";
 import { AssistantPanel } from "./components/AssistantPanel";
 import { AgentChat } from "./components/AgentChat";
 import { Conversation } from "./components/Conversation";
 import { SessionCard } from "./components/ControllerPanel";
 import { DiagnosticsOverlay } from "./components/DiagnosticsOverlay";
-import { ErrorBanner } from "./components/Common";
+import { CopyButton, ErrorBanner } from "./components/Common";
+import { Icon } from "./components/Icon";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { useUpdate } from "./hooks/useUpdate";
 import { api, normalizeCode } from "./ipc";
 import { controllerView, disconnectCopy, engineErrorCopy, hostView } from "./state/mapping";
-import { swarmChipText, swarmJoinable } from "./state/swarm";
+import { signInGate } from "./state/swarm";
 import mark from "./assets/mark.png";
 
 export default function App() {
@@ -62,13 +67,10 @@ export default function App() {
   // ADR-008 update flow: banner states + the user verbs. Declared with
   // the other hooks (never conditional); jsdom keeps state null.
   const update = useUpdate();
-  // ADR-013 swarm enrollment: membership state + join/cancel/leave. The
-  // join modal's open/close wiring lives in `useSwarmJoinModal` (closes
-  // on the join resolving, on any failed state — with or without ever
-  // entering "joining" — and on an invoke-level rejection).
+  // ADR-019: account membership state + the sign-in / sign-out verbs. The
+  // state decides what the window shows — signed out, the sign-in card
+  // replaces the app (the gate at the bottom of this component).
   const swarm = useSwarm();
-  const swarmJoin = useSwarmJoinModal(swarm);
-  const [dismissedSwarmError, setDismissedSwarmError] = useState<string | null>(null);
   // ADR-013 D4/P3 human chat: the humans-only E2E room surface (a separate
   // user surface from the machine list — no agent tool reads/posts rooms).
   const humanRooms = useHumanRooms();
@@ -168,15 +170,6 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [update.state?.status]);
 
-  const openSwarmJoin = () => {
-    setConfigSection(null); // the join modal replaces the Config dialog
-    swarmJoin.openJoin();
-  };
-  const swarmError =
-    swarm.state?.status === "failed" && swarm.state.reason !== dismissedSwarmError
-      ? swarm.state.reason
-      : null;
-
   // Machine list + selection. This machine's own account row never
   // becomes a connectable contact — the pinned "This machine" card
   // already represents self. One row per machine: the merge is keyed by
@@ -261,6 +254,26 @@ export default function App() {
     }
   };
 
+  // ADR-019 gate: nothing can be used before the sign-in. Signed out, the
+  // sign-in card replaces the app; while the state is unknown under the
+  // bridge the card says "Checking…". The hooks above stay mounted, so
+  // their mirrors are current when the app opens.
+  const bridgePresent = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  const gate = signInGate(swarm.state, bridgePresent);
+  // The gate replaces the whole app: overlays that were open when it closed
+  // must not come back with the next sign-in.
+  useEffect(() => {
+    if (gate === "open") return;
+    setConfigSection(null);
+    setAboutOpen(false);
+    setHumanJoinOpen(false);
+    setHumanRoomOpen(false);
+    setShowDiag(false);
+  }, [gate]);
+  if (gate !== "open") {
+    return <AccountGate state={swarm.state} onSignIn={swarm.signIn} onSignUp={swarm.signUp} />;
+  }
+
   return (
     <div className="app agent-first">
       <header className="app-head">
@@ -300,18 +313,6 @@ export default function App() {
           onDismiss={() => uiDispatch({ type: "clear-error" })}
         />
       ) : null}
-      {swarmError ? (
-        <ErrorBanner
-          title="Couldn't join the swarm"
-          message={swarmError}
-          hint={null}
-          onDismiss={() =>
-            setDismissedSwarmError(
-              swarm.state?.status === "failed" ? swarm.state.reason : null,
-            )
-          }
-        />
-      ) : null}
       {ui.lastInfo ? <p className="info-line">{ui.lastInfo}</p> : null}
 
 
@@ -339,9 +340,6 @@ export default function App() {
           thisName={engine.identity?.device_name ?? null}
           hostState={ui.hostState}
           sharing={sharing}
-          swarmChip={swarmChipText(swarm.state)}
-          swarmJoinable={swarmJoinable(swarm.state)}
-          onJoinSwarm={openSwarmJoin}
           humanRoom={humanRooms.state}
           humanRoomActive={humanRoomOpen}
           onJoinHumanRoom={() => setHumanJoinOpen(true)}
@@ -389,6 +387,7 @@ export default function App() {
                 "fit"
               }
               viewerCreated={ui.viewer.created}
+              viewerFailed={ui.viewerFailed}
               agentSession={ui.viewerSuppressed}
               agentOrigin={ui.sessionAgent}
               onCancel={() => engine.run(() => api.cancelConnect())}
@@ -419,17 +418,15 @@ export default function App() {
             <div className="machine-head">
               <div className="machine-title">
                 <h2>{selected.name}</h2>
-                <p className="muted">
+                <p className="muted machine-meta">
                   <span
                     className={`dot ${selected.online === true ? "on" : selected.online === false ? "off" : "unknown"}`}
                     aria-hidden="true"
-                  />{" "}
-                  {selected.online === true
-                    ? "online"
-                    : selected.online === false
-                      ? "offline"
-                      : "presence unknown"}{" "}
-                  · code <code className="code">{selected.code}</code>
+                  />
+                  {selected.online === true || selected.online === false ? (
+                    <span>{selected.online ? "online" : "offline"}</span>
+                  ) : null}
+                  <CopyButton value={selected.code} label="machine code" chip />
                 </p>
               </div>
               <div className="machine-actions">
@@ -440,6 +437,7 @@ export default function App() {
                     onClick={() => engine.run(() => api.viewerShow())}
                     title="Show the remote screen and control it — your mouse and keyboard go to it; closing the window keeps the chat session"
                   >
+                    <Icon name="monitor" />
                     Show screen
                   </button>
                 ) : (
@@ -453,6 +451,7 @@ export default function App() {
                         : "They'll be asked to allow it — once per machine"
                     }
                   >
+                    <Icon name="monitor" />
                     Control
                   </button>
                 )}
@@ -464,9 +463,10 @@ export default function App() {
                   title={
                     connectedToSelected
                       ? "This machine's assistant is already reachable — its chat box is below"
-                      : "Connect chat-only: give this machine's assistant instructions without opening the screen"
+                      : "Give this machine's assistant a task — no screen"
                   }
                 >
+                  <Icon name="bot" />
                   Agent
                 </button>
                 {/* Only paired machines have a stored row to forget — a
@@ -481,13 +481,7 @@ export default function App() {
             </div>
           ) : (
             <div className="machine-head">
-              <h2>Your machines</h2>
-              <p className="muted">
-                One list for messaging and remote control: enter a
-                machine's connection code on the left (or ask the
-                assistant), then press Control. The other machine allows it
-                once with "Always allow" and it stays in this list.
-              </p>
+              <h2>Pick a machine</h2>
             </div>
           )}
 
@@ -531,18 +525,8 @@ export default function App() {
           assistant={assistant}
           onRevokedTrusted={() => void refreshMachines()}
           swarm={swarm.state}
-          onJoinSwarm={openSwarmJoin}
-          onLeaveSwarm={() => swarm.leave()}
-          onRekeySwarm={swarm.rekey}
+          onSignOut={swarm.signOut}
           onClose={() => setConfigSection(null)}
-        />
-      ) : null}
-
-      {swarmJoin.open ? (
-        <SwarmJoinModal
-          state={swarm.state}
-          onCancel={swarmJoin.cancel}
-          onClaimAnswer={swarm.claimAnswer}
         />
       ) : null}
 

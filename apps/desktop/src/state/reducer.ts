@@ -40,6 +40,8 @@ export interface EngineUiState {
   quality: string;
   /** Agent session: engine says the viewer is suppressed (chat-only). */
   viewerSuppressed: boolean;
+  /** The remote-screen window could not be made on this computer; the session runs without the picture. */
+  viewerFailed: boolean;
   /** This controller session was initiated with the Agent verb. */
   sessionAgent: boolean;
   /** Host side: the connected controller asked us not to stream video. */
@@ -67,6 +69,7 @@ export function initialUiState(): EngineUiState {
     activeMonitor: null,
     quality: "balanced",
     viewerSuppressed: false,
+    viewerFailed: false,
     sessionAgent: false,
     streamingSuppressed: false,
     signalingOnline: true,
@@ -108,8 +111,15 @@ export function engineReducer(state: EngineUiState, action: UiAction): EngineUiS
         consent: null,
         sessionId: null,
         sessionPeer: null,
+        viewerFailed: false,
       };
     case "peer": {
+      // ADR-017: presence repeats "online" with every beacon round, so a
+      // panel that attached its listener late catches up — no new state
+      // when nothing changed.
+      if (state.peerOnline[action.event.device_id] === action.event.online) {
+        return state;
+      }
       const peerOnline = { ...state.peerOnline, [action.event.device_id]: action.event.online };
       return { ...state, peerOnline };
     }
@@ -120,7 +130,11 @@ export function engineReducer(state: EngineUiState, action: UiAction): EngineUiS
     case "diagnostics":
       return { ...state, diagnostics: action.snapshot };
     case "error":
-      return { ...state, lastError: action.event };
+      return {
+        ...state,
+        lastError: action.event,
+        viewerFailed: state.viewerFailed || action.event.code === "viewer_failed",
+      };
     case "info":
       return { ...state, lastInfo: action.message };
     case "poll": {

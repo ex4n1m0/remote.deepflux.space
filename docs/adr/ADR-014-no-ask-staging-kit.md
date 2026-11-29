@@ -146,3 +146,12 @@ or by hand), keyless and without the NSIS bundle, by the same
   failed-accept fallback, and the over-strong claims in the first draft of
   this record — are what the three "differs" bullets and boundary 3 above
   now state.
+
+## Addendum — the kit signs itself in for the live test (2026-11-29)
+
+For the live test of the account sign-in (ADR-019 step 1) a kit with
+`DEEPFLUX_TEST_ACCOUNT` and `DEEPFLUX_TEST_PASSWORD` in its environment
+signs itself in at start, because the test driver cannot type into the
+window's sign-in card. `DEEPFLUX_TEST_MOVE=1` confirms a move out of
+another account. Kit only (`cfg(deepflux_staging_kit)`): an ordinary
+build reads no such environment variable.

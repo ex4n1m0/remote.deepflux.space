@@ -850,9 +850,15 @@ function sealedEnvelope(from: string, extra: Record<string, unknown> = {}) {
   };
 }
 
-async function chatPut(base: string, from: string, to: string, env: object) {
+async function chatPut(
+  base: string,
+  from: string,
+  to: string,
+  env: object,
+  method: 'PUT' | 'POST' = 'PUT',
+) {
   const r = await fetch(`${base}/api/chat`, {
-    method: 'PUT',
+    method,
     headers: hdr(from),
     body: JSON.stringify({ to, envelope: env }),
     signal: AbortSignal.timeout(8000),
@@ -953,6 +959,32 @@ test('chat inbox: malformed v2 hints are rejected, never stored', async () => {
   // Nothing landed in the inbox.
   const drained = await chatDrain(CHAT_STANDALONE, CHAT_DEV_B);
   assert.equal((drained.json.envelopes as unknown[]).length, 0);
+});
+
+test('chat inbox: POST is taken for the send like PUT (released clients send POST)', async () => {
+  await register(STANDALONE, CHAT_DEV_A);
+  await register(STANDALONE, CHAT_DEV_B);
+  // 2026-11-28: every released app sent its out-of-session messages with
+  // POST against this PUT-only endpoint, and got the 405 each time — the
+  // app now sends PUT, and the service takes POST too so those clients
+  // work before they update.
+  const post = await chatPut(
+    CHAT_STANDALONE, CHAT_DEV_A, CHAT_DEV_B,
+    sealedEnvelope(CHAT_DEV_A, { agent: true, fleet_call_id: 'fleet-1' }),
+    'POST',
+  );
+  assert.equal(post.status, 200);
+  assert.equal(post.json.ok, true);
+  const drained = await chatDrain(CHAT_STANDALONE, CHAT_DEV_B);
+  assert.equal((drained.json.envelopes as unknown[]).length, 1);
+  // No other method is a send.
+  const patch = await fetch(`${CHAT_STANDALONE}/api/chat`, {
+    method: 'PATCH',
+    headers: hdr(CHAT_DEV_A),
+    body: JSON.stringify({ to: CHAT_DEV_B, envelope: sealedEnvelope(CHAT_DEV_A) }),
+    signal: AbortSignal.timeout(8000),
+  });
+  assert.equal(patch.status, 405);
 });
 
 test('no secrets or SDP material in service logs', async () => {

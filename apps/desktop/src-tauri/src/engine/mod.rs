@@ -322,29 +322,34 @@ impl ShotSlot {
         }
     }
 
-    /// Decode thread: consume one pending request and publish the result
-    /// (or a failure marker — the generation still bumps so a waiter
-    /// unblocks with the previous/absent shot).
+    /// Decode thread: consume one pending request and publish the result.
+    /// A failed capture empties the slot — a shot from an earlier request
+    /// is never handed out as this one's.
     pub fn publish(&self, result: Result<ShotMeta, String>) {
         let mut slot = self.slot.lock().expect("shot slot");
-        if let Ok(meta) = result {
-            *slot = Some(meta);
-        }
+        *slot = result.ok();
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.cond.notify_all();
     }
 
-    /// Caller: request one fresh shot and wait ≤ `timeout`.
+    /// Caller: request one fresh shot and wait ≤ `timeout`. `None` when no
+    /// shot was published for this request in time — never an earlier
+    /// request's. Until 2026-11-29 a timeout or a failed capture handed back
+    /// the previous picture as fresh: against a machine that shares without
+    /// video, that was the last machine's screen, and a click used its
+    /// coordinates on the new one.
     pub fn capture(&self, timeout: Duration) -> Option<ShotMeta> {
-        self.pending.store(true, Ordering::Release);
         let start = self.generation.load(Ordering::Acquire);
-        let slot = self.slot.lock().expect("shot slot");
+        self.pending.store(true, Ordering::Release);
         let (slot, _) = self
             .cond
-            .wait_timeout_while(slot, timeout, |_| {
+            .wait_timeout_while(self.slot.lock().expect("shot slot"), timeout, |_| {
                 self.generation.load(Ordering::Acquire) == start
             })
             .expect("shot condvar");
+        if self.generation.load(Ordering::Acquire) == start {
+            return None;
+        }
         slot.clone()
     }
 
@@ -378,6 +383,14 @@ pub enum EngineEvent {
     },
     ConsentRequested {
         controller_device_id: String,
+        /// The requester spelled its id exactly as ids are minted (lower-case
+        /// hex, unpadded). Ids are always minted lower-case and every
+        /// connect path normalizes what a person types, so another spelling
+        /// is not an honest machine: the app layer refuses it without a
+        /// prompt (2026-11-29, security review — the signaling service
+        /// takes a code in any case, so an alias could otherwise speak as
+        /// a trusted machine's id).
+        canonical_id: bool,
         session_id: String,
         /// ADR-004: the controller advertised `FeatureFlags::AI_SESSION`.
         ai_session: bool,
@@ -412,6 +425,10 @@ pub enum EngineEvent {
         /// ADR-009: the peer's display name learned from the wire
         /// (controller side: `accept.host_name`; host side: `None`).
         peer_name: Option<String>,
+        /// This machine is the controller of the session (it connected
+        /// out). Said by the node, which raised the transition — the app
+        /// layer offers pairing from the controller side only.
+        we_are_controller: bool,
     },
     SessionEnded {
         cause: String,
@@ -430,6 +447,11 @@ pub enum EngineEvent {
     },
     PeerCaps {
         monitors: Vec<crate::ipc::MonitorDto>,
+        /// The other machine sends a picture. False when it shares without
+        /// video (no encoder of its own starts): the session works, but no
+        /// frame will ever be decoded — the screenshot tools say so instead
+        /// of "no live session".
+        video: bool,
     },
     Diagnostics {
         snapshot: DiagSnapshot,
@@ -1099,6 +1121,10 @@ struct Engine {
     finished_ctrl_counters: Vec<Arc<controller::ControllerPipeCounters>>,
     transport_owner: MachineKind,
     host_started: bool,
+    /// The host is shared with no picture: no video encoder on this
+    /// machine would start (`cmd_host_start`). Nothing is captured or
+    /// encoded; control, chat, the assistant and pairing all work.
+    host_without_video: bool,
     controller_started: bool,
     host_reonline_at: Option<Instant>,
     ctrl_reonline_at: Option<Instant>,
@@ -1294,6 +1320,7 @@ fn run(
         finished_ctrl_counters: Vec::new(),
         transport_owner: MachineKind::Controller,
         host_started: false,
+        host_without_video: false,
         controller_started: false,
         host_reonline_at: None,
         ctrl_reonline_at: None,
@@ -1352,6 +1379,8 @@ fn run(
 
         // ---- viewer window closed (F50): pipeline counter → flag ----
         engine.propagate_viewer_closed();
+        // ---- viewer window could not be made: said once, session goes on ----
+        engine.note_viewer_failure();
 
         // ---- flags → pipelines / lifecycle ----
         engine.apply_flags();
@@ -1414,6 +1443,11 @@ impl Engine {
         let _ = self.events.try_send(event);
     }
 
+    /// [`emit`] for what must not be lost: says whether the event was taken.
+    fn try_emit(&self, event: EngineEvent) -> bool {
+        self.events.try_send(event).is_ok()
+    }
+
     fn info(&self, message: impl Into<String>) {
         self.emit(EngineEvent::Info {
             message: message.into(),
@@ -1437,6 +1471,7 @@ impl Engine {
                 self.host_started = false;
                 self.host_reonline_at = None;
                 self.host_register_since = None;
+                self.host_without_video = false;
                 self.node.host_stop(&mut self.observer);
             }
             EngineCmd::ControllerStart => self.cmd_controller_start(),
@@ -1549,12 +1584,25 @@ impl Engine {
             );
             return;
         }
+        // Every start probes the encoder afresh: a share without video from
+        // an earlier start never carries over.
+        self.host_without_video = false;
         let caps = if self.real_pipeline_ready() {
-            match self.build_host_caps() {
-                Ok(caps) => caps,
+            let monitors = self.host_displays();
+            match self.probe_host_encoder() {
+                Ok(kind) => Self::host_caps(&monitors, Some(kind)),
                 Err(err) => {
-                    self.error("host_caps_failed", err, None);
-                    return;
+                    // No video encoder on this machine will start (a Windows
+                    // without Media Foundation, a GPU whose MFT fails). Share
+                    // it anyway — for control, the assistant and pairing —
+                    // with no picture. Until 2026-11-28 the host refused to
+                    // start here, so such a machine could not even be paired
+                    // with one that does not host itself.
+                    self.host_without_video = true;
+                    self.info(format!(
+                        "sharing without video: this machine has no usable video encoder ({err})"
+                    ));
+                    Self::host_caps(&monitors, None)
                 }
             }
         } else {
@@ -1656,11 +1704,65 @@ impl Engine {
             );
             return;
         }
+        if self.viewer_failed() {
+            self.info(
+                "this machine could not open the remote screen window — the session continues \
+                 without the picture",
+            );
+            return;
+        }
         if self.viewer_suppressed {
             self.info("viewer attached — the remote screen window is opening");
             self.set_agent_video(false);
         } else {
             self.info("viewer already attached");
+        }
+    }
+
+    /// The viewer window could not be MADE on this machine (`note_viewer_failure`).
+    fn viewer_failed(&self) -> bool {
+        self.controller_pipeline.as_ref().is_some_and(|pipeline| {
+            pipeline
+                .counters
+                .window_failed
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
+    /// The viewer window could not be made — not "closed by the user".
+    /// Raised once, as an error (it stays on the panel until dismissed);
+    /// the session goes on without the picture, since decoding, screenshots
+    /// and chat never needed the window. Until 2026-11-28 this counted as a
+    /// closed window and ended the session at once, so a machine whose
+    /// viewer cannot be created (laptop 2 of the test fleet) could never
+    /// hold a session it started.
+    fn note_viewer_failure(&mut self) {
+        let taken = self.controller_pipeline.as_ref().map(|pipeline| {
+            pipeline
+                .viewer_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+        });
+        let Some(Some(err)) = taken else {
+            return;
+        };
+        let raised = self.try_emit(EngineEvent::Error {
+            code: "viewer_failed".to_owned(),
+            message: format!(
+                "This computer could not open the remote screen window ({err}). The session \
+                 continues without the picture: chat and screenshots still work, and no input \
+                 is sent from here. Stop the session to end it."
+            ),
+            hint: None,
+        });
+        if !raised && let Some(pipeline) = self.controller_pipeline.as_ref() {
+            // The event queue was full: keep it for the next pass — "said
+            // once" must not become "said never".
+            *pipeline
+                .viewer_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(err);
         }
     }
 
@@ -1956,9 +2058,11 @@ impl Engine {
         // controller's chat-only request in its `Hello`) gates the start:
         // an agent session's host never captures or encodes, and a
         // mid-session `Hello` flip starts/stops streaming under the SAME
-        // session (monitor attach/detach).
+        // session (monitor attach/detach). A host shared without video
+        // never starts it either: there is no encoder to start it with.
         if want_streaming
             && !self.peer_video_suppressed
+            && !self.host_without_video
             && self.host_pipeline.is_none()
             && self.real_pipeline_ready()
         {
@@ -2124,7 +2228,10 @@ impl Engine {
             })
             .collect::<Vec<_>>();
         self.observer.set_peer_monitors(monitors.clone());
-        self.emit(EngineEvent::PeerCaps { monitors });
+        self.emit(EngineEvent::PeerCaps {
+            monitors,
+            video: !caps.encoders.is_empty(),
+        });
         // Host side: the controller's video-suppression request rides the
         // same `Hello`/`HelloAck` (also re-sent mid-session to toggle).
         let video_off = caps.features.has(FeatureFlags::VIDEO_SUPPRESSED);
@@ -2372,8 +2479,17 @@ impl Engine {
         // Control follows the screen (user rule, 0.11.2): while an agent
         // session runs chat-only (`viewer_suppressed`), input is refused —
         // the pipeline check below already implies it, but the rule is
-        // deliberate and stays legible here.
+        // deliberate and stays legible here. The same for a session whose
+        // viewer window could not be made on this machine: no screen is
+        // shown, so nothing is sent.
         if self.viewer_suppressed || self.controller_pipeline.is_none() {
+            return;
+        }
+        if self.viewer_failed() {
+            self.info(
+                "no input sent: this computer shows no remote screen — control follows the \
+                 screen",
+            );
             return;
         }
         if batch.len() > MAX_AGENT_BATCH {
@@ -2641,13 +2757,9 @@ impl Engine {
         make_tee_sink(&self.report, &self.session_slot, &self.agg)
     }
 
-    fn build_host_caps(&mut self) -> Result<Capabilities, String> {
-        let device = self
-            .device
-            .clone()
-            .ok_or_else(|| "no GPU device (pipelines disabled)".to_owned())?;
-        let monitors = displays::enumerate_displays();
-        let dtos = monitors
+    /// The displays this machine shares — told to the panel too.
+    fn host_displays(&mut self) -> Vec<crate::ipc::MonitorDto> {
+        let dtos = displays::enumerate_displays()
             .iter()
             .map(|m| crate::ipc::MonitorDto {
                 monitor_id: m.monitor_id.clone(),
@@ -2663,7 +2775,52 @@ impl Engine {
         self.emit(EngineEvent::HostCaps {
             monitors: dtos.clone(),
         });
-        // Probe the encoder once; the instance is process-lifetime (pool).
+        dtos
+    }
+
+    /// What a host offers: its displays and, when one starts, an H.264
+    /// encoder. Without an encoder it is a share all the same — control,
+    /// the assistant, pairing — that sends no picture.
+    fn host_caps(
+        monitors: &[crate::ipc::MonitorDto],
+        encoder: Option<EncoderKind>,
+    ) -> Capabilities {
+        Capabilities {
+            encoders: encoder
+                .map(|kind| {
+                    vec![EncoderCapabilities {
+                        kind,
+                        codec: protocol::capabilities::Codec::H264,
+                        max_width_px: 2560,
+                        max_height_px: 1440,
+                        max_fps: 60,
+                    }]
+                })
+                .unwrap_or_default(),
+            monitors: monitors
+                .iter()
+                .map(|m| MonitorInfo {
+                    monitor_id: m.monitor_id.clone(),
+                    width_px: m.width_px,
+                    height_px: m.height_px,
+                    is_primary: m.is_primary,
+                })
+                .collect(),
+            max_bitrate_kbps: 50_000,
+            // ADR-006: hosts gate pairing on the consent dialog's
+            // "remember" choice — advertising the bit lets 0.5 controllers
+            // label trust as deliberate (vs a legacy host's auto-ack).
+            features: shared_features().with(FeatureFlags::PAIRING_REMEMBER),
+        }
+    }
+
+    /// Start the H.264 encoder once; the instance is process-lifetime
+    /// (pool). `Err` when no encoder on this machine starts.
+    fn probe_host_encoder(&mut self) -> Result<EncoderKind, String> {
+        let device = self
+            .device
+            .clone()
+            .ok_or_else(|| "no GPU device (pipelines disabled)".to_owned())?;
         let plan = plan_for(self.initial_quality);
         let encoder = match self.pool.encoder.lock().expect("encoder pool").take() {
             Some(encoder) => encoder,
@@ -2689,29 +2846,7 @@ impl Engine {
             ),
         );
         self.observer.set_encoder(Some(describe));
-        Ok(Capabilities {
-            encoders: vec![EncoderCapabilities {
-                kind,
-                codec: protocol::capabilities::Codec::H264,
-                max_width_px: 2560,
-                max_height_px: 1440,
-                max_fps: 60,
-            }],
-            monitors: dtos
-                .iter()
-                .map(|m| MonitorInfo {
-                    monitor_id: m.monitor_id.clone(),
-                    width_px: m.width_px,
-                    height_px: m.height_px,
-                    is_primary: m.is_primary,
-                })
-                .collect(),
-            max_bitrate_kbps: 50_000,
-            // ADR-006: hosts gate pairing on the consent dialog's
-            // "remember" choice — advertising the bit lets 0.5 controllers
-            // label trust as deliberate (vs a legacy host's auto-ack).
-            features: shared_features().with(FeatureFlags::PAIRING_REMEMBER),
-        })
+        Ok(kind)
     }
 
     fn setup_host_input(&mut self) {
@@ -3060,7 +3195,11 @@ impl Engine {
                 let (cw, ch) = ctl.client();
                 let (sw, sh) = ctl.swapchain();
                 ViewerFacts {
-                    created: true,
+                    // A window that could not be made is not "created".
+                    created: !pipeline
+                        .counters
+                        .window_failed
+                        .load(std::sync::atomic::Ordering::Relaxed),
                     hwnd: pipeline
                         .viewer_hwnd
                         .load(std::sync::atomic::Ordering::Relaxed),
@@ -3275,6 +3414,72 @@ mod tests {
         assert!(!should_emit_uipi(6, 7, true, Some(t0), t1));
         // …and re-arms after the window.
         assert!(should_emit_uipi(6, 7, true, Some(t0), t6));
+    }
+
+    #[test]
+    fn a_host_without_an_encoder_still_offers_its_displays_and_pairing() {
+        let monitors = vec![crate::ipc::MonitorDto {
+            monitor_id: "\\\\.\\DISPLAY1".to_owned(),
+            label: "Generic PnP Monitor".to_owned(),
+            width_px: 1366,
+            height_px: 768,
+            is_primary: true,
+            desktop_left: 0,
+            desktop_top: 0,
+        }];
+        let with_video = Engine::host_caps(&monitors, Some(EncoderKind::Software));
+        assert_eq!(with_video.encoders.len(), 1);
+        assert_eq!(with_video.monitors.len(), 1);
+        // 2026-11-28: a machine whose encoder will not start used to fail
+        // the whole share; now it offers no encoder, and everything else.
+        let without_video = Engine::host_caps(&monitors, None);
+        assert!(without_video.encoders.is_empty());
+        assert_eq!(without_video.monitors, with_video.monitors);
+        assert_eq!(without_video.features, with_video.features);
+        assert_ne!(without_video.features.0 & FeatureFlags::PAIRING_REMEMBER, 0);
+    }
+
+    /// A screenshot as the decode thread would publish it, told apart by width.
+    fn shot(width: u32) -> node_runtime::screenshot::ShotMeta {
+        node_runtime::screenshot::ShotMeta {
+            width,
+            height: width,
+            frame_width: width * 2,
+            frame_height: width * 2,
+            jpeg: vec![1, 2, 3],
+        }
+    }
+
+    #[test]
+    fn a_screenshot_request_gets_its_own_shot_or_nothing() {
+        let slot = ShotSlot::new();
+        // Nothing published for this request in time: no shot.
+        assert!(slot.capture(Duration::from_millis(20)).is_none());
+        assert!(slot.take_pending(), "the request was noted");
+        slot.publish(Ok(shot(10)));
+        // A new request with nothing arriving does not get the earlier picture.
+        assert!(slot.capture(Duration::from_millis(20)).is_none());
+        assert!(slot.take_pending());
+        // Nor the remains of a failed capture.
+        slot.publish(Err("capture failed".to_owned()));
+        assert!(slot.capture(Duration::from_millis(20)).is_none());
+        // The decode thread answers while the request waits.
+        let slot = Arc::new(ShotSlot::new());
+        let answer = Arc::clone(&slot);
+        let publisher = std::thread::spawn(move || {
+            while !answer.take_pending() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            answer.publish(Ok(shot(7)));
+        });
+        assert_eq!(
+            slot.capture(Duration::from_secs(5)).map(|meta| meta.width),
+            Some(7)
+        );
+        publisher.join().expect("publisher");
+        // Asked again with nothing arriving: the picture already in the slot
+        // is NOT handed back (2026-11-29: it was, as fresh).
+        assert!(slot.capture(Duration::from_millis(20)).is_none());
     }
 
     #[test]
