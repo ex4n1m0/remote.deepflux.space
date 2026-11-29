@@ -240,11 +240,24 @@ Now:
 
 The independent security review of the fix confirmed the endless loop
 closed on every channel and build pairing it constructed, and left one
-bounded residue: over the live chat wire an answer is kept quiet by the
-question rule only (the wire carries no mark), so an answer that arrives
-more than ten minutes after its question, or after a second question was
-sent without waiting, still wakes — at most the wake budget's worth of
-turns (4 in 10 minutes), and it ends when the refusals start. The proper
-fix is a reply flag on the session wire: a wire version bump and a
-capability bit, to be scheduled on its own. Until then the wake budget
-is the only bound there, so it should not be raised.
+residue: over the live chat wire an answer is kept quiet by the question
+rule only (the wire carries no mark), so an answer that arrives more than
+ten minutes after its question, or after a second question was sent
+without waiting, still woke.
+
+**Closed the same day** — the owner asked for the wake limit to go, and
+that is only safe once no channel can take an answer for an instruction.
+The session wire's message layout cannot grow without a version bump
+(which would stop new and released builds from talking at all), so the
+reply mark rides at the very start of the body instead: two invisible
+format characters (`protocol::chat::LIVE_WIRE_REPLY_MARK`). A new
+receiver strips them and knows the line is a reply; a released build
+shows the body as before (format characters print as nothing). Only an
+assistant's own replies carry it.
+
+**The wake budget is now an emergency stop, not a usage limit**
+(`PEER_AGENT_WAKE_LIMIT` 4 → 20 per 10 minutes, machine-wide). Nothing a
+person does reaches it — a fleet call is one wake per machine. It stays
+for a pairing with a build that predates the marks, where a late answer
+can still wake, and so that a loop of a kind not yet seen cannot run on
+the owner's key.

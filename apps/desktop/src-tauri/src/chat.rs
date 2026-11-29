@@ -834,6 +834,9 @@ pub fn record_incoming(app: &AppHandle, peer: &str, id: u64, ts_ms: u64, sender:
     if existing.iter().any(|l| l.id == id) {
         return;
     }
+    // The live wire's reply mark (2026-11-29): an assistant's answer or
+    // refusal — never an instruction. Stored without the mark.
+    let (marked_reply, body) = protocol::chat::strip_live_wire_reply_mark(body);
     let line = ChatLine {
         id,
         ts_ms,
@@ -848,11 +851,11 @@ pub fn record_incoming(app: &AppHandle, peer: &str, id: u64, ts_ms: u64, sender:
     // human ask (an unanswered "to-agent" below) must NOT wake — that is
     // the answer coming home, not an instruction (the same wire bit
     // carries both meanings).
-    // The wire has no reply mark: an answer here is kept quiet by the
-    // ask rule, a refusal by its text.
-    if sender == "agent" && agent_arrival_wakes(false, body, true, true, &existing) {
+    // A marked reply never wakes; from a peer that predates the mark, an
+    // answer is kept quiet by the ask rule and a refusal by its text.
+    if sender == "agent" && agent_arrival_wakes(marked_reply, body, true, true, &existing) {
         // In-session arrivals carry no fleet correlation (the live chat
-        // wire has no fleet id field) — the reply rides back plain.
+        // wire has no fleet id field) — the reply rides back without one.
         let taken = app
             .state::<crate::commands::AppServices>()
             .assistant
@@ -2165,6 +2168,22 @@ mod tests {
             "it FAILED — could not complete the instruction: x"
         ));
         assert!(REFUSAL_LOOKALIKE.starts_with("that text begins"));
+    }
+
+    #[test]
+    fn a_marked_live_wire_answer_is_stored_clean_and_never_wakes() {
+        use protocol::chat::{mark_live_wire_reply, strip_live_wire_reply_mark};
+        // 2026-11-29: the last channel where an answer could still be taken
+        // for an instruction — the live chat wire, which has no reply field.
+        let marked = mark_live_wire_reply("FLEET-OK DESKTOP-QVF400B");
+        let (was_reply, body) = strip_live_wire_reply_mark(&marked);
+        assert!(was_reply);
+        assert_eq!(body, "FLEET-OK DESKTOP-QVF400B", "stored without the mark");
+        assert!(!agent_arrival_wakes(was_reply, body, true, true, &[]));
+        // An instruction from the same peer is not marked and still wakes.
+        let (was_reply, body) = strip_live_wire_reply_mark("run hostname");
+        assert!(!was_reply);
+        assert!(agent_arrival_wakes(was_reply, body, true, true, &[]));
     }
 
     #[test]
