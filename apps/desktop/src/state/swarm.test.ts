@@ -1,11 +1,11 @@
-/** Pure-helper tests for the account sign-in gate and the Config →
- * Advanced status line (ADR-013 / ADR-019): the gate decision for every
- * state with and without the bridge, the sign-in card's problem line, and
- * the status copy. */
+/** Pure-helper tests for the account sign-in gate, the room gate, and the
+ * Config → Advanced status line (ADR-013 / ADR-019): each gate's decision
+ * for every state with and without the bridge, the sign-in card's problem
+ * line, and the status copy. */
 
 import { describe, expect, it } from "vitest";
-import { signInGate, signInProblem, swarmStatusLine } from "./swarm";
-import type { SwarmState } from "../types";
+import { roomGate, signInGate, signInProblem, swarmStatusLine } from "./swarm";
+import type { HumanRoomState, SwarmState } from "../types";
 
 const joined: SwarmState = {
   status: "joined",
@@ -72,6 +72,90 @@ describe("signInGate", () => {
 
   it("renders the app with no bridge and no state (jsdom/tests)", () => {
     expect(signInGate(null, false)).toBe("open");
+  });
+});
+
+/** A room state as the Rust side reports it; ADR-019's two fields say
+ * whether a word is saved (`room_set`, the gate signal) and which room it
+ * addresses (`room_id`). */
+const room = (over: Partial<HumanRoomState> = {}): HumanRoomState => ({
+  joined: false,
+  room: null,
+  epoch: 0,
+  we_are_host: false,
+  status: "idle",
+  peers: [],
+  my_peer: null,
+  presence_linked: false,
+  online: 0,
+  error: null,
+  room_set: false,
+  room_id: null,
+  ...over,
+});
+
+const saved = { room_set: true, room_id: "ab".repeat(32) };
+
+describe("roomGate", () => {
+  it("opens the app once a word is saved, whatever the chat node is doing", () => {
+    const wordSaved: HumanRoomState[] = [
+      // Saved, the node has not started (or is not running).
+      room(saved),
+      // Saved, the node is connecting — no room id from the node yet.
+      room({ ...saved, joined: true, status: "connecting" }),
+      // Saved, hosting the room.
+      room({
+        ...saved,
+        joined: true,
+        status: "hosting",
+        room: "ab".repeat(32),
+        epoch: 1,
+        we_are_host: true,
+      }),
+      // Saved, the chat could not start on this server (the node never
+      // counted the room as joined): still a room — machines are grouped
+      // by the word in the background.
+      room({ ...saved, status: "failed", error: "net::spawn: HTTP 404" }),
+      room({ ...saved, joined: true, status: "failed", error: "hub: refused" }),
+      // The id is not the gate signal: the word alone opens.
+      room({ room_set: true }),
+    ];
+    for (const bridgePresent of [true, false]) {
+      for (const state of wordSaved) {
+        expect(roomGate(state, bridgePresent)).toBe("open");
+      }
+    }
+  });
+
+  it("closes the app on every state without a saved word, with and without the bridge", () => {
+    const noWord: HumanRoomState[] = [
+      room(),
+      // An id without a word is not a room.
+      room({ room_id: "ab".repeat(32) }),
+      // A failure that saved no word.
+      room({ status: "failed", error: "settings: write refused" }),
+      // Joined flags from a node carry no weight against a missing word.
+      room({ joined: true, status: "hosting", room: "ab".repeat(32) }),
+    ];
+    for (const bridgePresent of [true, false]) {
+      for (const state of noWord) {
+        expect(roomGate(state, bridgePresent)).toBe("closed");
+      }
+    }
+  });
+
+  it("follows room_set alone — every other field equal", () => {
+    const state = room({ ...saved, joined: true, status: "failed", error: "hub: refused" });
+    expect(roomGate(state, true)).toBe("open");
+    expect(roomGate({ ...state, room_set: false }, true)).toBe("closed");
+  });
+
+  it("waits for the first state under the bridge", () => {
+    expect(roomGate(null, true)).toBe("checking");
+  });
+
+  it("renders the app with no bridge and no state (jsdom/tests)", () => {
+    expect(roomGate(null, false)).toBe("open");
   });
 });
 

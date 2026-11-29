@@ -3,10 +3,16 @@
  * `.conversation` / `.chat-msg` / `.conversation-compose` tokens) but is a
  * SEPARATE surface — room messages never mix with machine chat, and no agent
  * tool reads or posts here (D4). The epoch indicator shows the current key
- * epoch and bumps on a rotation; only the host can rotate. */
+ * epoch and bumps on a rotation; only the host can rotate. A room whose
+ * chat could not start on this server says so in one sentence, with the
+ * node's reason as the smaller line under it (ADR-019). */
 
 import { useEffect, useRef, useState } from "react";
 import type { HumanRoomsBinding } from "../hooks/useHumanRooms";
+
+/** The one sentence for a room whose chat cannot start here (ADR-019) —
+ * the room itself stands, the machines are grouped by the word. */
+const ROOM_CHAT_UNAVAILABLE = "Room chat is not available on this server yet.";
 
 /** Short, readable label for a peer id (the room's member names ride the
  * state's peers list; a bare id is the fallback). */
@@ -30,6 +36,11 @@ export function HumanRoomConversation({
   // Ready to send once the node has reported the room (RoomReady): before
   // that the node is still searching/joining and would refuse a send.
   const ready = joined && !!state?.room;
+  // ADR-019: the room's chat could not start on this machine — where the
+  // server has no chat hub yet. Keyed on the status alone: the Rust side
+  // reports the failure whether or not it counts the room as joined, and
+  // the word stays saved either way — the machine IS in a room.
+  const failed = state?.status === "failed";
   const names = new Map((state?.peers ?? []).map((p) => [p.peer, p.name]));
 
   useEffect(() => {
@@ -88,7 +99,9 @@ export function HumanRoomConversation({
       </div>
 
       <div className="conversation-log" ref={logRef}>
-        {!joined ? (
+        {failed ? (
+          <p className="muted">{ROOM_CHAT_UNAVAILABLE}</p>
+        ) : !joined ? (
           <p className="muted">
             You're not in a room. Join one from the rail to chat
             end-to-end with other people.
@@ -114,11 +127,15 @@ export function HumanRoomConversation({
         )}
       </div>
 
-      {joined && !ready ? (
+      {/* A failed room's sentence sits in the log above; the node's reason
+          stays here as the smaller line. */}
+      {failed ? (
         <p className="hint human-room-status" role="status">
-          {state?.status === "failed"
-            ? (state.error ?? "Couldn't start the room node.")
-            : `Room is ${state?.status ?? "connecting"}… messages can be sent once it's ready.`}
+          {state?.error ?? "Couldn't start the room node."}
+        </p>
+      ) : joined && !ready ? (
+        <p className="hint human-room-status" role="status">
+          {`Room is ${state?.status ?? "connecting"}… messages can be sent once it's ready.`}
         </p>
       ) : lastLog ? (
         <p className="hint human-room-status" role="status">

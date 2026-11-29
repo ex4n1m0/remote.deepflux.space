@@ -6,6 +6,7 @@
  * Cancel; an invoke-level rejection surfaces inline. */
 
 import { useState } from "react";
+import { normalizeRoomWord } from "../state/roomWord";
 
 export function HumanRoomJoinModal({
   onJoin,
@@ -19,14 +20,16 @@ export function HumanRoomJoinModal({
   const [word, setWord] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // The word rule the room gate shares (src/state/roomWord): nothing but
+  // space is no word.
+  const entered = normalizeRoomWord(word);
 
   const submit = async () => {
-    const trimmed = word.trim();
-    if (!trimmed || busy) return;
+    if (!entered || busy) return;
     setBusy(true);
     setError(null);
     try {
-      await onJoin(trimmed);
+      await onJoin(entered);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setBusy(false);
@@ -78,7 +81,7 @@ export function HumanRoomJoinModal({
           <button
             type="button"
             className="primary"
-            disabled={!word.trim() || busy}
+            disabled={!entered || busy}
             onClick={() => void submit()}
           >
             {busy ? "Joining…" : "Join room"}

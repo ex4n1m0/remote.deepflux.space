@@ -18,14 +18,18 @@
  *
  * jsdom does not perform a form's implicit submission on Enter (probed),
  * so "Enter submits" is covered through the form's submit event — the
- * same handler the browser's Enter path fires. */
+ * same handler the browser's Enter path fires.
+ *
+ * Since the room word (ADR-019 step 2) the app opens only on a saved room
+ * word as well: the tests here that need the open app give the machine one
+ * (`inRoom`). The room gate's own tests are in room-gate.test.tsx. */
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import App from "../App";
 import { AccountGate } from "../components/AccountGate";
 import { api } from "../ipc";
-import type { SwarmState } from "../types";
+import type { HumanRoomState, SwarmState } from "../types";
 
 // A controllable event bus (the human-rooms.test doctrine): every listener
 // the hooks install lands here, so a test can push a swarm://state the way
@@ -122,6 +126,24 @@ const joined: SwarmState = {
   account: { user_name: "someone", display_name: "Someone" },
 };
 const otherAccount: SwarmState = { status: "confirm_move", owner: "a***@example.com" };
+
+/** ADR-019: the machine has a room word saved — the room gate behind the
+ * sign-in gate is open, so the sign-in state alone decides here. */
+const roomSet: HumanRoomState = {
+  joined: false,
+  room: null,
+  epoch: 0,
+  we_are_host: false,
+  status: "idle",
+  peers: [],
+  my_peer: null,
+  presence_linked: false,
+  online: 0,
+  error: null,
+  room_set: true,
+  room_id: "ab".repeat(32),
+};
+const inRoom = () => vi.mocked(api.roomsState).mockResolvedValue(roomSet);
 
 /** Tauri's test bridge: `window.__TAURI_INTERNALS__` with the event plugin
  * answered in-page (see the file note for why both doubles are needed). */
@@ -405,7 +427,10 @@ describe("App behind the gate", () => {
     expect(rail()).toBeNull();
   });
 
-  it("the state event alone opens the app once the sign-in succeeded", async () => {
+  it("the state event alone opens the app once the sign-in succeeded (a room word is saved)", async () => {
+    // ADR-019: the app also needs a room word — saved here, so that the
+    // sign-in state alone is what decides.
+    inRoom();
     await signedOutApp();
     await listenerArmed();
     pushState({ status: "signing_in" });
@@ -445,6 +470,8 @@ describe("App behind the gate", () => {
     // jsdom has no layout: the Config dialog scrolls to its section on open.
     Element.prototype.scrollIntoView = vi.fn();
     vi.mocked(api.swarmStatus).mockResolvedValue(joined);
+    // ADR-019: a saved room word too, or the room gate keeps the app closed.
+    inRoom();
     render(<App />);
     await waitFor(() => expect(rail()).toBeTruthy());
     await listenerArmed();

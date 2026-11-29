@@ -1,11 +1,11 @@
 /** Human-chat tests (ADR-013 D4/P3, jsdom + testing-library): the join modal
  * (word entry, cancel, inline rejection), the rail card (join/open verbs,
  * epoch chip), the room conversation (epoch indicator updates on rotation,
- * message rendering, send/rotate/leave), and the useHumanRooms hook (state
- * mirror, message tail, room-change clear, verb forwarding, bridge-less
- * fallback). Components receive state via props and report via callbacks;
- * the ipc module is mocked where a tree pulls it in (the swarm.test
- * doctrine). */
+ * message rendering, send/rotate/leave, the ADR-019 line for a room whose
+ * chat could not start), and the useHumanRooms hook (state mirror, message
+ * tail, room-change clear, verb forwarding, bridge-less fallback).
+ * Components receive state via props and report via callbacks; the ipc
+ * module is mocked where a tree pulls it in (the swarm.test doctrine). */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { HumanRoomJoinModal } from "../components/HumanRoomJoinModal";
@@ -76,12 +76,19 @@ const idle: HumanRoomState = {
   presence_linked: false,
   online: 0,
   error: null,
+  // ADR-019: no room word is saved on this machine.
+  room_set: false,
+  room_id: null,
 };
 
 const hosting: HumanRoomState = {
   ...idle,
   joined: true,
   room: "ab".repeat(32),
+  // ADR-019: a joined room has its word saved (the gate signal) and, from
+  // the word alone, its id.
+  room_set: true,
+  room_id: "ab".repeat(32),
   epoch: 1,
   we_are_host: true,
   status: "hosting",
@@ -126,6 +133,15 @@ describe("HumanRoomJoinModal", () => {
   it("disables Join until a word is entered", () => {
     render(<HumanRoomJoinModal onJoin={vi.fn(async () => {})} onCancel={() => {}} />);
     expect(screen.getByRole("button", { name: /Join room/i })).toHaveProperty("disabled", true);
+  });
+
+  it("nothing but space is no word — the rule the room gate shares (ADR-019)", () => {
+    const onJoin = vi.fn(async () => {});
+    render(<HumanRoomJoinModal onJoin={onJoin} onCancel={() => {}} />);
+    fireEvent.change(screen.getByLabelText("Room word"), { target: { value: "  \t " } });
+    expect(screen.getByRole("button", { name: /Join room/i })).toHaveProperty("disabled", true);
+    fireEvent.keyDown(screen.getByLabelText("Room word"), { key: "Enter" });
+    expect(onJoin).not.toHaveBeenCalled();
   });
 
   it("cancel fires the callback", () => {
@@ -228,6 +244,71 @@ describe("HumanRoomConversation", () => {
     );
     expect(screen.getByLabelText("Room message")).toHaveProperty("disabled", true);
     expect(screen.getByRole("button", { name: "Send" })).toHaveProperty("disabled", true);
+  });
+
+  it("a room whose chat could not start says so in one sentence, the technical reason kept under it (ADR-019)", () => {
+    // The shape the Rust side sends when the node fails to spawn: the room
+    // is not counted as joined, but the word is saved — the machine IS in
+    // a room.
+    render(
+      <HumanRoomConversation
+        rooms={binding({
+          state: {
+            ...idle,
+            status: "failed",
+            error: "net::spawn: hub register: HTTP 404",
+            room_set: true,
+            room_id: "ab".repeat(32),
+          },
+        })}
+        onClose={() => {}}
+      />,
+    );
+    expect(screen.getByText("Room chat is not available on this server yet.")).toBeTruthy();
+    expect(screen.getByText("net::spawn: hub register: HTTP 404")).toBeTruthy();
+    // Not the not-in-a-room text: the machine is in a room.
+    expect(screen.queryByText(/not in a room/i)).toBeNull();
+    expect(screen.getByLabelText("Room message")).toHaveProperty("disabled", true);
+  });
+
+  it("the same sentence for a failed room the node still counts as joined", () => {
+    render(
+      <HumanRoomConversation
+        rooms={binding({ state: { ...hosting, room: null, status: "failed", error: "hub: refused" } })}
+        onClose={() => {}}
+      />,
+    );
+    expect(screen.getByText("Room chat is not available on this server yet.")).toBeTruthy();
+    expect(screen.getByText("hub: refused")).toBeTruthy();
+    expect(screen.queryByText(/Say hello/i)).toBeNull();
+  });
+
+  it("a failed room without a reason from the node keeps the fallback line", () => {
+    render(
+      <HumanRoomConversation
+        rooms={binding({ state: { ...idle, status: "failed", room_set: true } })}
+        onClose={() => {}}
+      />,
+    );
+    expect(screen.getByText("Room chat is not available on this server yet.")).toBeTruthy();
+    expect(screen.getByText("Couldn't start the room node.")).toBeTruthy();
+  });
+
+  it("a room that is still connecting keeps its progress line, not the not-available sentence", () => {
+    render(
+      <HumanRoomConversation
+        rooms={binding({ state: { ...hosting, room: null, status: "searching" } })}
+        onClose={() => {}}
+      />,
+    );
+    expect(screen.queryByText("Room chat is not available on this server yet.")).toBeNull();
+    expect(screen.getByText(/Room is searching…/)).toBeTruthy();
+  });
+
+  it("with no room at all the pane still says so", () => {
+    render(<HumanRoomConversation rooms={binding({ state: idle })} onClose={() => {}} />);
+    expect(screen.getByText(/not in a room/i)).toBeTruthy();
+    expect(screen.queryByText("Room chat is not available on this server yet.")).toBeNull();
   });
 });
 
