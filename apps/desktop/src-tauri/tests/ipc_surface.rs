@@ -398,9 +398,10 @@ fn update_state_carries_metadata_only() {
 /// key-shaped field name must fail this gate.
 #[test]
 fn swarm_state_carries_metadata_only() {
-    use remote_desktop_app_lib::swarm::SwarmState;
+    use remote_desktop_app_lib::swarm::{AccountDto, SwarmState};
     let states = vec![
         SwarmState::NotJoined,
+        SwarmState::SigningIn,
         SwarmState::Joining {
             user_code: "AB2CDEFG".into(),
             expires_at_ms: 1,
@@ -409,9 +410,23 @@ fn swarm_state_carries_metadata_only() {
             claimed_by: "i***@example.com".into(),
             expires_at_ms: 1,
         },
+        SwarmState::ConfirmMove {
+            owner: "i***@example.com".into(),
+        },
         SwarmState::Joined {
             installation_id: "9ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2".into(),
             session_expires_at_ms: 2,
+            account: None,
+        },
+        // ADR-019: signed in — the account's email and display name are
+        // metadata; the password never has a field to appear in.
+        SwarmState::Joined {
+            installation_id: "9ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2".into(),
+            session_expires_at_ms: 3,
+            account: Some(AccountDto {
+                email: "someone@example.com".into(),
+                display_name: "Someone".into(),
+            }),
         },
         SwarmState::NeedsRejoin {
             reason: "session expired (24 h)".into(),

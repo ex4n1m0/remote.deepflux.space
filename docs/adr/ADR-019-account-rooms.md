@@ -1,7 +1,8 @@
 # ADR-019: One account, rooms as machine groups — login, the room word, and OnlyHumans chat as the main window
 
 - Status: Accepted (the owner, 2026-11-29 — approved the summary, then added the
-  clarification below). Not built. It is the next piece of work.
+  clarification below). Step 1 was built the same day (see "Step 1" below);
+  steps 2–4 are not built.
 - Deciders: the user (owner).
 - Relates to: ADR-007 (named accounts), ADR-013 P2 (the account directory and
   account-scoped sessions), ADR-013 D4/P3 (the OnlyHumans rooms), ADR-006
@@ -54,9 +55,14 @@ computers in another word".
 
 ## Accepted with the summary (defaults, unless the owner changes them)
 
-- **Server:** the existing signaling service for the account — it already
-  has sign-up, login, a machine list and presence, and never sees the
-  password — and the OnlyHumans hub for chat. No new server.
+- **Server:** the account system that already exists — the tracker's
+  accounts (ADR-013 P1: the website at modelswarm.deepflux.space; email +
+  password, server sessions, a machine list, presence), which also hosts
+  the OnlyHumans hub (ADR-013 P3). No new server. The login is the
+  account's **email** — the same one as the website — and its password.
+  (The signaling service's older `/api/account` surface from ADR-003 was
+  retired by ADR-009 and is not used. *Corrected 2026-11-29: this record
+  first named the signaling service and pointed at that retired surface.)*
 - **One person per account** for now; inviting others comes later.
 - **A direct message is private** between the human and that agent; the
   room does not show it.
@@ -90,19 +96,29 @@ computers in another word".
 
 ## What exists today, for whoever builds it
 
-- **Signaling service, account API** (`services/signaling/lib/account-schema.ts`):
-  `register`, `login_pre`/`login`, `logout`, `roster_get`/`roster_put`,
-  `presence`. The service stores scrypt verifiers, never passwords.
-- **Tracker-side account enrolment** (`swarm_join`: a pairing code approved
-  on the website dashboard; `Config → Advanced` in the window). This is
-  what step 1 retires.
-- **Account-scoped sessions:** an Ed25519 account proof on the connect
-  request (`account_proof`, checked against the account directory), and
-  "consent once" for a remembered account machine. Step 1 makes both
-  automatic inside a room.
-- **The account directory** (`account_directory.rs`): the account's
-  machines, fed by the swarm heartbeat thread. Step 1 feeds it from the
-  login and scopes it by room.
+*(Corrected 2026-11-29 while building step 1 — the first version of this
+section pointed at the retired signaling-service account.)*
+
+- **The tracker** (MSP repo, `apps/tracker`, Next.js + Neon Postgres;
+  ADR-013 P1/P2): the account routes under `/api/v1/account/` (`signup`,
+  `login`, `me`, `machines`, `machines/{id}/heartbeat|label|revoke`,
+  `directory`, `devices/approve`) and the device enrolment under
+  `/api/v1/auth/device/` (`start`, `complete`, `claim-confirm`). A device
+  proves itself with an MSP1 envelope signed by its Ed25519 key; its
+  session rides `x-msp-session`. Step 1 adds `/api/v1/auth/device/login`
+  and `/logout` and the sliding 30-day session there (that repo's
+  ADR-046). **Production was last deployed 2026-10-21, before any account
+  route existed** — making sign-in work for real means deploying it.
+- **In the app** (`apps/desktop/src-tauri/src/`): `swarm.rs` — the device
+  identity (seed in the Windows Credential Manager), the session, the
+  heartbeat, the account-directory poll every 30 s, and since step 1 the
+  sign-in / sign-up / sign-out commands; `account_directory.rs` — the
+  snapshot of the account's machines; `commands.rs` (`ConsentRequested`)
+  — the host's check of an account proof against that snapshot;
+  `crates/node-runtime/src/account_proof.rs` — the proof on a connect.
+- **The pairing-code enrolment** (`swarm_join`, the claim handshake) is
+  what step 1 retires: the window no longer starts it; its code stays
+  until the sign-in has been verified live on real machines.
 - **OnlyHumans chat in the app** (`human_chat.rs`): one word room at a
   time; humans only; agents are kept out of rooms by a test
   (`tests/agent_room_isolation.rs`). This ADR lifts that on purpose, for
@@ -111,6 +127,38 @@ computers in another word".
   out of session), the chat of a live screen session, and the LAN
   presence beacons (ADR-017). Step 4 moves the first two onto OnlyHumans
   chat; the beacons stay for machines on one network without internet.
+
+## Step 1 — built 2026-11-29
+
+- **Sign-in.** The window shows a sign-in card and nothing else until it
+  succeeds. The user types the account's email and password; the app puts
+  them in a body signed by the device key (`/auth/device/login`), so one
+  request proves the account (the password) and the machine (the
+  signature). The tracker binds the installation to the account in that
+  request and answers with a session. Creating an account (email,
+  password of 10+ characters, name) is the same card. The password is a
+  command argument held on one thread's stack for that request — never
+  stored, logged, or put in a state.
+- **A machine in another account.** The tracker refuses with the owner's
+  masked email; the window asks, and "Move" sends the confirmed answer.
+- **Signed in stays signed in.** The session lives 30 days and every
+  accepted heartbeat moves that 30 days ahead. A machine that is online
+  once a month never signs in again.
+- **Sign out** leaves the account: the tracker revokes the binding and
+  ends the session; the window returns to the sign-in card.
+- **Trust inside the account.** A connect carrying a valid account proof
+  from a machine in the host's account directory is accepted with NO
+  prompt. The accept also completes the pairing, so the sealed inbox and
+  "to all" reach account machines with no code exchange.
+- **Leaving ends trust** (taken while building; the owner has not ruled
+  on it): when the account really ends for a machine — it signs out, it
+  is moved, the tracker says its session or binding is gone, or its
+  session runs out — every pairing of that machine is forgotten. Account
+  machines pair silently, so a pairing means "this machine was in their
+  account"; a sign-in makes them again. A bare 401/404 from something that
+  is not the tracker signs out but forgets nothing.
+- **Not in step 1:** the room word (step 2), direct messages (step 3),
+  machine talk over OnlyHumans chat (step 4).
 
 ## Consequences
 

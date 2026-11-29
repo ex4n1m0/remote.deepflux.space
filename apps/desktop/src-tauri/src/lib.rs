@@ -345,6 +345,10 @@ pub fn run() {
             swarm::swarm_leave,
             swarm::swarm_claim_answer,
             swarm::swarm_rekey,
+            // ADR-019: the account sign-in, sign-up and sign-out.
+            swarm::account_login,
+            swarm::account_signup,
+            swarm::account_logout,
             human_chat::rooms_state,
             human_chat::rooms_join,
             human_chat::rooms_send,

@@ -363,17 +363,17 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                     })
             });
             let mut proof_ok = false;
-            if !verified
-                && let Some(account_claim) = account.as_ref()
-                && let Some(installation_id) = account_claim
-                    .get("installation_id")
-                    .and_then(|v| v.as_str())
-                && crate::chat::has_account_intent(app, installation_id)
-            {
-                // Consent-once honored: a remembered account machine
-                // connects silently (like a proven pairing). The accept's
-                // remember choice also completes the pairing ceremony, so
-                // later connects ride the stronger pairing proof.
+            // ADR-019 (2026-11-29): a machine of this account is trusted
+            // with NO prompt. The proof was verified above and the
+            // installation is in our own directory snapshot, so the
+            // account itself vouches for it — the owner's rule is "machines
+            // in my account may connect". Until this change the first
+            // connect still prompted ("consent once", keyed to the
+            // installation id); that consent-once list is no longer read.
+            if !verified && account.is_some() {
+                // The accept's remember choice completes the pairing
+                // ceremony, so later connects ride the stronger pairing
+                // proof and the sealed inbox reaches this machine.
                 proof_ok = crate::chat::auto_accept_account(app);
             }
             if verified {

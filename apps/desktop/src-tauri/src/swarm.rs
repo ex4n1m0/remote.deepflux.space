@@ -13,6 +13,16 @@
 //! pattern: named std::thread loops with an AtomicBool cancel flag plus a
 //! cycle counter, so a stale poller can never overwrite a newer join's
 //! state.
+//!
+//! Sign-in (ADR-019, 2026-11-29) is the way into an account now: the user
+//! types the account's email + password in the window, this module proves
+//! both sides to the tracker in one signed request (`/auth/device/login`:
+//! the password in a body signed by the device key), and the machine joins
+//! the account by itself — no pairing code, nothing on the website. The
+//! password is a command argument held on the sign-in thread's stack for
+//! the one request; it is never stored, logged, or put in a state. The
+//! pairing-code flow below it stays for a session that already came from
+//! it.
 
 use std::io::Read as _;
 use std::sync::Mutex;
@@ -309,6 +319,11 @@ struct SessionDoc {
     v: u8,
     token: String,
     expires_at_ms: u64,
+    /// The account this session signed into (ADR-019), so a restart
+    /// restores it without a request. Absent on a session that came from
+    /// the pairing-code flow.
+    #[serde(default)]
+    account: Option<AccountDto>,
 }
 
 impl core::fmt::Debug for SessionDoc {
@@ -317,6 +332,7 @@ impl core::fmt::Debug for SessionDoc {
             .field("v", &self.v)
             .field("token", &"<redacted>")
             .field("expires_at_ms", &self.expires_at_ms)
+            .field("account", &self.account)
             .finish()
     }
 }
@@ -349,6 +365,14 @@ fn clear_session(creds: &dyn SessionStore) {
 // UI state (serde DTO, no secrets — walked by the ipc_surface test)
 // ---------------------------------------------------------------------------
 
+/// The account this machine is signed into, as the tracker reported it at
+/// sign-in. No secrets (walked by the ipc_surface test).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountDto {
+    pub email: String,
+    pub display_name: String,
+}
+
 /// Swarm membership state for the webview, emitted on `swarm://state` and
 /// returned by `swarm_status`. Field names deliberately avoid the IPC
 /// surface's forbidden substrings; the deviceCode and session bearer are
@@ -356,7 +380,11 @@ fn clear_session(creds: &dyn SessionStore) {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum SwarmState {
+    /// Not signed in. The window shows the sign-in screen and nothing
+    /// else until it succeeds (ADR-019: the app opens after the sign-in).
     NotJoined,
+    /// A sign-in (or account creation + sign-in) request is in flight.
+    SigningIn,
     /// Pairing code shown; the user approves on the website dashboard.
     Joining {
         user_code: String,
@@ -371,12 +399,21 @@ pub enum SwarmState {
         claimed_by: String,
         expires_at_ms: u64,
     },
+    /// This computer is active under ANOTHER account; `owner` is the
+    /// tracker's masked email for it. Signing in again with "move" answers
+    /// it; the window asks first.
+    ConfirmMove {
+        owner: String,
+    },
     Joined {
         installation_id: String,
         session_expires_at_ms: u64,
+        /// None for a session that came from the pairing-code flow.
+        account: Option<AccountDto>,
     },
     /// The binding or session is gone server-side (revoked on the
-    /// dashboard, or the 24 h session expired) — rejoin is the answer.
+    /// dashboard, or the session expired) — the sign-in screen returns
+    /// with the reason.
     NeedsRejoin {
         reason: String,
     },
@@ -517,8 +554,8 @@ enum HeartbeatDecision {
     /// Transport error or an unexpected status — keep the session and
     /// retry on the next tick.
     Retry,
-    /// The 24 h session window is over locally (no auto-refresh —
-    /// NeedsRejoin is the P1 answer per ADR-013).
+    /// The session window is over locally — the tracker's renewals
+    /// (ADR-046) stopped reaching this machine, or none ever came.
     Expired,
 }
 
@@ -607,6 +644,186 @@ fn complete_outcome(status: u16, body: &str) -> CompleteOutcome {
             "This PC's clock is off, so the tracker rejected the request as too old — sync your computer's time and try again.".to_owned(),
         ),
         other => CompleteOutcome::Denied(format!("swarm enroll: HTTP {other}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sign-in (ADR-019): the account server's answers — pure, unit-tested
+// ---------------------------------------------------------------------------
+
+/// What the tracker answered to one sign-in. `SignedIn` carries the new
+/// session bearer — `Debug` redacts it (invariant-6 discipline).
+#[derive(Clone, PartialEq, Eq)]
+enum LoginOutcome {
+    SignedIn {
+        token: String,
+        expires_at_ms: u64,
+        account: AccountDto,
+    },
+    /// 401 invalid_credentials — the same answer for a wrong password and
+    /// an unknown email, so the window can say only that.
+    BadCredentials,
+    /// 409 already_bound: this computer is active under another account.
+    /// `owner` is the masked email from the message, when it reads as one.
+    AlreadyBound { owner: Option<String> },
+    /// 429 — too many attempts; a minute later it works again.
+    Busy,
+    /// The request did not reach the server.
+    Offline(String),
+    /// Anything else: repeating the request cannot change the answer.
+    Denied(String),
+}
+
+impl core::fmt::Debug for LoginOutcome {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::SignedIn {
+                token: _,
+                expires_at_ms,
+                account,
+            } => f
+                .debug_struct("SignedIn")
+                .field("token", &"<redacted>")
+                .field("expires_at_ms", expires_at_ms)
+                .field("account", account)
+                .finish(),
+            Self::BadCredentials => f.write_str("BadCredentials"),
+            Self::AlreadyBound { owner } => f.debug_tuple("AlreadyBound").field(owner).finish(),
+            Self::Busy => f.write_str("Busy"),
+            Self::Offline(reason) => f.debug_tuple("Offline").field(reason).finish(),
+            Self::Denied(reason) => f.debug_tuple("Denied").field(reason).finish(),
+        }
+    }
+}
+
+/// The `{error:{code,message}}` of a tracker error body: its code and
+/// message (empty when absent).
+fn tracker_error(body: &str) -> (Option<String>, String) {
+    let value = serde_json::from_str::<serde_json::Value>(body).ok();
+    let error = value.as_ref().and_then(|v| v.get("error"));
+    (
+        error
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_str())
+            .map(str::to_owned),
+        error
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .unwrap_or_default()
+            .to_owned(),
+    )
+}
+
+/// The masked email inside an already_bound message — "device is already
+/// bound to another account (a***@example.com)" — or None when the message
+/// carries nothing that reads as one (the window then names no account).
+fn masked_owner(message: &str) -> Option<String> {
+    let open = message.rfind('(')?;
+    let close = message.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let inner = &message[open + 1..close];
+    let reads_as_masked =
+        inner.contains("***@") && inner.len() <= 254 && inner.bytes().all(|b| b.is_ascii_graphic());
+    reads_as_masked.then(|| inner.to_owned())
+}
+
+/// Classify a sign-in error answer (the tracker answers non-200 with
+/// `{error:{code,message,retryable}}`).
+fn login_outcome(status: u16, body: &str) -> LoginOutcome {
+    let (code, message) = tracker_error(body);
+    match (status, code.as_deref()) {
+        (401, Some("invalid_credentials")) => LoginOutcome::BadCredentials,
+        (409, Some("already_bound")) => LoginOutcome::AlreadyBound {
+            owner: masked_owner(&message),
+        },
+        (429, _) => LoginOutcome::Busy,
+        // THIS machine's clock is off — repeating the request cannot fix it.
+        (400, Some("stale_timestamp")) => LoginOutcome::Denied(
+            "This PC's clock is off, so the account server rejected the sign-in as too old — sync your computer's time and try again."
+                .to_owned(),
+        ),
+        (_, Some(code)) => LoginOutcome::Denied(format!(
+            "The account server refused the sign-in ({code})."
+        )),
+        (_, None) => LoginOutcome::Denied(format!(
+            "The account server answered HTTP {status} to the sign-in."
+        )),
+    }
+}
+
+/// Parse a 200 sign-in body: `{token, expiresAt, account:{email,
+/// displayName}}` (ADR-046).
+fn parse_login_reply(body: &str) -> Result<(String, u64, AccountDto), String> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("swarm sign-in: bad reply: {e}"))?;
+    let token = value
+        .get("token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("swarm sign-in: reply missing token")?;
+    let expires_at_ms = parse_iso_ms(
+        value
+            .get("expiresAt")
+            .and_then(|v| v.as_str())
+            .ok_or("swarm sign-in: reply missing expiresAt")?,
+    )
+    .ok_or("swarm sign-in: reply expiresAt is not an ISO timestamp")?;
+    let account = value
+        .get("account")
+        .ok_or("swarm sign-in: reply missing account")?;
+    let email = account
+        .get("email")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("swarm sign-in: reply missing account email")?;
+    let display_name = account
+        .get("displayName")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    Ok((
+        token.to_owned(),
+        expires_at_ms,
+        AccountDto {
+            email: email.to_owned(),
+            display_name: display_name.to_owned(),
+        },
+    ))
+}
+
+/// What the tracker answered to an account creation.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum SignupOutcome {
+    Created,
+    /// 409 email_taken — an account with that email exists; sign in instead.
+    Taken,
+    /// 403 signup_closed — the server does not take new accounts.
+    Closed,
+    /// 429.
+    Busy,
+    Offline(String),
+    /// Anything else (400: the email, a password under 10 characters, or
+    /// the name did not pass).
+    Denied(String),
+}
+
+fn signup_outcome(status: u16, body: &str) -> SignupOutcome {
+    let (code, _) = tracker_error(body);
+    match (status, code.as_deref()) {
+        (409, Some("email_taken")) => SignupOutcome::Taken,
+        (403, Some("signup_closed")) => SignupOutcome::Closed,
+        (429, _) => SignupOutcome::Busy,
+        (400, _) => SignupOutcome::Denied(
+            "The account was not created — check the email, a password of at least 10 characters, and a name."
+                .to_owned(),
+        ),
+        (_, Some(code)) => SignupOutcome::Denied(format!(
+            "The account server refused the sign-up ({code})."
+        )),
+        (_, None) => SignupOutcome::Denied(format!(
+            "The account server answered HTTP {status} to the sign-up."
+        )),
     }
 }
 
@@ -794,20 +1011,116 @@ impl TrackerClient {
         }
     }
 
+    /// POST /api/v1/auth/device/login (ADR-019 / tracker ADR-046) —
+    /// MSP1-signed exactly like `device_complete` (no session yet): the
+    /// account's email + password ride in a body signed by the device key,
+    /// and the tracker binds this installation to the account in the same
+    /// request. `move_other` is the user's confirmed answer to an
+    /// [`LoginOutcome::AlreadyBound`].
+    fn device_login(
+        &self,
+        identity: &SwarmIdentity,
+        email: &str,
+        password: &str,
+        move_other: bool,
+    ) -> LoginOutcome {
+        const LOGIN_PATH: &str = "/api/v1/auth/device/login";
+        let mut fields = json!({ "email": email, "password": password });
+        if move_other {
+            fields["move"] = json!(true);
+        }
+        let Some(body) = canonical_json(&fields) else {
+            return LoginOutcome::Denied("swarm sign-in: canonical body".to_owned());
+        };
+        let Ok(auth) = msp1_authorization(&identity.identity, "POST", LOGIN_PATH, &body) else {
+            return LoginOutcome::Denied("swarm sign-in: could not sign the request".to_owned());
+        };
+        match self
+            .agent
+            .post(&format!("{}{LOGIN_PATH}", self.base))
+            .set("content-type", "application/json")
+            .set("authorization", &auth)
+            .send_string(&body)
+        {
+            Ok(resp) => match parse_login_reply(&read_reply_body(resp)) {
+                Ok((token, expires_at_ms, account)) => LoginOutcome::SignedIn {
+                    token,
+                    expires_at_ms,
+                    account,
+                },
+                Err(reason) => LoginOutcome::Denied(reason),
+            },
+            Err(ureq::Error::Status(status, resp)) => login_outcome(status, &read_error_body(resp)),
+            // Transport errors carry no body: the password is not in them.
+            Err(e) => LoginOutcome::Offline(e.to_string()),
+        }
+    }
+
+    /// POST /api/v1/account/signup — plain JSON (the website route takes no
+    /// envelope). The cookie it sets is dropped; the sign-in that follows
+    /// carries the same credentials.
+    fn device_signup(&self, email: &str, password: &str, display_name: &str) -> SignupOutcome {
+        const SIGNUP_PATH: &str = "/api/v1/account/signup";
+        let Some(body) = canonical_json(&json!({
+            "email": email,
+            "password": password,
+            "displayName": display_name,
+        })) else {
+            return SignupOutcome::Denied("swarm sign-up: canonical body".to_owned());
+        };
+        match self
+            .agent
+            .post(&format!("{}{SIGNUP_PATH}", self.base))
+            .set("content-type", "application/json")
+            .send_string(&body)
+        {
+            Ok(_) => SignupOutcome::Created,
+            Err(ureq::Error::Status(status, resp)) => {
+                signup_outcome(status, &read_error_body(resp))
+            }
+            Err(e) => SignupOutcome::Offline(e.to_string()),
+        }
+    }
+
+    /// POST /api/v1/auth/device/logout — MSP1-signed + `x-msp-session`: the
+    /// tracker revokes this installation's binding and ends the session.
+    /// Returns the HTTP status (200 = left the account; 401 = the session
+    /// was already dead, which leaves the same end state).
+    fn device_logout(&self, identity: &SwarmIdentity, session_token: &str) -> Result<u16, String> {
+        const LOGOUT_PATH: &str = "/api/v1/auth/device/logout";
+        let body = canonical_json(&json!({}))
+            .ok_or_else(|| "swarm sign-out: canonical body".to_owned())?;
+        let auth = msp1_authorization(&identity.identity, "POST", LOGOUT_PATH, &body)?;
+        match self
+            .agent
+            .post(&format!("{}{LOGOUT_PATH}", self.base))
+            .set("content-type", "application/json")
+            .set("authorization", &auth)
+            .set("x-msp-session", session_token)
+            .send_string(&body)
+        {
+            Ok(_) => Ok(200),
+            Err(ureq::Error::Status(status, _)) => Ok(status),
+            Err(e) => Err(format!("swarm sign-out: {e}")),
+        }
+    }
+
     /// POST /api/v1/account/machines/{installationId}/heartbeat —
     /// MSP1-signed + `x-msp-session`; body carries the P2 contact info
     /// (migration 0011): the signaling mailbox id (present-means-set —
     /// `Some` maps/shares it, `None` clears it for sharing-off machines)
     /// and the display name (fills an unnamed machine's label once).
     /// Returns the HTTP status (200 = alive; 401/404 = session/binding
-    /// gone).
-    fn heartbeat(
+    /// gone) and, on 200, the session expiry the tracker just moved ahead
+    /// (tracker ADR-046: an account machine stays signed in while it
+    /// heartbeats; a tracker without it answers no expiry).
+    fn heartbeat_reply(
         &self,
         identity: &SwarmIdentity,
         session_token: &str,
         signaling_device_id: Option<&str>,
         display_name: &str,
-    ) -> Result<u16, String> {
+    ) -> Result<HeartbeatReply, String> {
         let path = format!(
             "/api/v1/account/machines/{}/heartbeat",
             identity.installation_id()
@@ -826,8 +1139,34 @@ impl TrackerClient {
             .set("x-msp-session", session_token)
             .send_string(&body)
         {
-            Ok(_) => Ok(200),
-            Err(ureq::Error::Status(status, _)) => Ok(status),
+            Ok(resp) => {
+                let text = read_reply_body(resp);
+                let session_expires_at_ms = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("sessionExpiresAt")
+                            .and_then(|v| v.as_str())
+                            .and_then(parse_iso_ms)
+                    });
+                Ok(HeartbeatReply {
+                    status: 200,
+                    session_expires_at_ms,
+                    machine_gone: false,
+                })
+            }
+            Err(ureq::Error::Status(status, resp)) => {
+                let (code, _) = tracker_error(&read_error_body(resp));
+                let machine_gone = matches!(
+                    (status, code.as_deref()),
+                    (401, Some("unauthorized")) | (404, Some("unknown_machine"))
+                );
+                Ok(HeartbeatReply {
+                    status,
+                    session_expires_at_ms: None,
+                    machine_gone,
+                })
+            }
             Err(e) => Err(format!("swarm heartbeat: {e}")),
         }
     }
@@ -917,6 +1256,46 @@ fn read_error_body(resp: ureq::Response) -> String {
     let mut text = String::new();
     let _ = resp.into_reader().take(4096).read_to_string(&mut text);
     text
+}
+
+/// Read a success response's body, bounded — a sign-in or heartbeat reply
+/// is a few hundred bytes; a huge body is not ours.
+fn read_reply_body(resp: ureq::Response) -> String {
+    let mut text = String::new();
+    let _ = resp.into_reader().take(16_384).read_to_string(&mut text);
+    text
+}
+
+/// The heartbeat's answer ([`TrackerClient::heartbeat_reply`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeartbeatReply {
+    status: u16,
+    /// None when the tracker predates ADR-046 or the reply carried none.
+    session_expires_at_ms: Option<u64>,
+    /// The tracker's OWN answer that this machine's session or binding is
+    /// gone — 401 unauthorized or 404 unknown_machine in its JSON — as
+    /// opposed to a bare 401/404 from something else on the way (a proxy,
+    /// a tracker without the route).
+    machine_gone: bool,
+}
+
+/// How far ahead the tracker's session expiry must be before the stored
+/// copy is rewritten: the heartbeat moves it thirty days ahead every time,
+/// so this is about one rewrite a day, not one a minute.
+const SESSION_REFRESH_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Whether a sign-out decided by the heartbeat ends the trust made in the
+/// account too ([`forget_account_trust`]): the tracker itself said the
+/// session or the binding is gone, or the local session window is over. A
+/// bare 401/404 from something else on the way signs out as well but
+/// forgets nothing — it may be a server that lacks the route, not a
+/// revocation.
+fn heartbeat_ends_trust(decision: HeartbeatDecision, machine_gone: bool) -> bool {
+    match decision {
+        HeartbeatDecision::Expired => true,
+        HeartbeatDecision::NeedsRejoin => machine_gone,
+        HeartbeatDecision::Keep | HeartbeatDecision::Retry => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1026,6 +1405,325 @@ pub fn swarm_rekey(app: AppHandle) -> CmdResult<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Sign-in / sign-out (ADR-019)
+// ---------------------------------------------------------------------------
+
+/// The account server's own bound on an email, checked here so the window
+/// gets a plain message instead of a tracker 400. Lower-cased like the
+/// server does. The server has the final word on the shape.
+fn check_email(email: &str) -> Result<String, String> {
+    let email = email.trim();
+    let reads_as_email = email.len() <= 254
+        && email.bytes().all(|b| b.is_ascii_graphic())
+        && email.matches('@').count() == 1
+        && !email.starts_with('@')
+        && !email.ends_with('@');
+    if reads_as_email {
+        Ok(email.to_ascii_lowercase())
+    } else {
+        Err("Enter the account's email address.".to_owned())
+    }
+}
+
+/// The account server's password bound: 1..=128 characters to sign in, at
+/// least 10 to create an account.
+fn check_password(password: &str, minimum: usize) -> Result<(), String> {
+    let count = password.chars().count();
+    if (minimum..=128).contains(&count) {
+        Ok(())
+    } else if minimum > 1 {
+        Err("Use a password of 10 to 128 characters.".to_owned())
+    } else {
+        Err("Enter the password.".to_owned())
+    }
+}
+
+/// Sign in to an account: this machine joins it by itself. The command
+/// checks the fields, shows `SigningIn`, and hands the work to the sign-in
+/// thread — it does NO network I/O (a sync command runs on the WebView
+/// dispatch thread). Failures arrive later as `Failed` states.
+/// `move_other` is the user's confirmed answer to a `ConfirmMove` state:
+/// take this computer out of the account it is in.
+#[tauri::command]
+pub fn account_login(
+    app: AppHandle,
+    email: String,
+    password: String,
+    move_other: bool,
+) -> CmdResult<()> {
+    let email = check_email(&email)?;
+    check_password(&password, 1)?;
+    let cycle = {
+        let services = app.state::<crate::commands::AppServices>();
+        services.swarm.begin_cycle()
+    };
+    spawn_sign_in(app, cycle, email, password, None, move_other)
+}
+
+/// Create an account and sign into it. One thread: the sign-up request,
+/// then the same sign-in as [`account_login`].
+#[tauri::command]
+pub fn account_signup(
+    app: AppHandle,
+    email: String,
+    password: String,
+    display_name: String,
+) -> CmdResult<()> {
+    let email = check_email(&email)?;
+    check_password(&password, 10)?;
+    let display_name = display_name.trim();
+    if display_name.is_empty() || display_name.chars().count() > 64 {
+        return Err("Enter a name (up to 64 characters).".to_owned());
+    }
+    let cycle = {
+        let services = app.state::<crate::commands::AppServices>();
+        services.swarm.begin_cycle()
+    };
+    spawn_sign_in(
+        app,
+        cycle,
+        email,
+        password,
+        Some(display_name.to_owned()),
+        false,
+    )
+}
+
+/// Sign out: this computer leaves its account — locally at once (the
+/// window returns to the sign-in screen, the trust made in the account is
+/// forgotten), and best effort on the tracker, where the binding is
+/// revoked and the session ended. If that request is lost the dashboard's
+/// revoke is the fallback, and the session dies by its own expiry.
+#[tauri::command]
+pub fn account_logout(app: AppHandle) -> CmdResult<()> {
+    let dto = {
+        let services = app.state::<crate::commands::AppServices>();
+        let swarm = &services.swarm;
+        let mut guard = swarm.state.lock().expect("swarm state");
+        swarm.cycle.fetch_add(1, Ordering::SeqCst);
+        swarm.join_cancel.store(true, Ordering::SeqCst);
+        *guard = SwarmState::NotJoined;
+        guard.clone()
+    };
+    // Credstore I/O and file changes after the state lock drops (the
+    // swarm_leave ordering). The token is read before it is cleared — only
+    // to end it on the tracker.
+    let session = load_session(&crate::credstore::WindowsCredStore);
+    clear_session(&crate::credstore::WindowsCredStore);
+    let forgotten = forget_account_trust(&app);
+    eprintln!("[swarm] signed out ({forgotten} pairings forgotten)");
+    app.state::<crate::commands::AppServices>()
+        .account_directory
+        .clear();
+    let _ = app.emit(crate::commands::events::SWARM, dto);
+    if let Some(session) = session {
+        match SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore) {
+            Ok(identity) => {
+                let _ = std::thread::Builder::new()
+                    .name("swarm-sign-out".into())
+                    .spawn(move || {
+                        if let Err(reason) =
+                            TrackerClient::new().device_logout(&identity, &session.token)
+                        {
+                            eprintln!("[swarm] sign-out did not reach the server: {reason}");
+                        }
+                    });
+            }
+            Err(reason) => eprintln!("[swarm] sign-out: no device identity: {reason}"),
+        }
+    }
+    Ok(())
+}
+
+/// Leaving an account ends the trust made in it: account machines pair
+/// with each other silently (ADR-019), so a pairing here means "this
+/// machine was in their account". Every pairing is forgotten — the secret
+/// is shared, so this cuts both directions — with a pairing event per
+/// machine (the window re-reads its list), and a sign-in makes them again
+/// with the new account's machines. Returns how many there were.
+fn forget_account_trust(app: &AppHandle) -> usize {
+    let pairings = crate::chat::pairings(app);
+    let count = pairings.len();
+    for pairing in &pairings {
+        crate::chat::remove_pairing(app, &pairing.code);
+        let _ = app.emit(
+            crate::commands::events::PAIRING,
+            Some(json!({ "device_id": pairing.code, "paired": false })),
+        );
+    }
+    count
+}
+
+/// The sign-in worker: identity + (optional) sign-up + the signed login,
+/// off the UI thread. The password lives on this thread's stack for its
+/// requests and is dropped with it — never stored, logged, or put in a
+/// state. Returns Err only when the thread itself could not spawn.
+fn spawn_sign_in(
+    app: AppHandle,
+    cycle: u64,
+    email: String,
+    password: String,
+    display_name: Option<String>,
+    move_other: bool,
+) -> CmdResult<()> {
+    std::thread::Builder::new()
+        .name("swarm-sign-in".into())
+        .spawn(move || {
+            if !apply_state(&app, cycle, SwarmState::SigningIn) {
+                return;
+            }
+            let identity = match SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore)
+            {
+                Ok(identity) => identity,
+                Err(reason) => {
+                    apply_state(&app, cycle, SwarmState::Failed { reason });
+                    return;
+                }
+            };
+            let client = TrackerClient::new();
+            if let Some(name) = display_name.as_deref() {
+                let failure = match client.device_signup(&email, &password, name) {
+                    SignupOutcome::Created => None,
+                    SignupOutcome::Taken => Some(SwarmState::Failed {
+                        reason: "An account with that email already exists — sign in instead."
+                            .to_owned(),
+                    }),
+                    SignupOutcome::Closed => Some(SwarmState::Failed {
+                        reason: "This server does not take new accounts.".to_owned(),
+                    }),
+                    SignupOutcome::Busy => Some(busy_failure()),
+                    SignupOutcome::Offline(reason) => Some(offline_failure("sign-up", &reason)),
+                    SignupOutcome::Denied(reason) => Some(SwarmState::Failed { reason }),
+                };
+                if let Some(failure) = failure {
+                    apply_state(&app, cycle, failure);
+                    return;
+                }
+            }
+            // Introduce this machine's key to the tracker — the sign-in
+            // envelope is verified against the key registered here. The
+            // pairing code this mints is not used.
+            if let Err(reason) = client.device_start(&identity) {
+                eprintln!("[swarm] sign-in could not introduce this machine: {reason}");
+                let failure = if reason.contains("429") {
+                    busy_failure()
+                } else {
+                    offline_failure("sign-in", &reason)
+                };
+                apply_state(&app, cycle, failure);
+                return;
+            }
+            match client.device_login(&identity, &email, &password, move_other) {
+                LoginOutcome::SignedIn {
+                    token,
+                    expires_at_ms,
+                    account,
+                } => {
+                    let outcome = {
+                        let services = app.state::<crate::commands::AppServices>();
+                        complete_approved(
+                            &services.swarm,
+                            &crate::credstore::WindowsCredStore,
+                            cycle,
+                            identity.installation_id(),
+                            SessionDoc {
+                                v: 1,
+                                token,
+                                expires_at_ms,
+                                account: Some(account),
+                            },
+                        )
+                    };
+                    match outcome {
+                        Approval::Applied(dto) => {
+                            let signed_in_as = match &dto {
+                                SwarmState::Joined { account, .. } => account
+                                    .as_ref()
+                                    .map(|account| account.email.as_str())
+                                    .unwrap_or("<unknown>"),
+                                _ => "<unknown>",
+                            };
+                            eprintln!(
+                                "[swarm] signed in as {signed_in_as}{}",
+                                if move_other {
+                                    " (moved from another account)"
+                                } else {
+                                    ""
+                                }
+                            );
+                            let _ = app.emit(crate::commands::events::SWARM, dto);
+                            // A confirmed move: the old account's trust is
+                            // over (the tracker already moved the binding).
+                            if move_other {
+                                forget_account_trust(&app);
+                            }
+                            let _ = spawn_heartbeat(app, identity, cycle);
+                        }
+                        Approval::Stale => {}
+                        Approval::SaveFailed(reason) => {
+                            eprintln!("[swarm] sign-in: the session could not be saved: {reason}");
+                            apply_state(&app, cycle, SwarmState::Failed { reason });
+                        }
+                    }
+                }
+                LoginOutcome::BadCredentials => {
+                    eprintln!("[swarm] sign-in: wrong email or password");
+                    apply_state(
+                        &app,
+                        cycle,
+                        SwarmState::Failed {
+                            reason: "Wrong email or password.".to_owned(),
+                        },
+                    );
+                }
+                LoginOutcome::AlreadyBound { owner } => {
+                    eprintln!(
+                        "[swarm] sign-in: this computer is in another account ({})",
+                        owner.as_deref().unwrap_or("unknown")
+                    );
+                    apply_state(
+                        &app,
+                        cycle,
+                        SwarmState::ConfirmMove {
+                            owner: owner.unwrap_or_else(|| "another account".to_owned()),
+                        },
+                    );
+                }
+                LoginOutcome::Busy => {
+                    eprintln!("[swarm] sign-in: the server's attempt limit for this minute");
+                    apply_state(&app, cycle, busy_failure());
+                }
+                LoginOutcome::Offline(reason) => {
+                    apply_state(&app, cycle, offline_failure("sign-in", &reason));
+                }
+                LoginOutcome::Denied(reason) => {
+                    eprintln!("[swarm] sign-in refused: {reason}");
+                    apply_state(&app, cycle, SwarmState::Failed { reason });
+                }
+            }
+        })
+        .map_err(|e| format!("swarm sign-in: couldn't start the sign-in task: {e}"))
+        .map(|_| ())
+}
+
+/// `Failed` for a 429: the server's per-minute bound on attempts.
+fn busy_failure() -> SwarmState {
+    SwarmState::Failed {
+        reason: "Too many attempts — wait a minute and try again.".to_owned(),
+    }
+}
+
+/// `Failed` for a request that never reached the server. The transport's
+/// reason goes to the error log only (it can name the server URL; the
+/// window gets the plain sentence).
+fn offline_failure(step: &str, reason: &str) -> SwarmState {
+    eprintln!("[swarm] {step} did not reach the account server: {reason}");
+    SwarmState::Failed {
+        reason: "Can't reach the account server. Check the connection and try again.".to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Background threads (directory-poller pattern: named thread, app.state
 // each tick, AtomicBool cancel; dies with the process by design)
 // ---------------------------------------------------------------------------
@@ -1068,6 +1766,7 @@ fn complete_approved(
         SwarmState::Joined {
             installation_id,
             session_expires_at_ms: session.expires_at_ms,
+            account: session.account.clone(),
         },
     ) {
         Some(dto) => Approval::Applied(dto),
@@ -1156,6 +1855,7 @@ fn spawn_join(app: AppHandle, cycle: u64) -> CmdResult<()> {
                                     v: 1,
                                     token,
                                     expires_at_ms: session_expires,
+                                    account: None,
                                 },
                             )
                         };
@@ -1264,7 +1964,7 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
             loop {
                 std::thread::sleep(DIRECTORY_POLL_PERIOD);
                 tick = tick.wrapping_add(1);
-                let (session_token, session_expires, contact) = {
+                let (session_token, session_expires, contact, from_sign_in) = {
                     let services = app.state::<crate::commands::AppServices>();
                     if services.swarm.cycle.load(Ordering::SeqCst) != cycle {
                         return;
@@ -1294,9 +1994,16 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             } else {
                                 None
                             };
-                            let name =
-                                crate::commands::display_name(settings).to_owned();
-                            (session.token, session_expires_at_ms, (signaling, name))
+                            let name = crate::commands::display_name(settings).to_owned();
+                            // ADR-019: only a session that came from the
+                            // sign-in carries account trust to end.
+                            let from_sign_in = session.account.is_some();
+                            (
+                                session.token,
+                                session_expires_at_ms,
+                                (signaling, name),
+                                from_sign_in,
+                            )
                         }
                         _ => return, // superseded by a newer cycle's state
                     }
@@ -1318,7 +2025,8 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                                 .account_directory
                                 .update(&identity.installation_id(), machines.clone());
                         }
-                        let _ = app.emit(crate::commands::events::ACCOUNT_DIRECTORY, Some(machines));
+                        let _ =
+                            app.emit(crate::commands::events::ACCOUNT_DIRECTORY, Some(machines));
                         let _ = crate::chat::prune_account_intents(&app, &present);
                     }
                     Err(Some(401)) | Err(Some(404)) => {
@@ -1338,12 +2046,23 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                     continue;
                 }
                 let (signaling, name) = &contact;
-                let status = client
-                    .heartbeat(&identity, &session_token, signaling.as_deref(), name)
+                let reply = client
+                    .heartbeat_reply(&identity, &session_token, signaling.as_deref(), name)
                     .ok();
+                let status = reply.as_ref().map(|reply| reply.status);
                 let decision = heartbeat_decision(status, session_expires, now_ms());
                 match decision {
-                    HeartbeatDecision::Keep | HeartbeatDecision::Retry => continue,
+                    HeartbeatDecision::Keep | HeartbeatDecision::Retry => {
+                        refresh_session_expiry(
+                            &app,
+                            cycle,
+                            &identity.installation_id(),
+                            &session_token,
+                            session_expires,
+                            reply.and_then(|reply| reply.session_expires_at_ms),
+                        );
+                        continue;
+                    }
                     HeartbeatDecision::NeedsRejoin | HeartbeatDecision::Expired => {
                         clear_session(&crate::credstore::WindowsCredStore);
                         // Membership is gone: the directory cache dies with
@@ -1352,12 +2071,30 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                         app.state::<crate::commands::AppServices>()
                             .account_directory
                             .clear();
+                        // ADR-019: when the ACCOUNT really ended for this
+                        // machine, the trust made in it ends with it.
+                        if from_sign_in
+                            && heartbeat_ends_trust(
+                                decision,
+                                reply.is_some_and(|reply| reply.machine_gone),
+                            )
+                        {
+                            forget_account_trust(&app);
+                        }
                         let reason = if matches!(decision, HeartbeatDecision::Expired) {
-                            "The swarm session expired (24 h) — rejoin from Config → Swarm."
+                            "The account session on this computer ran out — sign in again."
                                 .to_owned()
                         } else {
-                            "This machine was removed from the swarm on the website (or its session was revoked) — rejoin from Config → Swarm.".to_owned()
+                            "This computer was removed from its account (or its session was \
+                             revoked) — sign in again."
+                                .to_owned()
                         };
+                        eprintln!(
+                            "[swarm] the account ended for this computer ({:?}, tracker said \
+                             gone: {})",
+                            decision,
+                            reply.is_some_and(|reply| reply.machine_gone)
+                        );
                         if apply_state(
                             &app,
                             cycle,
@@ -1401,7 +2138,8 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
 /// silently.
 fn heartbeat_missing_session(app: &AppHandle, cycle: u64) {
     let reason =
-        "The saved swarm session is missing or unreadable — rejoin from Config → Swarm.".to_owned();
+        "The saved account session on this computer is missing or unreadable — sign in again."
+            .to_owned();
     if apply_state(
         app,
         cycle,
@@ -1416,10 +2154,55 @@ fn heartbeat_missing_session(app: &AppHandle, cycle: u64) {
     }
 }
 
+/// The tracker moved the session's expiry ahead (tracker ADR-046): store
+/// the new time when it is at least [`SESSION_REFRESH_MS`] beyond the
+/// stored one, and tell the window. A session replaced meanwhile (a
+/// sign-out, a new sign-in) is left alone.
+fn refresh_session_expiry(
+    app: &AppHandle,
+    cycle: u64,
+    installation_id: &str,
+    session_token: &str,
+    stored_expires_at_ms: u64,
+    server_expires_at_ms: Option<u64>,
+) {
+    let Some(fresh) = server_expires_at_ms
+        .filter(|fresh| *fresh >= stored_expires_at_ms.saturating_add(SESSION_REFRESH_MS))
+    else {
+        return;
+    };
+    let creds = &crate::credstore::WindowsCredStore;
+    let Some(mut session) = load_session(creds) else {
+        return;
+    };
+    if session.token != session_token
+        || !app
+            .state::<crate::commands::AppServices>()
+            .swarm
+            .cycle_current(cycle)
+    {
+        return;
+    }
+    session.expires_at_ms = fresh;
+    if save_session(creds, &session).is_err() {
+        return;
+    }
+    apply_state(
+        app,
+        cycle,
+        SwarmState::Joined {
+            installation_id: installation_id.to_owned(),
+            session_expires_at_ms: fresh,
+            account: session.account,
+        },
+    );
+}
+
 /// Startup restore: a surviving credstore session picks up where the last
-/// run left off (Joined + heartbeat), or reports NeedsRejoin when the 24 h
-/// window is over (no auto-refresh by design — ADR-013 P1). Only runs when
-/// nothing else has touched the swarm yet this run.
+/// run left off (Joined + heartbeat), or reports NeedsRejoin when its
+/// window is over (no silent renewal without the tracker — ADR-019: the
+/// sign-in screen returns with the reason). Only runs when nothing else
+/// has touched the swarm yet this run.
 pub fn spawn_startup(app: AppHandle) {
     std::thread::Builder::new()
         .name("swarm-restore".into())
@@ -1449,12 +2232,15 @@ pub fn spawn_startup(app: AppHandle) {
                     let cycle = swarm.begin_cycle();
                     let next = if expired {
                         SwarmState::NeedsRejoin {
-                            reason: "The swarm session expired while the app was closed — rejoin from Config → Swarm.".to_owned(),
+                            reason: "The account session on this computer ran out while the app \
+                                     was closed — sign in again."
+                                .to_owned(),
                         }
                     } else {
                         SwarmState::Joined {
                             installation_id: identity.installation_id(),
                             session_expires_at_ms: session.expires_at_ms,
+                            account: session.account.clone(),
                         }
                     };
                     *guard = next.clone();
@@ -1466,6 +2252,11 @@ pub fn spawn_startup(app: AppHandle) {
             };
             if expired {
                 clear_session(&crate::credstore::WindowsCredStore);
+                // A session that came from the sign-in carried the
+                // account's trust; its window is over, so is that trust.
+                if session.account.is_some() {
+                    forget_account_trust(&app);
+                }
             }
             let _ = app.emit(crate::commands::events::SWARM, next.clone());
             if matches!(next, SwarmState::Joined { .. }) {
@@ -1524,6 +2315,7 @@ mod tests {
             v: 1,
             token: "a".repeat(64),
             expires_at_ms: 1,
+            account: None,
         };
         let dbg = format!("{doc:?}");
         assert!(dbg.contains("<redacted>"));
@@ -1540,6 +2332,7 @@ mod tests {
                 v: 1,
                 token: "t".repeat(64),
                 expires_at_ms: 42,
+                account: None,
             },
         )
         .unwrap();
@@ -1678,6 +2471,477 @@ mod tests {
         assert!(!join_expired(1_000, 999));
         assert!(join_expired(1_000, 1_000)); // boundary counts as expired
         assert!(join_expired(1_000, 2_000));
+    }
+
+    // -- sign-in (ADR-019): the account server's answers --------------------
+
+    #[test]
+    fn login_outcome_classifies_the_trackers_answers() {
+        assert_eq!(
+            login_outcome(
+                401,
+                r#"{"error":{"code":"invalid_credentials","message":"invalid email or password"}}"#
+            ),
+            LoginOutcome::BadCredentials
+        );
+        assert_eq!(
+            login_outcome(
+                409,
+                r#"{"error":{"code":"already_bound","message":"device is already bound to another account (a***@example.com)"}}"#
+            ),
+            LoginOutcome::AlreadyBound {
+                owner: Some("a***@example.com".to_owned())
+            }
+        );
+        // No readable masked email in the message: the window names no account.
+        assert_eq!(
+            login_outcome(
+                409,
+                r#"{"error":{"code":"already_bound","message":"device is already bound to another account"}}"#
+            ),
+            LoginOutcome::AlreadyBound { owner: None }
+        );
+        assert_eq!(
+            login_outcome(429, r#"{"error":{"code":"rate_limited"}}"#),
+            LoginOutcome::Busy
+        );
+        assert!(
+            matches!(
+                login_outcome(400, r#"{"error":{"code":"stale_timestamp"}}"#),
+                LoginOutcome::Denied(reason) if reason.contains("clock")
+            ),
+            "a stale timestamp is this machine's clock"
+        );
+        assert!(
+            matches!(
+                login_outcome(401, r#"{"error":{"code":"unknown_installation"}}"#),
+                LoginOutcome::Denied(reason) if reason.contains("unknown_installation")
+            ),
+            "the code is named, the message is not echoed"
+        );
+        // Not the tracker's JSON at all (a proxy's error page).
+        assert_eq!(
+            login_outcome(502, "<html>Bad Gateway</html>"),
+            LoginOutcome::Denied("The account server answered HTTP 502 to the sign-in.".to_owned())
+        );
+    }
+
+    #[test]
+    fn masked_owner_reads_only_a_masked_email() {
+        assert_eq!(
+            masked_owner("device is already bound to another account (a***@example.com)")
+                .as_deref(),
+            Some("a***@example.com")
+        );
+        // Two addresses, an empty pair, none at all, an overlong one, and a
+        // string without the mask are all "no readable account".
+        assert_eq!(
+            masked_owner("bound (a***@example.com, b***@example.com)"),
+            None
+        );
+        assert_eq!(masked_owner("bound ()"), None);
+        assert_eq!(masked_owner("bound to another account"), None);
+        assert_eq!(
+            masked_owner(&format!("({}***@example.com)", "x".repeat(300))),
+            None
+        );
+        assert_eq!(masked_owner("bound (someone@example.com)"), None);
+    }
+
+    #[test]
+    fn login_reply_parses_and_fails_closed() {
+        let ok = parse_login_reply(
+            r#"{"token":"ab","expiresAt":"2030-01-01T00:00:00.000Z","account":{"userId":"u1","email":"someone@example.com","displayName":"Someone"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            (
+                "ab".to_owned(),
+                parse_iso_ms("2030-01-01T00:00:00.000Z").unwrap(),
+                AccountDto {
+                    email: "someone@example.com".to_owned(),
+                    display_name: "Someone".to_owned(),
+                }
+            )
+        );
+        assert!(
+            parse_login_reply(
+                r#"{"expiresAt":"2030-01-01T00:00:00.000Z","account":{"email":"e@x.com"}}"#
+            )
+            .is_err(),
+            "no token"
+        );
+        assert!(
+            parse_login_reply(r#"{"token":"ab","expiresAt":"2030-01-01T00:00:00.000Z"}"#).is_err(),
+            "no account"
+        );
+        assert!(
+            parse_login_reply(
+                r#"{"token":"ab","expiresAt":"2030-01-01T00:00:00.000Z","account":{}}"#
+            )
+            .is_err(),
+            "no account email"
+        );
+        assert!(
+            parse_login_reply(
+                r#"{"token":"ab","expiresAt":"yesterday","account":{"email":"e@x.com"}}"#
+            )
+            .is_err(),
+            "no ISO expiry"
+        );
+        assert!(parse_login_reply("not json").is_err());
+    }
+
+    #[test]
+    fn signup_outcome_classifies_the_trackers_answers() {
+        assert_eq!(
+            signup_outcome(409, r#"{"error":{"code":"email_taken"}}"#),
+            SignupOutcome::Taken
+        );
+        assert_eq!(
+            signup_outcome(403, r#"{"error":{"code":"signup_closed"}}"#),
+            SignupOutcome::Closed
+        );
+        assert_eq!(
+            signup_outcome(429, r#"{"error":{"code":"rate_limited"}}"#),
+            SignupOutcome::Busy
+        );
+        assert!(
+            matches!(
+                signup_outcome(400, r#"{"error":{"code":"invalid_body"}}"#),
+                SignupOutcome::Denied(reason) if reason.contains("10 characters")
+            ),
+            "a failed sign-up names the server's bounds"
+        );
+        assert_eq!(
+            signup_outcome(500, ""),
+            SignupOutcome::Denied(
+                "The account server answered HTTP 500 to the sign-up.".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn sign_in_fields_are_checked_before_any_request() {
+        assert_eq!(
+            check_email("  Someone@Example.COM ").unwrap(),
+            "someone@example.com"
+        );
+        assert!(check_email("no-at-sign").is_err());
+        assert!(check_email("a@b@c").is_err());
+        assert!(check_email("@example.com").is_err());
+        assert!(check_email(&format!("{}@example.com", "a".repeat(254))).is_err());
+        assert!(check_email("ünïcode@example.com").is_err());
+        assert_eq!(check_password("x", 1), Ok(()));
+        assert_eq!(check_password("", 1), Err("Enter the password.".to_owned()));
+        assert_eq!(
+            check_password("123456789", 10),
+            Err("Use a password of 10 to 128 characters.".to_owned())
+        );
+        assert_eq!(
+            check_password(&"p".repeat(129), 1),
+            Err("Enter the password.".to_owned())
+        );
+    }
+
+    #[test]
+    fn only_a_real_account_end_forgets_trust() {
+        assert!(heartbeat_ends_trust(HeartbeatDecision::Expired, false));
+        assert!(heartbeat_ends_trust(HeartbeatDecision::NeedsRejoin, true));
+        // A bare 401/404 from something on the way signs out, forgets nothing.
+        assert!(!heartbeat_ends_trust(HeartbeatDecision::NeedsRejoin, false));
+        assert!(!heartbeat_ends_trust(HeartbeatDecision::Keep, true));
+        assert!(!heartbeat_ends_trust(HeartbeatDecision::Retry, true));
+    }
+
+    #[test]
+    fn session_doc_from_before_sign_in_still_loads() {
+        let doc: SessionDoc =
+            serde_json::from_str(r#"{"v":1,"token":"abc","expires_at_ms":5}"#).unwrap();
+        assert_eq!(doc.account, None);
+        assert_eq!(doc.expires_at_ms, 5);
+        let with_account: SessionDoc = serde_json::from_str(
+            r#"{"v":1,"token":"abc","expires_at_ms":5,"account":{"email":"e@x.com","display_name":"E"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_account.account.map(|account| account.email),
+            Some("e@x.com".to_owned())
+        );
+    }
+
+    #[test]
+    fn swarm_state_serializes_the_sign_in_variants() {
+        assert_eq!(
+            serde_json::to_value(SwarmState::SigningIn).unwrap(),
+            json!({ "status": "signing_in" })
+        );
+        assert_eq!(
+            serde_json::to_value(SwarmState::ConfirmMove {
+                owner: "a***@example.com".to_owned()
+            })
+            .unwrap(),
+            json!({ "status": "confirm_move", "owner": "a***@example.com" })
+        );
+        let joined = serde_json::to_value(SwarmState::Joined {
+            installation_id: "i".to_owned(),
+            session_expires_at_ms: 1,
+            account: Some(AccountDto {
+                email: "e@x.com".to_owned(),
+                display_name: "E".to_owned(),
+            }),
+        })
+        .unwrap();
+        assert_eq!(joined["status"], "joined");
+        assert_eq!(
+            joined["account"],
+            json!({ "email": "e@x.com", "display_name": "E" })
+        );
+    }
+
+    #[test]
+    fn sign_in_wire_contract_against_a_stub_tracker() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: std::sync::Arc<Mutex<Vec<CapturedRequest>>> = Default::default();
+        let sink = captured.clone();
+
+        // sign-up → 201; device/start → 200; login → 409 already_bound, then
+        // 200 with a session; heartbeat → 200 with the moved expiry, the
+        // tracker's own 404, a bare 404, its own 401; logout → 200.
+        std::thread::spawn(move || {
+            let created = http_response(
+                "201 Created",
+                r#"{"userId":"u1","email":"someone@example.com","displayName":"Test User","signedIn":true}"#,
+            );
+            let start = http_response(
+                "200 OK",
+                r#"{"deviceCode":"882c895e6a1d4f7bb1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4","userCode":"AB2CDEFG","verifyUrl":"https://example.com/verify","expiresAt":"2030-01-01T00:00:00.000Z"}"#,
+            );
+            let bound = http_response(
+                "409 Conflict",
+                r#"{"error":{"code":"already_bound","message":"device is already bound to another account (a***@example.com)"}}"#,
+            );
+            let signed_in = http_response(
+                "200 OK",
+                r#"{"token":"77aa11223344556677889900aabbccddeeff00112233445566778899aabbccdd","expiresAt":"2030-01-01T00:00:00.000Z","account":{"userId":"u1","email":"someone@example.com","displayName":"Test User"}}"#,
+            );
+            let beat = http_response(
+                "200 OK",
+                r#"{"seenAt":"2026-11-29T10:00:00.000Z","sessionExpiresAt":"2030-03-01T00:00:00.000Z"}"#,
+            );
+            let gone_json = http_response(
+                "404 Not Found",
+                r#"{"error":{"code":"unknown_machine","message":"no active machine with that id"}}"#,
+            );
+            let gone_html =
+                "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned();
+            let dead_json = http_response(
+                "401 Unauthorized",
+                r#"{"error":{"code":"unauthorized","message":"session token invalid, expired, or mismatched"}}"#,
+            );
+            let left = http_response("200 OK", r#"{"ok":true}"#);
+            let script: [&str; 9] = [
+                &created, &start, &bound, &signed_in, &beat, &gone_json, &gone_html, &dead_json,
+                &left,
+            ];
+            for response in script {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let request = serve_exchange(stream, Some(response));
+                sink.lock().unwrap_or_else(|p| p.into_inner()).push(request);
+            }
+        });
+
+        unsafe { std::env::set_var("DEEPFLUX_TRACKER_URL", format!("http://{addr}")) };
+        let identity = SwarmIdentity::load_or_create(&InMemorySessionStore::default()).unwrap();
+        let client = TrackerClient::new();
+
+        assert_eq!(
+            client.device_signup("someone@example.com", "correct-horse-battery", "Test User"),
+            SignupOutcome::Created
+        );
+        client.device_start(&identity).unwrap();
+        assert_eq!(
+            client.device_login(
+                &identity,
+                "someone@example.com",
+                "correct-horse-battery",
+                false
+            ),
+            LoginOutcome::AlreadyBound {
+                owner: Some("a***@example.com".to_owned())
+            }
+        );
+        let account = AccountDto {
+            email: "someone@example.com".to_owned(),
+            display_name: "Test User".to_owned(),
+        };
+        let token = match client.device_login(
+            &identity,
+            "someone@example.com",
+            "correct-horse-battery",
+            true,
+        ) {
+            LoginOutcome::SignedIn {
+                token,
+                expires_at_ms,
+                account: signed,
+            } => {
+                assert_eq!(signed, account);
+                assert_eq!(
+                    expires_at_ms,
+                    parse_iso_ms("2030-01-01T00:00:00.000Z").unwrap()
+                );
+                token
+            }
+            other => panic!("expected a sign-in, got {other:?}"),
+        };
+        // Debug names the outcome and the account, never the bearer.
+        let shown = format!(
+            "{:?}",
+            LoginOutcome::SignedIn {
+                token: token.clone(),
+                expires_at_ms: 1,
+                account
+            }
+        );
+        assert!(shown.contains("Test User") && !shown.contains(&token));
+
+        let beat_path = format!(
+            "/api/v1/account/machines/{}/heartbeat",
+            identity.installation_id()
+        );
+        let fresh = parse_iso_ms("2030-03-01T00:00:00.000Z");
+        assert_eq!(
+            client
+                .heartbeat_reply(&identity, &token, None, "Test Rig")
+                .unwrap(),
+            HeartbeatReply {
+                status: 200,
+                session_expires_at_ms: fresh,
+                machine_gone: false
+            }
+        );
+        assert_eq!(
+            client
+                .heartbeat_reply(&identity, &token, None, "Test Rig")
+                .unwrap(),
+            HeartbeatReply {
+                status: 404,
+                session_expires_at_ms: None,
+                machine_gone: true
+            },
+            "the tracker's own unknown_machine"
+        );
+        assert_eq!(
+            client
+                .heartbeat_reply(&identity, &token, None, "Test Rig")
+                .unwrap(),
+            HeartbeatReply {
+                status: 404,
+                session_expires_at_ms: None,
+                machine_gone: false
+            },
+            "a bare 404 is not the tracker saying the machine is gone"
+        );
+        assert_eq!(
+            client
+                .heartbeat_reply(&identity, &token, None, "Test Rig")
+                .unwrap(),
+            HeartbeatReply {
+                status: 401,
+                session_expires_at_ms: None,
+                machine_gone: true
+            }
+        );
+        assert_eq!(client.device_logout(&identity, &token).unwrap(), 200);
+
+        unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
+
+        let requests = captured.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(requests.len(), 9);
+        let paths: Vec<String> = requests.iter().map(|r| r.path.clone()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/api/v1/account/signup",
+                "/api/v1/auth/device/start",
+                "/api/v1/auth/device/login",
+                "/api/v1/auth/device/login",
+                beat_path.as_str(),
+                beat_path.as_str(),
+                beat_path.as_str(),
+                beat_path.as_str(),
+                "/api/v1/auth/device/logout",
+            ]
+        );
+
+        // Bodies are canonical-compact JSON, byte-exact — the password is in
+        // the body and nowhere else on the wire.
+        assert_eq!(
+            requests[0].body,
+            canonical_json(&json!({
+                "email": "someone@example.com",
+                "password": "correct-horse-battery",
+                "displayName": "Test User",
+            }))
+            .unwrap()
+        );
+        assert_eq!(
+            requests[2].body,
+            r#"{"email":"someone@example.com","password":"correct-horse-battery"}"#
+        );
+        assert_eq!(
+            requests[3].body,
+            r#"{"email":"someone@example.com","move":true,"password":"correct-horse-battery"}"#
+        );
+        assert_eq!(requests[8].body, "{}");
+        for request in requests.iter() {
+            assert_eq!(request.header("content-type"), Some("application/json"));
+            assert!(
+                request
+                    .headers
+                    .iter()
+                    .all(|(_, value)| !value.contains("correct-horse-battery")),
+                "the password never travels in a header"
+            );
+        }
+
+        // The sign-up is the website's plain route: no envelope, no session.
+        assert_eq!(requests[0].header("authorization"), None);
+        assert_eq!(requests[0].header("x-msp-session"), None);
+        // The sign-in is signed and carries no session yet.
+        for request in &requests[2..4] {
+            assert_eq!(request.header("x-msp-session"), None);
+        }
+        // Heartbeat and logout carry the session the sign-in minted.
+        for request in &requests[4..8] {
+            assert_eq!(request.header("x-msp-session"), Some(token.as_str()));
+        }
+
+        // Every signed request: an MSP1 envelope naming its own path,
+        // verified against this machine's key.
+        for (request, path) in [
+            (&requests[2], "/api/v1/auth/device/login"),
+            (&requests[3], "/api/v1/auth/device/login"),
+            (&requests[4], beat_path.as_str()),
+            (&requests[8], "/api/v1/auth/device/logout"),
+        ] {
+            let auth = request.header("authorization").unwrap();
+            let encoded = auth.strip_prefix("MSP1 ").expect("MSP1 prefix");
+            let decoded = URL_SAFE_NO_PAD.decode(encoded).unwrap();
+            let envelope: SignedEnvelope =
+                serde_json::from_str(&String::from_utf8(decoded).unwrap()).unwrap();
+            assert_eq!(envelope.method, "POST");
+            assert_eq!(envelope.path, path);
+            assert_eq!(envelope.installation_id, identity.installation_id());
+            assert!(envelope.verify(&identity.identity.verifying_key()));
+        }
     }
 
     #[test]
@@ -1871,6 +3135,7 @@ mod tests {
                     SwarmState::Joined {
                         installation_id: "9ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2".to_owned(),
                         session_expires_at_ms: u64::MAX,
+                        account: None,
                     }
                 )
                 .is_some()
@@ -1889,6 +3154,7 @@ mod tests {
             v: 1,
             token: "old".to_owned(),
             expires_at_ms: 7,
+            account: None,
         };
         save_session(&creds, &sentinel).unwrap();
 
@@ -1905,6 +3171,7 @@ mod tests {
                 v: 1,
                 token: "new".to_owned(),
                 expires_at_ms: 9,
+                account: None,
             },
         ) {
             Approval::Stale => {}
@@ -1927,6 +3194,7 @@ mod tests {
                 v: 1,
                 token: "new".to_owned(),
                 expires_at_ms: 9,
+                account: None,
             },
         ) {
             Approval::Applied(dto) => assert!(matches!(dto, SwarmState::Joined { .. })),
@@ -2146,8 +3414,9 @@ mod tests {
         // -- heartbeat -------------------------------------------------------
         assert_eq!(
             client
-                .heartbeat(&identity, &token, Some("0123456789abcdef"), "Test Rig")
-                .unwrap(),
+                .heartbeat_reply(&identity, &token, Some("0123456789abcdef"), "Test Rig")
+                .unwrap()
+                .status,
             200
         );
 
@@ -2468,14 +3737,16 @@ mod tests {
         let sig_b = "b1a2c3d4e5f60718";
         assert_eq!(
             client
-                .heartbeat(&identity_a, &token_a, Some(sig_a), "Smoke A")
-                .unwrap(),
+                .heartbeat_reply(&identity_a, &token_a, Some(sig_a), "Smoke A")
+                .unwrap()
+                .status,
             200
         );
         assert_eq!(
             client
-                .heartbeat(&identity_b, &token_b, Some(sig_b), "Smoke B")
-                .unwrap(),
+                .heartbeat_reply(&identity_b, &token_b, Some(sig_b), "Smoke B")
+                .unwrap()
+                .status,
             200
         );
 
@@ -2509,8 +3780,9 @@ mod tests {
         assert_eq!(status, 200, "revoke A failed: {body}");
         assert_eq!(
             client
-                .heartbeat(&identity_a, &token_a, Some(sig_a), "Smoke A")
-                .unwrap(),
+                .heartbeat_reply(&identity_a, &token_a, Some(sig_a), "Smoke A")
+                .unwrap()
+                .status,
             404
         );
         let directory = client
