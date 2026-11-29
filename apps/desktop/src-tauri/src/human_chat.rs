@@ -368,6 +368,16 @@ pub fn spawn(app: AppHandle) {
     }
 }
 
+/// The wait of the run loop's "look at the server again" branch (ADR-019):
+/// until `at`, or ready at once when there is none — the branch's own
+/// precondition keeps that case from ever being polled. `select!` builds
+/// EVERY branch's future before it looks at any precondition, so the
+/// deadline must not be unwrapped in the branch itself (that killed this
+/// thread on every start, once).
+fn recheck_sleep(at: Option<tokio::time::Instant>) -> tokio::time::Sleep {
+    tokio::time::sleep_until(at.unwrap_or_else(tokio::time::Instant::now))
+}
+
 /// The node thread's run loop: owns the current node + its event forwarder,
 /// pumps control requests out and translated node events in. A generation
 /// counter tags every forwarded event so a torn-down node's late events can
@@ -383,7 +393,7 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
 
     'run: loop {
         tokio::select! {
-            _ = tokio::time::sleep_until(hub_recheck_at.unwrap()), if hub_recheck_at.is_some() => {
+            _ = recheck_sleep(hub_recheck_at), if hub_recheck_at.is_some() => {
                 // The join arm looks at the server again; it is not run
                 // when no word is saved any more.
                 hub_recheck_at = None;
@@ -657,6 +667,27 @@ fn translate(app: &AppHandle, snap: &mut HumanRoomState, ev: NodeEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-019: `select!` builds every branch's future before it checks the
+    /// precondition — a branch that is off must still be safe to build. (The
+    /// live run of 2026-11-29 found the recheck branch unwrapping a deadline
+    /// that was not set: the chat thread died on every start.)
+    #[test]
+    fn a_recheck_branch_without_a_deadline_is_safe_to_build() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+        rt.block_on(async {
+            let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+            tx.send(()).expect("the other branch's event");
+            let at: Option<tokio::time::Instant> = None;
+            tokio::select! {
+                _ = recheck_sleep(at), if at.is_some() => panic!("a disabled branch fired"),
+                _ = rx.recv() => {}
+            }
+        });
+    }
 
     /// ADR-019: only the server's own "hub storage not configured" (503)
     /// means it has no chat hub; anything else — the hub answering, another
