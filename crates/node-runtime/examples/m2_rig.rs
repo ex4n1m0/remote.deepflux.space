@@ -1734,6 +1734,7 @@ impl NodeObserver for RigObserver {
         _pairing_proof_hex: Option<&str>,
         _requester_name: Option<&str>,
         _message_id: &str,
+        _account_proof: Option<&protocol::signaling::AccountProof>,
     ) {
         self.last_activity = Instant::now();
         self.prompts += 1;
@@ -1745,7 +1746,12 @@ impl NodeObserver for RigObserver {
         self.accept_due = Some(Instant::now() + Duration::from_millis(300));
     }
 
-    fn session_established(&mut self, session_id: &str, _peer_name: Option<&str>) {
+    fn session_established(
+        &mut self,
+        _machine: MachineKind,
+        session_id: &str,
+        _peer_name: Option<&str>,
+    ) {
         self.last_activity = Instant::now();
         self.session_slot.set(session_id);
         self.sessions_established.push(session_id.to_owned());
@@ -2713,7 +2719,7 @@ fn run(args: Args) -> i32 {
                     let online = read_peer_state(&peer_status_path).is_some_and(|s| s == "Online");
                     if online || now.duration_since(script_start) > Duration::from_secs(20) {
                         phase = CtrlPhase::Connecting(Instant::now());
-                        node.controller_connect(peer_device, None, None, &mut observer);
+                        node.controller_connect(peer_device, None, None, None, &mut observer);
                         eprintln!("[{device}] connect_request sent");
                     }
                 }
@@ -2915,7 +2921,7 @@ fn run(args: Args) -> i32 {
                                 continue;
                             }
                         }
-                        node.controller_connect(peer_device, None, None, &mut observer);
+                        node.controller_connect(peer_device, None, None, None, &mut observer);
                         phase = CtrlPhase::Reconnecting(Instant::now());
                     } else if wait_started.elapsed() > Duration::from_secs(30) {
                         failure_reason = format!(
@@ -3015,7 +3021,7 @@ fn run(args: Args) -> i32 {
                             }
                         }
                         phase = CtrlPhase::Connecting(Instant::now());
-                        node.controller_connect(peer_device, None, None, &mut observer);
+                        node.controller_connect(peer_device, None, None, None, &mut observer);
                     } else {
                         phase = CtrlPhase::Finished;
                     }

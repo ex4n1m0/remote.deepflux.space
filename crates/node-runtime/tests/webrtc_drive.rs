@@ -63,7 +63,12 @@ struct Rec {
 }
 
 impl NodeObserver for Rec {
-    fn session_established(&mut self, session_id: &str, _peer_name: Option<&str>) {
+    fn session_established(
+        &mut self,
+        _machine: MachineKind,
+        session_id: &str,
+        _peer_name: Option<&str>,
+    ) {
         self.log
             .lock()
             .expect("rec")
@@ -189,7 +194,7 @@ fn nodes_drive_real_webrtc_transports_to_connected_and_back() {
         let mut obs = controller.rec.clone();
         controller
             .node
-            .controller_connect("test-host", None, None, &mut obs);
+            .controller_connect("test-host", None, None, None, &mut obs);
     }
     let accepted = Arc::new(AtomicBool::new(false));
     let accepted_flag = Arc::clone(&accepted);

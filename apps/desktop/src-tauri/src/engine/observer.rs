@@ -42,8 +42,9 @@ pub struct ObserverFlags {
     /// RD-022: chat messages received on the `chat` channel (consumed by
     /// the engine loop; persisted + emitted by the app layer).
     pub chat_in: Vec<protocol::wire::ChatMessage>,
-    /// RD-023: host received a pairing offer — the loop auto-acks it
-    /// (the session's consent click was the trust ceremony).
+    /// RD-023: host received a pairing offer. The loop only drops it when
+    /// no session accepted it; the app layer persists it when the host's
+    /// "remember" decision covers it and sends the ack.
     pub pair_offer_in: Option<String>,
 }
 
@@ -164,7 +165,16 @@ impl NodeObserver for EngineObserver {
         pairing_proof_hex: Option<&str>,
         requester_name: Option<&str>,
         message_id: &str,
+        account_proof: Option<&protocol::signaling::AccountProof>,
     ) {
+        // One spelling of the controller's code from the boundary on
+        // (2026-11-28, security review F1): the pairing lookup, the proof
+        // check, the rows and the panel's keys all compare lower-case
+        // codes, and a request that spelled a trusted machine's id in
+        // another case used to read as a stranger's here — and as the
+        // trusted machine everywhere else.
+        let controller_device_id = crate::store::normalize_machine_code(controller_device_id);
+        let controller_device_id = controller_device_id.as_str();
         self.shared
             .set_pending_consent(Some(controller_device_id.to_owned()));
         self.shared
@@ -178,18 +188,25 @@ impl NodeObserver for EngineObserver {
             pairing_proof_hex: pairing_proof_hex.map(str::to_owned),
             requester_name: requester_name.map(str::to_owned),
             message_id: message_id.to_owned(),
+            account_proof: account_proof.cloned(),
         });
         self.emit(EngineEvent::PeerOnline {
             device_id: controller_device_id.to_owned(),
         });
     }
 
-    fn session_established(&mut self, session_id: &str, peer_name: Option<&str>) {
+    fn session_established(
+        &mut self,
+        machine: MachineKind,
+        session_id: &str,
+        peer_name: Option<&str>,
+    ) {
         self.shared.clear_pending_consent();
         self.emit(EngineEvent::SessionEstablished {
             session_id: session_id.to_owned(),
             peer: self.shared.current_peer(),
             peer_name: peer_name.map(str::to_owned),
+            we_are_controller: machine == MachineKind::Controller,
         });
     }
 
@@ -255,7 +272,10 @@ impl NodeObserver for EngineObserver {
                     .collect::<Vec<_>>();
                 self.shared.set_peer_monitors(monitors.clone());
                 self.flags.lock().expect("observer flags").peer_caps = Some(capabilities.clone());
-                self.emit(EngineEvent::PeerCaps { monitors });
+                self.emit(EngineEvent::PeerCaps {
+                    monitors,
+                    video: !capabilities.encoders.is_empty(),
+                });
             }
             (Channel::Control, WireMessage::KeyframeRequest) => {
                 self.flags.lock().expect("observer flags").force_keyframe = true;
@@ -280,8 +300,10 @@ impl NodeObserver for EngineObserver {
                     .push(chat.clone());
             }
             (Channel::Control, WireMessage::PairOffer { secret_hex }) => {
-                // RD-023: host side — record + auto-ack (loop sends the ack;
-                // the app layer persists the pairing from the event below).
+                // RD-023: host side — the loop discards it (`pair_offer_in`
+                // is a discard mark, not a record: an offer is kept only
+                // when the host's "remember" decision covers it, and the
+                // ack is the app layer's to send — commands.rs).
                 self.flags.lock().expect("observer flags").pair_offer_in = Some(secret_hex.clone());
                 self.emit(EngineEvent::PairOfferReceived {
                     controller_device_id: self.shared.current_peer().unwrap_or_default(),

@@ -5,6 +5,10 @@
  *   PUT /api/chat            Bearer <device_token>  body { to, envelope }
  *   GET  /api/chat?device=…  Bearer <device_token>  (destructive drain)
  *
+ * POST is taken for the send as well as PUT (2026-11-28): PUT is the
+ * contract, but every released client sent POST and got the 405 — no
+ * out-of-session message ever reached a machine.
+ *
  * Same discipline as lib/account-server.ts: body cap 1 MiB, Bearer-header
  * auth only, typed JSON errors, no authoritative memory.
  */
@@ -54,7 +58,7 @@ export function createChatServer(): { server: http.Server } {
       return;
     }
 
-    if (req.method !== 'PUT') {
+    if (req.method !== 'PUT' && req.method !== 'POST') {
       return respond(405, { ok: false, error: 'method_not_allowed' });
     }
 

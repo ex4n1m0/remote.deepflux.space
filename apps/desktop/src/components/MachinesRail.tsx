@@ -1,16 +1,20 @@
 /** Machines rail (ADR-005, simplified by ADR-009, discovery restored by
- * ADR-010): the IM-style left column and THE machine list — the
- * trusted-host list (pairings) plus the discovery list (the sealed circle
- * directory), merged one-row-per-machine. Every row is both a chat and a
- * remote-control target; paired machines connect silently, discovered
- * machines connect through the ordinary consent prompt (asked once —
- * "Always allow" makes it permanent). The connect box under the header
- * still reaches any machine by code. Also home to the pinned "This
- * machine" card (host role). */
+ * ADR-010, re-sourced by ADR-013 P2): the IM-style left column and THE
+ * machine list — the trusted-host list (pairings) plus the account
+ * directory (the website account's machines), merged one-row-per-machine.
+ * Every row is both a chat and a remote-control target; paired machines
+ * connect silently, account machines connect through the account-proof
+ * path (asked once — "Always allow" makes it permanent; the controller
+ * proves its installation, the host checks its account). The connect box
+ * under the header still reaches any machine by code. Also home to the
+ * pinned "This machine" card (host role). */
 import { useState } from "react";
 import { hostView } from "../state/mapping";
 import { CopyButton } from "./Common";
-import type { DirectoryMachine, HostStateName, PairingInfo } from "../types";
+import { HumanChatCard } from "./HumanChatCard";
+import { Icon } from "./Icon";
+import { ACCOUNT_ONLINE_WINDOW_MS } from "../types";
+import type { AccountMachine, HostStateName, HumanRoomState, PairingInfo } from "../types";
 
 /** A connection code is exactly 16 hex characters (the peer's device id). */
 export function looksLikeCode(value: string): boolean {
@@ -18,7 +22,7 @@ export function looksLikeCode(value: string): boolean {
 }
 
 export const BAD_CODE_HINT =
-  "That doesn't look like a connection code — it's 16 letters and numbers, on the other machine's \"This machine\" card.";
+  "That is not a connection code — it is 16 letters and digits, shown on the other machine.";
 
 export interface MachineRow {
   id: string;
@@ -35,7 +39,8 @@ export interface MachineRow {
 }
 
 /** The trusted-host list as rail rows: name cached from the wire (or the
- * bare code), online only while a session with the machine is live
+ * bare code); online while a session with the machine is live or while its
+ * sealed LAN beacons arrive (ADR-017), and no state when nothing was heard
  * (ADR-009: no roster/directory presence — honest and minimal). */
 export function machinesFromPairings(
   pairings: PairingInfo[],
@@ -54,57 +59,66 @@ export function machinesFromPairings(
   }));
 }
 
-/** ADR-010: trusted list + discovery list, ONE row per machine — the
- * merge is keyed by device code, so a machine can never appear twice.
- * Pairings win: a paired row keeps its cached name (a placeholder name
- * that is just the bare code adopts the discovered name instead).
- * Presence: a `true` from either source wins — a live session shows
- * online even before the directory catches up, and the directory's live
- * flag (refreshed every 30 s) clears the session-scoped `false` that a
- * past disconnect left behind (sticky-offline bug: only an app restart
- * used to clear it, so a trusted peer showed offline forever). */
+/** ADR-013 P2: trusted list + account directory, ONE row per machine —
+ * the merge is keyed by signaling device code, so a machine can never
+ * appear twice. Pairings win: a paired row keeps its cached name (a
+ * placeholder name that is just the bare code adopts the account label
+ * instead). Presence: a `true` from either source wins — a live session
+ * shows online even before the poll catches up, and the directory's
+ * last-seen flag (refreshed every 30 s) clears the session-scoped `false`
+ * that a past disconnect left behind. Rows without a shared signaling id
+ * (sharing off, or the account machine predates the mapping) stay out —
+ * they cannot be reached at all. */
 export function unifiedMachines(
   pairings: PairingInfo[],
   peerOnline: Record<string, boolean>,
   selectedCode: string | null,
-  directory: DirectoryMachine[] | null,
+  account: AccountMachine[] | null,
+  nowMs: number = Date.now(),
 ): MachineRow[] {
   const rows = machinesFromPairings(pairings, peerOnline, selectedCode);
-  if (!directory) return rows;
+  if (!account) return rows;
   const byCode = new Map(rows.map((r) => [r.code, r]));
-  for (const d of directory) {
-    const existing = byCode.get(d.device);
+  for (const m of account) {
+    if (m.is_self) continue;
+    const device = m.signaling_device_id;
+    if (!device) continue; // online-but-not-controllable: no row
+    const online =
+      m.last_seen_at_ms !== null && nowMs - m.last_seen_at_ms < ACCOUNT_ONLINE_WINDOW_MS;
+    const name = m.label || `${m.installation_id.slice(0, 8)}…`;
+    const existing = byCode.get(device);
     if (existing) {
-      if (existing.name === existing.code && d.name) {
-        existing.name = d.name; // placeholder name — the discovered one is real
+      if (existing.name === existing.code && m.label) {
+        existing.name = m.label; // placeholder name — the account's label is real
       }
-      existing.online = existing.online === true || d.online === true;
+      existing.online = existing.online === true || online;
       continue;
     }
     const row: MachineRow = {
-      id: `dir:${d.device}`,
-      name: d.name || d.device,
-      code: d.device,
-      online: d.online,
-      active: selectedCode === d.device,
+      id: `acct:${m.installation_id}`,
+      name,
+      code: device,
+      online,
+      active: selectedCode === device,
       trusted: false,
       pending: false,
       fromDirectory: true,
     };
-    byCode.set(d.device, row);
+    byCode.set(device, row);
     rows.push(row);
   }
   return rows;
 }
 
-/** Self is not a contact: directory rows for THIS machine never reach the
- * merged list (the pinned "This machine" card represents self). Matches by
- * the backend's `is_self` flag and, belt-and-braces, by device id. */
-export function excludeSelf(
-  machines: DirectoryMachine[],
-  thisDevice: string | null,
-): DirectoryMachine[] {
-  return machines.filter((m) => !m.is_self && m.device !== thisDevice);
+/** Self is not a contact: the account row for THIS machine never reaches
+ * the merged list (the pinned "This machine" card represents self). The
+ * `is_self` flag is authoritative; the caller keeps this belt-and-braces
+ * filter for older payloads. */
+export function excludeSelfAccount(
+  machines: AccountMachine[],
+  thisInstallationId: string | null,
+): AccountMachine[] {
+  return machines.filter((m) => !m.is_self && m.installation_id !== thisInstallationId);
 }
 
 /** Machine-page removal (ADR-009): two-step confirm — forgetting a
@@ -123,15 +137,18 @@ export function RemoveMachineButton({
         type="button"
         className="ghost small machine-remove"
         onClick={() => setConfirming(true)}
+        title={`Forget ${name} — it will have to be approved again`}
+        aria-label={`Forget ${name}`}
       >
-        Remove…
+        <Icon name="trash" />
+        Forget
       </button>
     );
   }
   return (
-    <span className="machine-remove-confirm" role="alertdialog" aria-label="Remove machine">
+    <span className="machine-remove-confirm" role="alertdialog" aria-label="Forget machine">
       <span className="hint">
-        Remove {name} from your list? It asks for approval again next time.
+        Forget {name}? It asks for approval again next time.
       </span>
       <button
         type="button"
@@ -141,7 +158,7 @@ export function RemoveMachineButton({
           onRemove();
         }}
       >
-        Remove
+        Forget
       </button>
       <button type="button" className="ghost small" onClick={() => setConfirming(false)}>
         Cancel
@@ -165,6 +182,10 @@ export function MachinesRail({
   thisName,
   hostState,
   sharing,
+  humanRoom,
+  humanRoomActive,
+  onJoinHumanRoom,
+  onOpenHumanRoom,
   onPick,
   onConnect,
   onShare,
@@ -176,6 +197,18 @@ export function MachinesRail({
   thisName: string | null;
   hostState: HostStateName;
   sharing: boolean;
+  /** Not shown since 2026-11-29 (the swarm is automatic and has no
+   * controls); optional so callers need not change. */
+  swarmChip?: string | null;
+  swarmJoinable?: boolean;
+  onJoinSwarm?: () => void;
+  /** ADR-013 D4/P3 human chat: the room state for the rail card (null
+   * before join). Optional — the card renders only when the handlers are
+   * wired (App), so the machine-list-only callers are unchanged. */
+  humanRoom?: HumanRoomState | null;
+  humanRoomActive?: boolean;
+  onJoinHumanRoom?: () => void;
+  onOpenHumanRoom?: () => void;
   onPick: (code: string) => void;
   onConnect: (code: string, agent: boolean) => void;
   onShare: () => void;
@@ -211,13 +244,13 @@ export function MachinesRail({
       <div className="rail-head">
         <span>Machines</span>
       </div>
-      <p className="rail-sub muted">message or control — same list</p>
 
       <div className="rail-add">
         <input
           value={code}
-          placeholder="connection code"
+          placeholder="Connection code"
           aria-label="Connection code"
+          title="The code is on the other machine's “This machine” card"
           aria-invalid={codeError ? true : undefined}
           onChange={(e) => {
             setCode(e.target.value);
@@ -233,8 +266,9 @@ export function MachinesRail({
             className="primary small"
             disabled={!code.trim()}
             onClick={() => dial(false)}
-            title="Ask to control this machine — its user allows it once"
+            title="Open the other machine's screen and control it"
           >
+            <Icon name="monitor" />
             Control
           </button>
           <button
@@ -242,8 +276,9 @@ export function MachinesRail({
             className="ghost small"
             disabled={!code.trim()}
             onClick={() => dial(true)}
-            title="Connect chat-only: give this machine's assistant instructions without opening the screen"
+            title="Give the other machine's assistant a task — no screen"
           >
+            <Icon name="bot" />
             Agent
           </button>
         </div>
@@ -251,16 +286,14 @@ export function MachinesRail({
           <p className="form-error" role="alert">
             {codeError}
           </p>
-        ) : (
-          <p className="hint">the code is on the other machine's "This machine" card</p>
-        )}
+        ) : null}
       </div>
 
       <input
         type="search"
         className="rail-search"
         value={query}
-        placeholder="Search machines"
+        placeholder="Search"
         aria-label="Search machines"
         onChange={(e) => setQuery(e.target.value)}
         onKeyDown={(e) => {
@@ -284,18 +317,14 @@ export function MachinesRail({
           <MachineRowView key={m.code} row={m} onPick={onPick} onConnect={onConnect} />
         ))}
         {discovered.length > 0 ? (
-          <li className="rail-group-hint">Found for you — not paired yet</li>
+          <li className="rail-group-hint">Not paired yet</li>
         ) : null}
         {discovered.map((m) => (
           <MachineRowView key={m.code} row={m} onPick={onPick} onConnect={onConnect} />
         ))}
       </ul>
       {machines.length === 0 ? (
-        <p className="rail-empty muted">
-          No machines yet. Other machines running this app appear here on
-          their own; you can also enter a connection code above. Their user
-          answers {"\""}Always allow{"\""} once and it stays in this list.
-        </p>
+        <p className="rail-empty muted">No machines yet — enter a code above.</p>
       ) : null}
 
       <div className="rail-this">
@@ -306,21 +335,42 @@ export function MachinesRail({
         {thisName ? <strong>{thisName}</strong> : null}{" "}
         <span className="chip chip-neutral">{host.status}</span>
         <div className="row">
-          <code className="code">{thisCode}</code>
-          <CopyButton value={thisCode} label="code" />
+          <CopyButton value={thisCode} label="code" chip />
         </div>
-        <p className="hint">family enter this code to reach you</p>
         {host.can.start ? (
-          <button type="button" className="primary small" onClick={onShare}>
+          <button
+            type="button"
+            className="primary small"
+            onClick={onShare}
+            title="Let others connect to this screen — they ask once"
+          >
+            <Icon name="share" />
             Share this machine
           </button>
         ) : null}
         {host.can.stop ? (
-          <button type="button" className="danger small" onClick={onStopShare}>
+          <button
+            type="button"
+            className="small"
+            onClick={onStopShare}
+            title="Stop letting others connect"
+          >
+            <Icon name="stop" />
             Stop sharing
           </button>
         ) : null}
       </div>
+
+      {/* ADR-013 D4/P3: the humans-only E2E chat entry — a separate user
+       * surface below the machine list (no agent tool reads/posts rooms). */}
+      {onJoinHumanRoom && onOpenHumanRoom ? (
+        <HumanChatCard
+          room={humanRoom ?? null}
+          active={humanRoomActive ?? false}
+          onJoin={onJoinHumanRoom}
+          onOpen={onOpenHumanRoom}
+        />
+      ) : null}
     </nav>
   );
 }
@@ -355,11 +405,15 @@ function MachineRowView({
         <span className="rail-name">{row.name}</span>
         {row.trusted ? (
           <span className="trusted-shield" title="Trusted — connects without asking again">
-            ✓
+            <Icon name="check" size={12} />
           </span>
         ) : row.fromDirectory ? (
-          <span className="dir-tag" title="Discovered — pair it once and it stays" aria-hidden="true">
-            ◦
+          <span
+            className="dir-tag"
+            title="Discovered — pair it once and it stays"
+            aria-hidden="true"
+          >
+            <Icon name="link" size={12} />
           </span>
         ) : null}
       </button>
@@ -376,7 +430,7 @@ function MachineRowView({
         }
         aria-label={`Control ${row.name}${row.online === false ? " (offline)" : ""}`}
       >
-        Control
+        <Icon name="monitor" />
       </button>
     </li>
   );

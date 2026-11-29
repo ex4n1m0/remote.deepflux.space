@@ -12,6 +12,12 @@ use protocol::signaling::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionConfig {
     /// Controller: `connect_request` sent → `accept`/`reject` received.
+    /// MUST outlast `consent_timeout_ms`: the host's prompt is the thing
+    /// the controller is waiting for, and when it expires the host sends
+    /// an explicit `Reject{Timeout}`. With the old 10 s the controller gave
+    /// up two-thirds into the prompt window — a human who clicked at 15 s
+    /// got nothing — and the user saw a generic "timed out" that read like
+    /// a network problem.
     pub request_timeout_ms: u64,
     /// Host: consent prompt shown → user decision. The prompt auto-rejects
     /// after this.
@@ -33,7 +39,9 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
-            request_timeout_ms: 10_000,
+            // The consent window (30 s) plus room for the signaling round
+            // trips on a slow link.
+            request_timeout_ms: 35_000,
             consent_timeout_ms: 30_000,
             connect_timeout_ms: 10_000,
             heartbeat_period_ms: 15_000,
@@ -107,7 +115,9 @@ pub enum Action {
     /// (ADR-006), forwarded verbatim — verification belongs to the app
     /// layer, which owns the pairing store. `requester_name` (ADR-007) is
     /// the controller's account display name, advisory only — the device
-    /// id beside it is the identity.
+    /// id beside it is the identity. `account_proof` (ADR-013 P2) is the
+    /// controller's Ed25519 account-scope proof, forwarded verbatim for
+    /// the same app-layer verification against the account directory.
     PromptConsent {
         controller_device_id: DeviceId,
         session_id: SessionId,
@@ -117,6 +127,7 @@ pub enum Action {
         /// The request envelope's message_id — the pairing-proof v2 MAC
         /// binds it (security review 2026-10-26: replay defense).
         message_id: MessageId,
+        account_proof: Option<protocol::signaling::AccountProof>,
     },
     /// Host runtime: build an SDP answer for this offer (webrtc-rs lives
     /// behind the `Transport` trait in `transport-webrtc`; M2 wires this).

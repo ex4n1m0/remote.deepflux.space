@@ -86,6 +86,39 @@ describe("engineReducer", () => {
     expect(state.peerOnline["ctrl-1"]).toBe(false);
   });
 
+  it("ignores a repeated peer state (presence re-tells online every round)", () => {
+    let state = initialUiState();
+    state = engineReducer(state, { type: "peer", event: { device_id: "ctrl-1", online: true } });
+    const again = engineReducer(state, { type: "peer", event: { device_id: "ctrl-1", online: true } });
+    expect(again).toBe(state);
+    const offline = engineReducer(state, { type: "peer", event: { device_id: "ctrl-1", online: false } });
+    expect(offline.peerOnline["ctrl-1"]).toBe(false);
+  });
+
+  it("remembers that the viewer window could not be made until the session ends", () => {
+    let state = initialUiState();
+    state = engineReducer(state, {
+      type: "error",
+      event: { code: "viewer_failed", message: "viewer renderer: …", hint: null },
+    });
+    expect(state.viewerFailed).toBe(true);
+    // Dismissing the banner does not bring back "opening the viewer".
+    state = engineReducer(state, { type: "clear-error" });
+    expect(state.lastError).toBeNull();
+    expect(state.viewerFailed).toBe(true);
+    state = engineReducer(state, {
+      type: "session-ended",
+      event: { cause: "User", code: "user_disconnect", message: "x", hint: null },
+    });
+    expect(state.viewerFailed).toBe(false);
+    // Another kind of error does not set it.
+    state = engineReducer(state, {
+      type: "error",
+      event: { code: "uipi_blocked", message: "x", hint: null },
+    });
+    expect(state.viewerFailed).toBe(false);
+  });
+
   it("stores caps per origin and diagnostics snapshots", () => {
     let state = initialUiState();
     const monitor = {

@@ -152,6 +152,7 @@ impl NodeObserver for Recorder {
         _pairing_proof_hex: Option<&str>,
         _requester_name: Option<&str>,
         _message_id: &str,
+        _account_proof: Option<&protocol::signaling::AccountProof>,
     ) {
         self.log
             .lock()
@@ -159,7 +160,12 @@ impl NodeObserver for Recorder {
             .push(format!("PromptConsent({controller})"));
     }
 
-    fn session_established(&mut self, _session: &str, _peer_name: Option<&str>) {
+    fn session_established(
+        &mut self,
+        _machine: MachineKind,
+        _session: &str,
+        _peer_name: Option<&str>,
+    ) {
         self.established.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -275,7 +281,7 @@ fn two_nodes_connect_through_the_real_service() {
     // 2. Controller calls the host.
     eprintln!("[t] +{:?} Online", t0.elapsed());
     ctrl.node
-        .controller_connect(&host_device, None, None, &mut NoObserver);
+        .controller_connect(&host_device, None, None, None, &mut NoObserver);
     wait_for("consent prompt", deadline, || {
         host.pump();
         ctrl.pump();

@@ -5,7 +5,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import {
   MachinesRail,
   RemoveMachineButton,
-  excludeSelf,
+  excludeSelfAccount,
   filterMachines,
   machinesFromPairings,
   unifiedMachines,
@@ -56,7 +56,7 @@ describe("machinesFromPairings (the trusted-host list, ADR-009)", () => {
   });
 });
 
-describe("unifiedMachines (ADR-010: trusted + discovered, one row per machine)", () => {
+describe("unifiedMachines (ADR-013 P2: trusted + account directory, one row per machine)", () => {
   const pairing = (over: Partial<PairingInfo>): PairingInfo => ({
     code: "abcdef0123456789",
     created_ms: 1,
@@ -65,14 +65,18 @@ describe("unifiedMachines (ADR-010: trusted + discovered, one row per machine)",
     name: null,
     ...over,
   });
-  const dir = (
-    device: string,
-    over: Partial<import("../types").DirectoryMachine> = {},
-  ): import("../types").DirectoryMachine => ({
-    device,
-    name: device,
-    online: true,
-    refreshed_ms: 1,
+  const NOW = 1_800_000_000_000;
+  // Account rows: online = lastSeenAt within the 120 s window (the
+  // heartbeat cadence), name = the account label.
+  const acct = (
+    installationId: string,
+    signaling: string | null,
+    over: Partial<import("../types").AccountMachine> = {},
+  ): import("../types").AccountMachine => ({
+    installation_id: installationId,
+    label: null,
+    last_seen_at_ms: NOW - 30_000,
+    signaling_device_id: signaling,
     is_self: false,
     ...over,
   });
@@ -82,21 +86,23 @@ describe("unifiedMachines (ADR-010: trusted + discovered, one row per machine)",
       [pairing({ code: "aaaaaaaaaaaaaaaa", name: "MOMS-PC" })],
       {},
       null,
-      [dir("aaaaaaaaaaaaaaaa", { name: "Mom's PC" })],
+      [acct("inst-aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", { label: "Mom's PC" })],
+      NOW,
     );
     expect(rows).toHaveLength(1);
     expect(rows[0].code).toBe("aaaaaaaaaaaaaaaa");
     expect(rows[0].trusted).toBe(true);
-    // The paired (wire-cached) name wins over the directory nickname.
+    // The paired (wire-cached) name wins over the account label.
     expect(rows[0].name).toBe("MOMS-PC");
   });
 
-  it("a placeholder pairing name (the bare code) adopts the discovered name", () => {
+  it("a placeholder pairing name (the bare code) adopts the account label", () => {
     const rows = unifiedMachines(
       [pairing({ code: "aaaaaaaaaaaaaaaa", name: null })],
       {},
       null,
-      [dir("aaaaaaaaaaaaaaaa", { name: "Mom's PC" })],
+      [acct("inst-aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", { label: "Mom's PC" })],
+      NOW,
     );
     expect(rows).toHaveLength(1);
     expect(rows[0].name).toBe("Mom's PC");
@@ -107,29 +113,28 @@ describe("unifiedMachines (ADR-010: trusted + discovered, one row per machine)",
       [pairing({ code: "aaaaaaaaaaaaaaaa" })],
       {},
       null,
-      [dir("aaaaaaaaaaaaaaaa", { online: false })],
+      [acct("inst-a", "aaaaaaaaaaaaaaaa", { last_seen_at_ms: NOW - 10 * 60_000 })],
+      NOW,
     );
-    expect(rows[0].online).toBe(false); // directory presence, honest
-    // A live session still wins over the directory flag.
+    expect(rows[0].online).toBe(false); // stale lastSeen, honest offline
+    // A live session still wins over the poll flag.
     const live = unifiedMachines(
       [pairing({ code: "aaaaaaaaaaaaaaaa" })],
       { aaaaaaaaaaaaaaaa: true },
       null,
-      [dir("aaaaaaaaaaaaaaaa", { online: false })],
+      [acct("inst-a", "aaaaaaaaaaaaaaaa", { last_seen_at_ms: NOW - 10 * 60_000 })],
+      NOW,
     );
     expect(live[0].online).toBe(true);
   });
 
-  it("a stale session-scoped offline never shadows the directory's live flag", () => {
-    // Sticky-offline bug: after any session with the machine ended,
-    // peerOnline[code] stuck at `false`, and the old merge only applied
-    // the directory flag when the session value was `null` — so a trusted
-    // peer showed offline forever; only an app restart cleared it.
+  it("a stale session-scoped offline never shadows the account row's live flag", () => {
     const rows = unifiedMachines(
       [pairing({ code: "aaaaaaaaaaaaaaaa" })],
       { aaaaaaaaaaaaaaaa: false },
       null,
-      [dir("aaaaaaaaaaaaaaaa", { online: true })],
+      [acct("inst-a", "aaaaaaaaaaaaaaaa")],
+      NOW,
     );
     expect(rows[0].online).toBe(true);
     // Both honest-false paths still show false.
@@ -137,55 +142,58 @@ describe("unifiedMachines (ADR-010: trusted + discovered, one row per machine)",
       [pairing({ code: "aaaaaaaaaaaaaaaa" })],
       { aaaaaaaaaaaaaaaa: false },
       null,
-      [dir("aaaaaaaaaaaaaaaa", { online: false })],
+      [acct("inst-a", "aaaaaaaaaaaaaaaa", { last_seen_at_ms: NOW - 10 * 60_000 })],
+      NOW,
     );
     expect(both[0].online).toBe(false);
   });
 
-  it("directory-only machines appear as untrusted discovered rows", () => {
+  it("account-only machines appear as untrusted discovered rows; unlabeled ones show the short installation id", () => {
     const rows = unifiedMachines([], {}, null, [
-      dir("aaaaaaaaaaaaaaaa", { name: "Mom's PC" }),
-      dir("bbbbbbbbbbbbbbbb", { name: "Office", online: false }),
-    ]);
+      acct("inst-aaaaaaaaaaaaaaaa0123456789abcdef", "aaaaaaaaaaaaaaaa", { label: "Mom's PC" }),
+      acct("inst-bbbbbbbbbbbbbbbb0123456789abcdef", "bbbbbbbbbbbbbbbb", {
+        label: null,
+        last_seen_at_ms: NOW - 10 * 60_000,
+      }),
+    ], NOW);
     expect(rows).toHaveLength(2);
     expect(rows.every((r) => r.fromDirectory && !r.trusted && !r.pending)).toBe(true);
     expect(rows.find((r) => r.name === "Mom's PC")?.online).toBe(true);
-    expect(rows.find((r) => r.name === "Office")?.online).toBe(false);
+    const unlabeled = rows.find((r) => r.code === "bbbbbbbbbbbbbbbb");
+    expect(unlabeled?.name).toContain("…");
+    expect(unlabeled?.online).toBe(false);
   });
 
-  it("duplicate directory rows (same device) collapse into one row", () => {
+  it("rows without a shared signaling id stay out (online-but-not-controllable)", () => {
     const rows = unifiedMachines([], {}, null, [
-      dir("aaaaaaaaaaaaaaaa", { name: "Mom's PC" }),
-      dir("aaaaaaaaaaaaaaaa", { name: "Mom's PC (stale)" }),
-    ]);
+      acct("inst-a", "aaaaaaaaaaaaaaaa"),
+      acct("inst-b", null), // sharing off
+      acct("inst-c", null, { signaling_device_id: null }),
+    ], NOW);
     expect(rows).toHaveLength(1);
-    expect(rows[0].name).toBe("Mom's PC");
+    expect(rows[0].code).toBe("aaaaaaaaaaaaaaaa");
+  });
+
+  it("this machine's own account row never becomes a contact", () => {
+    const rows = unifiedMachines([], {}, null, [
+      acct("inst-a", "aaaaaaaaaaaaaaaa"),
+      acct("inst-self", "dddddddddddddddd", { is_self: true }),
+    ], NOW);
+    expect(rows.map((r) => r.code)).toEqual(["aaaaaaaaaaaaaaaa"]);
   });
 });
 
-describe("excludeSelf (ADR-010)", () => {
-  const dir = (
-    device: string,
-    over: Partial<import("../types").DirectoryMachine> = {},
-  ): import("../types").DirectoryMachine => ({
-    device,
-    name: device,
-    online: true,
-    refreshed_ms: 1,
-    is_self: false,
-    ...over,
-  });
-
-  it("drops this machine's own row by flag and by device id", () => {
-    const rows = excludeSelf(
+describe("excludeSelfAccount (ADR-013 P2)", () => {
+  it("drops this machine's own row by flag and by installation id", () => {
+    const rows = excludeSelfAccount(
       [
-        dir("aaaaaaaaaaaaaaaa"),
-        dir("bbbbbbbbbbbbbbbb", { is_self: true }),
-        dir("cccccccccccccccc"),
+        { installation_id: "inst-a", label: null, last_seen_at_ms: null, signaling_device_id: "aaaaaaaaaaaaaaaa", is_self: false },
+        { installation_id: "inst-self", label: null, last_seen_at_ms: null, signaling_device_id: "bbbbbbbbbbbbbbbb", is_self: true },
+        { installation_id: "inst-c", label: null, last_seen_at_ms: null, signaling_device_id: "cccccccccccccccc", is_self: false },
       ],
-      "cccccccccccccccc",
+      "inst-c",
     );
-    expect(rows.map((r) => r.device)).toEqual(["aaaaaaaaaaaaaaaa"]);
+    expect(rows.map((r) => r.installation_id)).toEqual(["inst-a"]);
   });
 });
 
@@ -195,6 +203,9 @@ describe("MachinesRail", () => {
     thisName: "Office PC",
     hostState: "Idle" as const,
     sharing: false,
+    swarmChip: null as string | null,
+    swarmJoinable: false,
+    onJoinSwarm: vi.fn(),
     onPick: vi.fn(),
     onConnect: vi.fn(),
     onShare: vi.fn(),
@@ -215,13 +226,17 @@ describe("MachinesRail", () => {
     expect(screen.getByRole("button", { name: "Share this machine" })).toBeTruthy();
   });
 
-  it("teaches the one-list model in the header and empty state", () => {
+  it("empty state is one line, and no caption explains the list", () => {
     render(<MachinesRail {...base} machines={[]} />);
-    expect(screen.getByText(/message or control — same list/i)).toBeTruthy();
     expect(screen.getByText(/No machines yet/i)).toBeTruthy();
-    expect(
-      screen.getByText(/appear here on their own/i),
-    ).toBeTruthy();
+    // 2026-11-27 simplicity pass: the how-it-works sentences moved onto
+    // the controls themselves (title tooltips) or went away.
+    expect(screen.queryByText(/message or control/i)).toBeNull();
+    expect(screen.queryByText(/appear here on their own/i)).toBeNull();
+    // The one fact a newcomer needs is where the code lives — on the box.
+    expect(screen.getByLabelText("Connection code").getAttribute("title")).toMatch(
+      /other machine/i,
+    );
   });
 
   it("connect box: Control and Agent dial the entered code (ADR-009)", () => {
@@ -247,7 +262,7 @@ describe("MachinesRail", () => {
     fireEvent.click(screen.getByRole("button", { name: "Control" }));
     expect(onConnect).not.toHaveBeenCalled();
     expect(screen.getByRole("alert").textContent).toContain(
-      "doesn't look like a connection code",
+      "not a connection code",
     );
     // A corrected code clears the error and dials.
     fireEvent.change(input, { target: { value: "ccccdddd11112222" } });
@@ -259,7 +274,7 @@ describe("MachinesRail", () => {
   it("This-machine card shows this machine's name, the code, and a copy button", () => {
     render(<MachinesRail {...base} machines={[]} />);
     expect(screen.getByText("Office PC")).toBeTruthy();
-    expect(screen.getByText(/family enter this code to reach you/i)).toBeTruthy();
+    expect(screen.queryByText(/family enter this code/i)).toBeNull();
     expect(screen.getByRole("button", { name: "Copy code" })).toBeTruthy();
   });
 
@@ -353,9 +368,36 @@ describe("AssistantPanel", () => {
       />,
     );
     expect(screen.getByText("list my machines")).toBeTruthy();
-    expect(screen.getByText("machines_list")).toBeTruthy();
+    // A tool call reads as a plain-English line; the raw name and the
+    // result stay on the row's tooltip (2026-11-27 simplicity pass).
+    const tool = screen.getByText("machines list");
+    expect(tool.closest(".tool-msg")?.getAttribute("title")).toBe(
+      "machines_list: 1 trusted machine",
+    );
     expect(screen.getByText("One: Mom's PC.")).toBeTruthy();
     expect(screen.getByText("provider down")).toBeTruthy();
+  });
+
+  it("tool lines say which screen they act on, in plain words", () => {
+    render(
+      <AssistantPanel
+        assistant={makeAssistant({
+          messages: [
+            { kind: "tool", name: "local_screenshot", summary: "1600x900 px", id: 1 },
+            { kind: "tool", name: "screenshot", summary: "1600x900 px", id: 2 },
+            { kind: "tool", name: "run_shell", summary: "exit code 0", id: 3 },
+            { kind: "tool", name: "chat_wait", summary: "answer…", id: 4 },
+          ],
+        })}
+        onOpenConfig={() => {}}
+      />,
+    );
+    expect(screen.getByText("Looks at this screen")).toBeTruthy();
+    expect(screen.getByText("Looks at the other screen")).toBeTruthy();
+    expect(screen.getByText("Runs a command")).toBeTruthy();
+    expect(screen.getByText("Waits for the other assistant's answer")).toBeTruthy();
+    // The raw result text is not printed as a second line.
+    expect(screen.queryByText("exit code 0")).toBeNull();
   });
 
   it("error cards are loud: alert role, heading, and the message", () => {
@@ -387,21 +429,21 @@ describe("filterMachines (search)", () => {
 });
 
 describe("RemoveMachineButton (machine-page removal)", () => {
-  it("two-step confirm: Remove… → Remove fires, Cancel does not", () => {
+  it("two-step confirm: Forget Office → Forget fires, Cancel does not", () => {
     const onRemove = vi.fn();
     render(<RemoveMachineButton name="Office" onRemove={onRemove} />);
     // Nothing fires on the first click — it only arms the confirm.
-    fireEvent.click(screen.getByRole("button", { name: "Remove…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Forget Office" }));
     expect(onRemove).not.toHaveBeenCalled();
-    expect(screen.getByRole("alertdialog", { name: "Remove machine" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    expect(screen.getByRole("alertdialog", { name: "Forget machine" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Forget" }));
     expect(onRemove).toHaveBeenCalledTimes(1);
   });
 
   it("cancel disarms without removing", () => {
     const onRemove = vi.fn();
     render(<RemoveMachineButton name="Office" onRemove={onRemove} />);
-    fireEvent.click(screen.getByRole("button", { name: "Remove…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Forget Office" }));
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(onRemove).not.toHaveBeenCalled();
     expect(screen.queryByRole("alertdialog")).toBeNull();
@@ -461,9 +503,9 @@ describe("Conversation / AgentChat split", () => {
     expect(chat.send).toHaveBeenLastCalledWith("empty the recycle bin", true);
   });
 
-  it("each box teaches its purpose when empty", () => {
+  it("each box says its purpose in one short line when empty", () => {
     render(<Conversation name="Office" chat={chatBinding()} />);
-    expect(screen.getByText(/messages wait sealed until the machine returns/i)).toBeTruthy();
+    expect(screen.getByText(/waits for Office to come online/i)).toBeTruthy();
     cleanup();
     render(<AgentChat name="Office" chat={chatBinding()} />);
     expect(screen.getByText(/Tell Office's assistant what to do/i)).toBeTruthy();
