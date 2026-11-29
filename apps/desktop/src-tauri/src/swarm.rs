@@ -323,14 +323,25 @@ pub fn account_prover(
     app: &AppHandle,
 ) -> Option<std::sync::Arc<node_runtime::account_proof::AccountProver>> {
     let services = app.state::<crate::commands::AppServices>();
-    match services.swarm.current() {
+    let prover = match services.swarm.current() {
         SwarmState::Joined { .. } => {
             SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore)
                 .ok()
                 .map(|identity| std::sync::Arc::new(identity.account_prover()))
         }
         _ => None,
-    }
+    };
+    // One line per connect: whether the request will carry the account
+    // proof is otherwise invisible on a real machine.
+    eprintln!(
+        "[connect] the account proof is {}",
+        if prover.is_some() {
+            "attached"
+        } else {
+            "not attached — this machine is not signed in"
+        }
+    );
+    prover
 }
 
 /// The tracker session mirror stored under [`SESSION_USER`]. `Debug`
@@ -1606,6 +1617,19 @@ fn wait_for_sign_out(app: &AppHandle) {
     }
 }
 
+/// Whether a heartbeat thread of `cycle` still owns the account: the cycle
+/// is current, the state is Joined, and the stored session is still
+/// `session_token`. A thread that a sign-out, a leave or a new sign-in
+/// superseded must not touch the session, the directory or the pairings
+/// (security review, S4) — it stands down instead.
+fn heartbeat_owns_account(app: &AppHandle, cycle: u64, session_token: &str) -> bool {
+    let services = app.state::<crate::commands::AppServices>();
+    services.swarm.cycle.load(Ordering::SeqCst) == cycle
+        && matches!(services.swarm.current(), SwarmState::Joined { .. })
+        && load_session(&crate::credstore::WindowsCredStore)
+            .is_some_and(|session| session.token == session_token)
+}
+
 /// The sign-in worker: identity + (optional) sign-up + the signed login,
 /// off the UI thread. The password lives on this thread's stack for its
 /// requests and is dropped with it — never stored, logged, or put in a
@@ -1927,7 +1951,20 @@ fn spawn_join(app: AppHandle, cycle: u64) -> CmdResult<()> {
                                 let _ = app.emit(crate::commands::events::SWARM, dto);
                                 let _ = spawn_heartbeat(app, identity, cycle);
                             }
-                            Approval::Stale(_) => {}
+                            Approval::Stale(orphan) => {
+                                // Like the sign-in worker: the tracker minted
+                                // this session after a sign-out won here.
+                                eprintln!(
+                                    "[swarm] the enrolment finished after a sign-out — leaving \
+                                     the account again on the server"
+                                );
+                                if let Err(reason) = client.device_logout(&identity, &orphan.token)
+                                {
+                                    eprintln!(
+                                        "[swarm] could not end the orphaned session: {reason}"
+                                    );
+                                }
+                            }
                             Approval::SaveFailed(reason) => {
                                 apply_state(&app, cycle, SwarmState::Failed { reason });
                             }
@@ -2096,9 +2133,7 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             // Security review, S4: a sign-out, leave or rekey
                             // may have run while this poll was in flight — its
                             // answer must not refill the cache they emptied.
-                            if services.swarm.cycle.load(Ordering::SeqCst) != cycle
-                                || !matches!(services.swarm.current(), SwarmState::Joined { .. })
-                            {
+                            if !heartbeat_owns_account(&app, cycle, &session_token) {
                                 return;
                             }
                             services
@@ -2122,6 +2157,9 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             app.emit(crate::commands::events::ACCOUNT_DIRECTORY, Some(machines));
                     }
                     Err(Some(401)) | Err(Some(404)) => {
+                        if !heartbeat_owns_account(&app, cycle, &session_token) {
+                            return;
+                        }
                         {
                             let services = app.state::<crate::commands::AppServices>();
                             services.account_directory.clear();
@@ -2156,6 +2194,12 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                         continue;
                     }
                     HeartbeatDecision::NeedsRejoin | HeartbeatDecision::Expired => {
+                        // A superseded thread (sign-out, new sign-in) must
+                        // not delete a newer session from the one credstore
+                        // slot, nor the trust of the account it belongs to.
+                        if !heartbeat_owns_account(&app, cycle, &session_token) {
+                            return;
+                        }
                         clear_session(&crate::credstore::WindowsCredStore);
                         // Membership is gone: the directory cache dies with
                         // it (finding 2 — never leave a stale account view

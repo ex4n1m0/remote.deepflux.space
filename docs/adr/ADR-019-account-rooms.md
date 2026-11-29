@@ -182,20 +182,37 @@ section pointed at the retired signaling-service account.)*
   gone. The restore of a saved session is decided before the window can
   ask, so a signed-in machine never sees the card flash. The first
   directory poll and heartbeat go out at once after a sign-in. The host
-  role, the chat poller and the engine still run behind the card — a
-  machine whose session ran out stays reachable by its paired and account
-  machines, so nobody has to stand at it.
+  role, the chat poller and the engine still run behind the card — but a
+  machine that is not signed in holds no account view, so account trust
+  does not reach it: only a pairing a human made before the account, or a
+  person clicking Allow, does.
 - **Smaller review findings fixed:** a directory answer that arrives after
   a sign-out is discarded; a sign-in that lands after a sign-out ends its
-  session on the tracker; a sign-in waits for a sign-out still in flight.
-- **Known limits left (said to the owner):** a rogue account machine can
-  still take over a device id that has no account-made pairing yet (it
-  locks the real machine out to prompts; it gains nothing it did not have
-  as an account machine); a machine with sharing off is vouched by its
-  installation alone (the directory lists no code for it); a removed
-  machine can still connect until the others' next poll (30 s); a machine
-  that leaves an account leaves a dead row — not trust — in the others'
-  lists.
+  session on the tracker (and the tracker revokes a binding on logout only
+  when the session presented was the machine's last live one); a sign-in
+  waits for a sign-out still in flight.
+- **Second review (same day), fixed:** a machine code spelled other than as
+  minted (ids are lower-case; the signaling service takes any case) is
+  refused without a prompt; account trust is never granted over an existing
+  pairing unless the row is that very installation's; a pairing's mark is
+  never moved to another installation; a silent account accept arms no
+  standing "Always allow"; a verified reconnect that also proves a current
+  membership marks an old pairing; a heartbeat thread that a sign-out or a
+  new sign-in superseded touches nothing; a turn woken by another machine
+  carries no account proof when it connects; a password reset ends the
+  machines before it changes the password.
+- **Known limits left (said to the owner):** an account machine that lists
+  another member's code on the tracker can still pair on hosts that hold no
+  row for that code (the real machine then meets a prompt; the row dies
+  with the rogue's membership) — the tracker does not make a code unique
+  per account; a machine with sharing off is vouched by its installation
+  alone (the directory lists no code for it); a removed machine can still
+  connect until the others' next poll (30 s), and a live session is not cut
+  by a revoke; pairings made BEFORE this build with machines that have
+  since left the account stay unmarked until someone forgets them in
+  Trusted machines; while the tracker is unreachable, a marked pairing
+  does not vouch (a person clicks); a machine that leaves an account leaves
+  a dead row — not trust — in the others' lists.
 - **Not in step 1:** the room word (step 2), direct messages (step 3),
   machine talk over OnlyHumans chat (step 4).
 

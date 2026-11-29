@@ -300,6 +300,7 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
         }
         EngineEvent::ConsentRequested {
             controller_device_id,
+            canonical_id,
             session_id,
             ai_session,
             pairing_proof_hex,
@@ -307,6 +308,18 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             message_id,
             account_proof,
         } => {
+            // Not an honest machine (security review, 2026-11-29): ids are
+            // minted lower-case and every connect path normalizes what a
+            // person types. The signaling service takes a code in any case,
+            // so an alias spelling could otherwise speak as a trusted
+            // machine's id once normalized here. Refused, no prompt.
+            if !canonical_id {
+                eprintln!(
+                    "[consent] refused: a machine code spelled other than as minted ({controller_device_id:?})"
+                );
+                let _ = with_engine(app, |handle| handle.send(EngineCmd::ConsentReject));
+                return true;
+            }
             // ADR-006: silent auto-accept requires a VALID pairing proof.
             // The bare device id proves nothing — ids are claimable through
             // the presence-tombstone window minutes after a machine goes
@@ -334,6 +347,49 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                     )
                 })
                 .unwrap_or(false);
+            // ADR-013 P2: account-scope proof — the Ed25519 signature must
+            // verify (self-certifying installation id, domain-bound,
+            // fresh) AND the installation must be a machine of OUR account
+            // (the directory poller's snapshot) asking with the code the
+            // directory lists for it (security review, S2: an account
+            // machine vouches only for ITSELF). Signature-valid-but-unknown
+            // installations get NO upgrade — they fall through to the
+            // ordinary unpaired prompt path.
+            let proven_installation = account_proof.as_ref().and_then(|proof| {
+                let signature_ok = node_runtime::account_proof::verify_account_proof(
+                    Some(proof),
+                    &controller_device_id,
+                    &host_device_id,
+                    &session_id,
+                    &message_id,
+                    crate::chat::now_ms(),
+                );
+                let listed = app
+                    .state::<AppServices>()
+                    .account_directory
+                    .member_asks_as(&proof.installation_id, &controller_device_id);
+                // One line per request that claims the account: which of the
+                // two checks failed is otherwise invisible on a real machine.
+                eprintln!(
+                    "[consent] {controller_device_id}: account proof from {} — signature \
+                     {signature_ok}, a listed machine of this account asking as this code \
+                     {listed}",
+                    &proof.installation_id[..proof.installation_id.len().min(12)]
+                );
+                (signature_ok && listed).then(|| proof.installation_id.clone())
+            });
+            // A verified reconnect that also proves a current membership
+            // marks the row (security review, S3): a pairing made before
+            // the account, or with a machine that shares off (it lists no
+            // code, so the poll cannot mark it), becomes one that ends with
+            // the membership.
+            if proof_ok_pairing
+                && let (Some(row), Some(installation)) =
+                    (pairing.as_ref(), proven_installation.as_deref())
+                && row.account_installation.as_deref() != Some(installation)
+            {
+                crate::chat::mark_pairing_account(app, &controller_device_id, installation);
+            }
             // ADR-019 (security review, B1): a pairing made with a machine
             // of the account vouches only while that machine is IN the
             // account — a removed machine keeps its copy of the secret, and
@@ -344,52 +400,28 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                 && pairing.as_ref().is_some_and(|p| {
                     crate::chat::pairing_still_trusted(app, p, &controller_device_id)
                 });
-            // ADR-013 P2: account-scope proof — the Ed25519 signature must
-            // verify (self-certifying installation id, domain-bound,
-            // fresh) AND the installation must be a machine of OUR account
-            // (the directory poller's snapshot). Signature-valid-but-
-            // unknown installations get NO upgrade — they fall through to
-            // the ordinary unpaired prompt path.
-            let account = account_proof.as_ref().and_then(|proof| {
-                let signature_ok = node_runtime::account_proof::verify_account_proof(
-                    Some(proof),
-                    &controller_device_id,
-                    &host_device_id,
-                    &session_id,
-                    &message_id,
-                    crate::chat::now_ms(),
-                );
-                if !signature_ok {
-                    return None;
-                }
-                let services = app.state::<AppServices>();
-                // ADR-019 (security review, S2): an account machine vouches
-                // only for ITSELF — it must ask with the signaling code the
-                // directory lists for its installation, and it must not
-                // take over a pairing that belongs to a different one.
-                if !services
-                    .account_directory
-                    .member_asks_as(&proof.installation_id, &controller_device_id)
-                {
-                    return None;
-                }
-                if pairing
-                    .as_ref()
-                    .and_then(|p| p.account_installation.as_deref())
-                    .is_some_and(|owner| owner != proof.installation_id)
-                {
-                    return None;
-                }
-                services
-                    .account_directory
-                    .lookup(&proof.installation_id)
-                    .map(|label| {
-                        serde_json::json!({
-                            "installation_id": proof.installation_id,
-                            "label": label,
+            // The account path (security review, S2): only when no pairing
+            // row exists for this code, or the row is this very
+            // installation's own — never over a row another installation
+            // made or a human made before the account.
+            let account = if crate::chat::account_path_allowed(
+                pairing.as_ref(),
+                proven_installation.as_deref(),
+            ) {
+                proven_installation.as_deref().and_then(|installation| {
+                    app.state::<AppServices>()
+                        .account_directory
+                        .lookup(installation)
+                        .map(|label| {
+                            serde_json::json!({
+                                "installation_id": installation,
+                                "label": label,
+                            })
                         })
-                    })
-            });
+                })
+            } else {
+                None
+            };
             let mut proof_ok = false;
             // ADR-019 (2026-11-29): a machine of this account is trusted
             // with NO prompt. The proof was verified above and the
@@ -505,7 +537,7 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             // controller's PairOffer arrives only after the session
             // establishes, so RECORD the decision now and apply it when the
             // offer lands (see PairOfferReceived below).
-            let prompt_account = {
+            let claim_and_account = {
                 let services = app.state::<AppServices>();
                 let mut trust = services.trust.lock().expect("trust state");
                 if let Some((_, accepted, _)) = trust.prompt.as_mut() {
@@ -521,11 +553,24 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                     .prompt
                     .as_ref()
                     .is_some_and(|(c, _, _)| c == &controller_device_id);
-                trust
+                // ADR-019 (security review): an accept the HOST made on
+                // account trust — nobody clicked — must not arm a standing
+                // "Always allow": the in-session decision above completes
+                // this pairing, and a leftover intent would let a later
+                // "Allow once" (even for an impostor of the code, or for
+                // the machine after it left the account) record a pairing
+                // that outlives the membership.
+                let accepted_as_account = trust
+                    .accepted_account
+                    .as_ref()
+                    .is_some_and(|(c, _)| c == &controller_device_id);
+                let claim = trust
                     .prompt_account
                     .take()
-                    .filter(|_| claim_is_for_this_prompt)
+                    .filter(|_| claim_is_for_this_prompt);
+                (claim, accepted_as_account)
             };
+            let (prompt_account, accepted_as_account) = claim_and_account;
             // ADR-006 amendment (2026-10-28): "Always allow" is durable at
             // click time. The in-memory decision above dies with the
             // session — if the controller's PairOffer is lost to a short
@@ -535,7 +580,7 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             // again" bug). "Allow once" neither arms nor revokes: a
             // standing Always survives it; only Decline or removing the
             // machine in Trusted machines revokes.
-            if remember {
+            if remember && !accepted_as_account {
                 crate::chat::remember_intent(app, &controller_device_id);
             }
             // ADR-013 P2: "Always allow" on an ACCOUNT prompt additionally

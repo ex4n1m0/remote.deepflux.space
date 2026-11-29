@@ -883,6 +883,17 @@ pub fn execute(
             // runs — the host's "Always allow" completes at a later
             // locally started one). Nor may it inherit what a local
             // connect to the same machine left behind.
+            // ADR-019: a signed-in machine's session carries the account
+            // proof, like the window's connect — from a turn that started
+            // here only. A remotely-woken turn must not open a session a
+            // far host accepts on this machine's account trust and then
+            // drive it (security review): its session asks like a
+            // stranger's, or rides an existing pairing.
+            let account_prover = if matches!(origin, TurnOrigin::Local) {
+                crate::swarm::account_prover(app)
+            } else {
+                None
+            };
             match origin {
                 TurnOrigin::Local => crate::chat::owe_pair_offer(app, &code),
                 TurnOrigin::Remote => crate::chat::drop_owed_offer(app, &code),
@@ -898,9 +909,7 @@ pub fn execute(
                             pairing_secret,
                             requester_name: Some(requester_name),
                             agent: false,
-                            // ADR-019: a signed-in machine's session carries
-                            // the account proof, like the window's connect.
-                            account_prover: crate::swarm::account_prover(app),
+                            account_prover,
                         })
                         .map_err(|e| e.to_string())
                 })

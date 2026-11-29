@@ -433,12 +433,15 @@ pub fn record_pairing(
 }
 
 /// ADR-019: mark the pairing `code` as made with the account machine
-/// `installation` (see [`Pairing::account_installation`]). False when there
-/// is no such pairing or the mark is already there.
+/// `installation` (see [`Pairing::account_installation`]). Only a row that
+/// carries no mark yet is marked — a mark is never moved to another
+/// installation (security review: two installations can list one code, and
+/// a newcomer must not inherit the trust made with the older one). False
+/// when there is no such row or no mark was added.
 fn stamp_account_pairing_in_doc(doc: &mut PairingsDoc, code: &str, installation: &str) -> bool {
     let code = code.trim().to_lowercase();
     match doc.pairings.iter_mut().find(|p| p.code == code) {
-        Some(pairing) if pairing.account_installation.as_deref() != Some(installation) => {
+        Some(pairing) if pairing.account_installation.is_none() => {
             pairing.account_installation = Some(installation.to_owned());
             true
         }
@@ -446,15 +449,43 @@ fn stamp_account_pairing_in_doc(doc: &mut PairingsDoc, code: &str, installation:
     }
 }
 
+/// Mark an existing pairing as made with the account machine `installation`
+/// (a verified reconnect that also proved a current membership).
+pub fn mark_pairing_account(app: &AppHandle, code: &str, installation: &str) {
+    let mut doc = read_pairings(app);
+    if stamp_account_pairing_in_doc(&mut doc, code, installation) {
+        write_pairings(app, &doc);
+    }
+}
+
+/// ADR-019 (security review, S2): may a request be accepted on account
+/// trust, proven by `proven` (the installation that signed a valid account
+/// proof and asks with its listed code)? Only when this machine holds no
+/// pairing for that code, or holds one that is that very installation's
+/// own. Never over a row another installation made, nor over one a human
+/// made before the account (an unmarked row) — those keep their meaning.
+pub fn account_path_allowed(pairing: Option<&Pairing>, proven: Option<&str>) -> bool {
+    match (pairing, proven) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(row), Some(installation)) => {
+            row.account_installation.as_deref() == Some(installation)
+        }
+    }
+}
+
 /// ADR-019 (security review, B1): pairings with the account's machines
 /// live as long as the membership. Called ONLY with a fresh, successful
-/// directory snapshot (never an emptied cache). One read-modify-write (a
-/// concurrent writer cannot resurrect what this removed). Returns the codes
-/// removed.
+/// directory snapshot (never an emptied cache, never an empty one — like
+/// [`prune_account_intents`], a reply that lists nothing must not wipe
+/// trust). One read-modify-write. Returns the codes removed.
 pub fn sync_account_pairings(
     app: &AppHandle,
     machines: &[crate::account_directory::AccountMachineDto],
 ) -> Vec<String> {
+    if machines.is_empty() {
+        return Vec::new();
+    }
     let listed: Vec<(String, Option<String>)> = machines
         .iter()
         .filter(|m| !m.is_self)
@@ -469,10 +500,11 @@ pub fn sync_account_pairings(
 }
 
 /// Pure core of [`sync_account_pairings`]; `listed` is the account's other
-/// machines as (installation, signaling code). Every pairing whose code is
-/// a listed machine's code is marked with that machine; every pairing marked
-/// with an installation that is no longer listed is removed, with its
-/// standing "Always allow" note. Returns (codes removed, anything marked).
+/// machines as (installation, signaling code). Every UNMARKED pairing whose
+/// code is a listed machine's code is marked with that machine (a mark is
+/// never moved); every pairing marked with an installation that is no
+/// longer listed is removed, with its standing "Always allow" note.
+/// Returns (codes removed, anything marked).
 fn sync_account_pairings_in_doc(
     doc: &mut PairingsDoc,
     listed: &[(String, Option<String>)],
@@ -496,16 +528,17 @@ fn sync_account_pairings_in_doc(
     }
     let mut marked = false;
     for pairing in doc.pairings.iter_mut() {
+        if pairing.account_installation.is_some() {
+            continue;
+        }
         let Some((installation, _)) = listed
             .iter()
             .find(|(_, code)| code.as_deref() == Some(pairing.code.as_str()))
         else {
             continue;
         };
-        if pairing.account_installation.as_deref() != Some(installation.as_str()) {
-            pairing.account_installation = Some(installation.clone());
-            marked = true;
-        }
+        pairing.account_installation = Some(installation.clone());
+        marked = true;
     }
     (removed, marked)
 }
@@ -3320,6 +3353,89 @@ mod tests {
         remember_intent_in_doc(&mut d, "abcdef0123456789");
         assert_eq!(forget_all_pairings_in_doc(&mut d), 2);
         assert!(d.pairings.is_empty() && d.remembered.is_empty());
+    }
+
+    /// ADR-019 (security review, second round): the account path never
+    /// replaces a pairing — only a machine with no row, or the installation
+    /// the row is already marked with, is accepted on account trust.
+    #[test]
+    fn the_account_path_never_takes_over_a_pairing() {
+        let secret = "d".repeat(64);
+        let row = |account: Option<&str>| Pairing {
+            code: "11275e319b21a48c".to_owned(),
+            secret_hex: secret.clone(),
+            created_ms: 1,
+            pending_ack: false,
+            role: "host".to_owned(),
+            name: None,
+            account_installation: account.map(str::to_owned),
+        };
+        // No proof of the account: no account path, whatever the row.
+        assert!(!account_path_allowed(None, None));
+        assert!(!account_path_allowed(Some(&row(None)), None));
+        assert!(!account_path_allowed(Some(&row(Some("InstO"))), None));
+        // No row: the proven machine is accepted.
+        assert!(account_path_allowed(None, Some("InstR")));
+        // The row is that very installation's.
+        assert!(account_path_allowed(
+            Some(&row(Some("InstR"))),
+            Some("InstR")
+        ));
+        // Another installation's row — even spelled by a machine that now
+        // lists the same code — and a row a human made before the account.
+        assert!(!account_path_allowed(
+            Some(&row(Some("InstO"))),
+            Some("InstR")
+        ));
+        assert!(!account_path_allowed(Some(&row(None)), Some("InstR")));
+    }
+
+    /// A mark is never moved: two installations of one account listing the
+    /// same code cannot let the newer one inherit the older one's pairing.
+    #[test]
+    fn a_marked_pairing_is_never_re_marked() {
+        let secret = "e".repeat(64);
+        let mut d = doc(vec![
+            Pairing {
+                code: "11275e319b21a48c".to_owned(),
+                secret_hex: secret.clone(),
+                created_ms: 1,
+                pending_ack: false,
+                role: "host".to_owned(),
+                name: None,
+                account_installation: Some("InstO".to_owned()),
+            },
+            Pairing {
+                code: "d76d546373ad6467".to_owned(),
+                secret_hex: secret.clone(),
+                created_ms: 1,
+                pending_ack: false,
+                role: "controller".to_owned(),
+                name: None,
+                account_installation: None,
+            },
+        ]);
+        // The directory lists the newcomer first for the first code.
+        let listed = vec![
+            ("InstR".to_owned(), Some("11275e319b21a48c".to_owned())),
+            ("InstO".to_owned(), Some("11275e319b21a48c".to_owned())),
+            ("InstL2".to_owned(), Some("d76d546373ad6467".to_owned())),
+        ];
+        let (removed, marked) = sync_account_pairings_in_doc(&mut d, &listed);
+        assert!(removed.is_empty());
+        assert!(marked, "the unmarked row gets its mark");
+        assert_eq!(d.pairings[0].account_installation.as_deref(), Some("InstO"));
+        assert_eq!(
+            d.pairings[1].account_installation.as_deref(),
+            Some("InstL2")
+        );
+        // Neither the poll nor an explicit stamp moves an existing mark.
+        assert!(!stamp_account_pairing_in_doc(
+            &mut d,
+            "11275e319b21a48c",
+            "InstR"
+        ));
+        assert_eq!(d.pairings[0].account_installation.as_deref(), Some("InstO"));
     }
 
     #[test]

@@ -383,6 +383,14 @@ pub enum EngineEvent {
     },
     ConsentRequested {
         controller_device_id: String,
+        /// The requester spelled its id exactly as ids are minted (lower-case
+        /// hex, unpadded). Ids are always minted lower-case and every
+        /// connect path normalizes what a person types, so another spelling
+        /// is not an honest machine: the app layer refuses it without a
+        /// prompt (2026-11-29, security review — the signaling service
+        /// takes a code in any case, so an alias could otherwise speak as
+        /// a trusted machine's id).
+        canonical_id: bool,
         session_id: String,
         /// ADR-004: the controller advertised `FeatureFlags::AI_SESSION`.
         ai_session: bool,

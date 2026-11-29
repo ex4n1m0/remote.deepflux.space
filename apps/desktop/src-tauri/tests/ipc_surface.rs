@@ -137,6 +137,7 @@ fn all_events() -> Vec<EngineEvent> {
             pairing_proof_hex: None,
             requester_name: None,
             controller_device_id: "ctrl-1".into(),
+            canonical_id: true,
             session_id: "s1".into(),
             ai_session: true,
             message_id: "m1".into(),
