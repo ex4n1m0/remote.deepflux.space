@@ -1,8 +1,8 @@
 # ADR-019: One account, rooms as machine groups — login, the room word, and OnlyHumans chat as the main window
 
 - Status: Accepted (the owner, 2026-11-29 — approved the summary, then added the
-  clarification below). Step 1 was built the same day (see "Step 1" below);
-  steps 2–4 are not built.
+  clarification below). Steps 1 and 2 were built the same day (see "Step 1"
+  and "Step 2" below); steps 3–4 are not built.
 - Deciders: the user (owner).
 - Relates to: ADR-007 (named accounts), ADR-013 P2 (the account directory and
   account-scoped sessions), ADR-013 D4/P3 (the OnlyHumans rooms), ADR-006
@@ -98,8 +98,13 @@ name and password, do it".
   is a possible later convenience, not part of this.
 - **Machines of one account in different rooms do not trust each other**
   by default: the word is the group.
-- **A machine leaves a room only by the word changing** — a lost machine
-  means a new word for that room.
+- **A machine leaves a room by the word changing** — "Change room word…"
+  moves it. *Corrected while building step 2:* a lost machine is NOT kept
+  out by a new word. A machine that is still in the account can try words
+  (the tracker answers at once which machines are in a room), so a lost
+  machine is removed from the account on the website — as before rooms
+  existed. A new word helps only if nobody can guess it; the window asks
+  for a long one.
 - The account dashboard on the website loses its machine-enrolment role
   (the pairing-code approval retires with step 1).
 
@@ -116,18 +121,23 @@ section pointed at the retired signaling-service account.)*
   proves itself with an MSP1 envelope signed by its Ed25519 key; its
   session rides `x-msp-session`. Step 1 adds `/api/v1/auth/device/login`
   and `/logout` and the sliding 30-day session there (that repo's
-  ADR-046). **Production was last deployed 2026-10-21, before any account
-  route existed** — making sign-in work for real means deploying it.
+  ADR-046); step 2 adds the room on each machine row and the room-scoped
+  directory (its migration 0013). *(The account routes and the device
+  sign-in were deployed to production on 2026-11-29; this record first said
+  production was last deployed 2026-10-21, before any account route.)*
 - **In the app** (`apps/desktop/src-tauri/src/`): `swarm.rs` — the device
   identity (seed in the Windows Credential Manager), the session, the
   heartbeat, the account-directory poll every 30 s, and since step 1 the
   sign-in / sign-up / sign-out commands; `account_directory.rs` — the
-  snapshot of the account's machines; `commands.rs` (`ConsentRequested`)
-  — the host's check of an account proof against that snapshot;
-  `crates/node-runtime/src/account_proof.rs` — the proof on a connect.
+  snapshot of the account's machines that are in this machine's room
+  (since step 2; before: of the account's machines); `commands.rs`
+  (`ConsentRequested`) — the host's check of an account proof against that
+  snapshot; `crates/node-runtime/src/account_proof.rs` — the proof on a
+  connect.
 - **The pairing-code enrolment** (`swarm_join`, the claim handshake) is
-  what step 1 retires: the window no longer starts it; its code stays
-  until the sign-in has been verified live on real machines.
+  what step 1 retires: the window no longer starts it; its code stayed
+  until the sign-in had been verified live on real machines (it has been,
+  2026-11-29) and can go.
 - **OnlyHumans chat in the app** (`human_chat.rs`): one word room at a
   time; humans only; agents are kept out of rooms by a test
   (`tests/agent_room_isolation.rs`). This ADR lifts that on purpose, for
@@ -219,11 +229,83 @@ section pointed at the retired signaling-service account.)*
   connect until the others' next poll (30 s), and a live session is not cut
   by a revoke; pairings made BEFORE this build with machines that have
   since left the account stay unmarked until someone forgets them in
-  Trusted machines; while the tracker is unreachable, a marked pairing
-  does not vouch (a person clicks); a machine that leaves an account leaves
-  a dead row — not trust — in the others' lists.
+  Trusted machines; while the tracker is unreachable, the host keeps
+  trusting the last list it got — a failed poll keeps the snapshot, and a
+  401/404 empties it *(corrected while building step 2; this record first
+  said a marked pairing does not vouch then)*; a machine that leaves an
+  account leaves a dead row — not trust — in the others' lists.
 - **Not in step 1:** the room word (step 2), direct messages (step 3),
   machine talk over OnlyHumans chat (step 4).
+
+## Step 2 — built 2026-11-29
+
+- **The word is the group.** After the sign-in the window shows a room-word
+  card ("Join a room") and nothing else until a word is saved on this
+  machine. The first machine of a room types a new word; every further
+  machine types the same one. The app then opens on the room's
+  conversation; a machine page is one pick away.
+- **The tracker never sees the word.** The app derives the room's id from
+  the word alone — the OnlyHumans chat room's own derivation — and reports
+  only that id in its signed heartbeat (`roomId`; `null` when the machine
+  is in no room, so a machine that left its room drops out of the others'
+  lists). The tracker keeps it on the machine's row (its migration 0013)
+  and answers the machine directory scoped to the caller's room: a machine
+  sees only the account's machines that are in ITS room. A machine in no
+  room sees none and is seen by none. The website's machine list stays
+  account-wide and shows each machine's room as its last eight characters,
+  never the whole id.
+- **Trust follows the list — nothing new to trust.** The host's account
+  check reads that directory: a room-mate is accepted with no prompt, a
+  machine of another room meets the prompt like any stranger. A pairing
+  made through the account ends when the other machine leaves the room, at
+  the next poll, as it does when it leaves the account — and a machine that
+  leaves its room drops its own account-made pairings too (review, S1).
+- **A room change is reported at once.** Saving or clearing a word wakes
+  the heartbeat, and the heartbeat of a tick goes out before the directory
+  read: the tracker hears the new room at once and the machine's own list
+  follows on the same tick. The others see the change at their next poll
+  (30 s), the bound accepted at step 1. (Found in review: it took up to 90
+  s, and a machine that had just typed its word saw an empty room for that
+  long.)
+- **Moving and leaving.** The room's header has "Change room word…" —
+  typing another word moves the machine without leaving the app (found in
+  review: before, the only way was Leave). "Leave" asks first: it clears
+  the word, which closes the app back onto the room card.
+- **An account server without rooms** (one rolled back) refuses the field
+  with `400 invalid_body`. The app sends that heartbeat again at once
+  without the field and leaves it out for about ten minutes, then tries
+  again; only that error code counts (another 400 — a slow clock — does
+  not), and a new word is always tried. Verified live on a real machine
+  against the tracker without rooms: one refusal in the log, heartbeats
+  normal from then on.
+- **The chat inside the room needs the chat hub on the account server.**
+  Production has none yet. A server without it says so (`503 hub storage
+  not configured`): the app then starts no chat node — it would retry its
+  registration every two seconds for the rest of the run — shows "Room
+  chat is not available on this server yet." at once, and looks again ten
+  minutes later. The grouping and the trust do not depend on the hub.
+  Should the room's chat not connect for another reason, the window says so
+  after 90 seconds; a node that cannot start on this machine (its data
+  folder, a busy port) says that instead.
+- **Taken while building (the owner has not ruled on these):** a machine in
+  no room sees no machines of its account; the website's machine list is
+  not room-scoped; the machines' room and the chat's room are one room
+  (one id); a lost machine is removed by revoking it on the account
+  website (see "Open in implementation").
+- **Known limits left (said to the owner):** the room word has no strength
+  rule — a short or common word can be guessed by a machine that is still
+  in the account, so a lost machine must be revoked, not re-worded; the
+  room id is an unsalted slow hash of the word, the same for every account,
+  kept on the tracker and shown to the window — anyone who obtains it can
+  run a dictionary against it (that gives the chat room's key, never the
+  account); a machine on the step-1 build sees no machines on a tracker
+  with rooms; a live session is not cut when a machine changes rooms; a
+  pairing a human made before the account ignores rooms; a connect that
+  follows a session's end by only a few seconds may drop after about ten
+  seconds (a retry works) — seen in the live tests of step 1, not
+  investigated.
+- **Not in step 2:** direct messages (step 3), machine talk over OnlyHumans
+  chat (step 4).
 
 ## Consequences
 

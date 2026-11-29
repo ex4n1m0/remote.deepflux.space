@@ -83,14 +83,16 @@ export default function App() {
   // time; Close and a rail pick turn it off until then.
   const [humanRoomOpen, setHumanRoomOpen] = useState(true);
   const [humanJoinOpen, setHumanJoinOpen] = useState(false);
-  // A successful join opens the room's conversation and closes the modal.
-  const humanJoined = !!humanRooms.state?.joined;
-  useEffect(() => {
-    if (humanJoined && humanJoinOpen) {
-      setHumanJoinOpen(false);
-      setHumanRoomOpen(true);
-    }
-  }, [humanJoined, humanJoinOpen]);
+  // The modal's join. A successful one opens the room's conversation and
+  // closes the modal — the command's own promise says so, never "joined":
+  // the modal may stand over a room already joined ("Change room word…"
+  // moves the machine), and there it stays until the user submits or
+  // cancels. A rejected join leaves it open with its error.
+  const joinHumanRoom = async (word: string) => {
+    await humanRooms.join(word);
+    setHumanJoinOpen(false);
+    setHumanRoomOpen(true);
+  };
   // ADR-009: the trusted-host list (pairings) is the trust leg of the
   // machine list — pulled at mount, after consent decisions, and
   // whenever a pairing event lands (offer minted / acked / removed).
@@ -428,6 +430,7 @@ export default function App() {
             <HumanRoomConversation
               rooms={humanRooms}
               onClose={() => setHumanRoomOpen(false)}
+              onChangeRoom={() => setHumanJoinOpen(true)}
             />
           ) : (
             <>
@@ -551,7 +554,7 @@ export default function App() {
 
       {humanJoinOpen ? (
         <HumanRoomJoinModal
-          onJoin={humanRooms.join}
+          onJoin={joinHumanRoom}
           onCancel={() => setHumanJoinOpen(false)}
         />
       ) : null}

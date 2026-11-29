@@ -4,7 +4,10 @@
  * in with no room word, the app is not rendered at all, only this card;
  * typing a word reaches api.roomsJoin(word) and nothing else; the state
  * event that says the word is saved opens the app ON the room's
- * conversation. With no bridge the app renders as before (jsdom). The ipc
+ * conversation. In a room already, the conversation's two verbs reach the
+ * same two commands: Change room word… opens the word modal over it (the
+ * typed word replaces the saved one), and Leave asks before api.roomsLeave.
+ * With no bridge the app renders as before (jsdom). The ipc
  * and app modules are mocked: the swarm state, the room state and the
  * verbs are set per test.
  *
@@ -138,6 +141,10 @@ const room = (over: Partial<HumanRoomState> = {}): HumanRoomState => ({
 
 /** Signed in, no room word saved: the room gate is closed. */
 const roomUnset = room();
+/** The one sentence under the gate's verb (ADR-019: the word is admission
+ * material — strong, secret, and unrecoverable). */
+const GATE_NOTE =
+  "A long word only you know. It groups your machines — remember it: it cannot be recovered.";
 /** The word "studio" saved (Rust derives the id at once), the node
  * connecting. */
 const roomSaved = room({
@@ -157,14 +164,20 @@ const roomJoined = room({
   we_are_host: true,
   my_peer: "12D3KooWSelfSelfSelfSelfSelfSelfSelfSelfSelfSelfSelfS",
 });
-/** The word is saved but the chat could not start on this server — the
- * shape the Rust side sends when the node fails to spawn. */
+/** The word is saved but the chat node could not start on this machine (its
+ * listen port is taken) — the shape the Rust side sends when the node fails
+ * to spawn: not joined, the reason under it. A server without the chat hub
+ * is never this — that is `roomUnavailable`, never a failure. */
 const roomFailed = room({
   room_set: true,
   room_id: "ab".repeat(32),
   status: "failed",
-  error: "net::spawn: hub register: HTTP 404",
+  error: "listen: address in use",
 });
+/** ADR-019: the word is saved, but the account server has no chat hub. The
+ * Rust side says so at once (joined, the room never reported, no node
+ * started) and looks again ten minutes later. The room itself stands. */
+const roomUnavailable = room({ ...roomSaved, status: "unavailable" });
 
 /** Tauri's test bridge: `window.__TAURI_INTERNALS__` with the event plugin
  * answered in-page (see the account-gate.test note for why both doubles
@@ -218,14 +231,18 @@ describe("RoomGate (the card on its own)", () => {
     expect(document.querySelectorAll(".gate-card button")).toHaveLength(1);
     // Blank: the verb waits for a word.
     expect(verb()).toHaveProperty("disabled", true);
-    expect(screen.getByText("The word groups your machines. Remember it.")).toBeTruthy();
+    expect(screen.getByText(GATE_NOTE)).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("the card carries the one allowed sentence and no other paragraph", () => {
+  it("the card carries the one allowed sentence and no other paragraph — in the actions, as the note", () => {
     card();
     const paragraphs = [...document.querySelectorAll(".gate-card p")].map((p) => p.textContent);
-    expect(paragraphs).toEqual(["The word groups your machines. Remember it."]);
+    expect(paragraphs).toEqual([GATE_NOTE]);
+    // Still the note under the verb, and the only paragraph there.
+    const notes = document.querySelectorAll(".gate-actions p");
+    expect(notes).toHaveLength(1);
+    expect(notes[0].className).toBe("hint gate-note");
   });
 
   it("typing + Enter the room joins with the trimmed word, once", async () => {
@@ -365,6 +382,18 @@ describe("App behind the room gate", () => {
     await screen.findByRole("heading", { name: "Join a room" });
   };
 
+  /** Signed in, in a room: the app opens on the room's conversation. */
+  const roomApp = async () => {
+    vi.mocked(api.roomsState).mockResolvedValue(roomJoined);
+    render(<App />);
+    await screen.findByRole("heading", { name: "Human chat" });
+  };
+  /** The conversation header's verb that opens the word modal over it. */
+  const changeRoomVerb = () => screen.getByRole("button", { name: "Change room word…" });
+  /** The word modal, open over the app. */
+  const joinDialog = () => screen.getByRole("dialog", { name: "Join a human chat room" });
+  const leaveVerb = () => screen.getByRole("button", { name: "Leave" });
+
   it("signed in with no room word: only the room card renders — no menu bar, no rail, no assistant", async () => {
     await roomGateApp();
     expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
@@ -477,7 +506,7 @@ describe("App behind the room gate", () => {
     expect(screen.getByRole("heading", { name: "MOMS-PC" })).toBeTruthy();
   });
 
-  it("a room whose chat failed keeps the app open: the room view says the chat is not available", async () => {
+  it("a room whose chat node failed to start keeps the app open: the room view says so — about this machine, not the server", async () => {
     vi.mocked(api.roomsState).mockResolvedValue(roomUnset);
     render(<App />);
     await screen.findByRole("heading", { name: "Join a room" });
@@ -485,10 +514,32 @@ describe("App behind the room gate", () => {
     pushRoom(roomFailed);
     await waitFor(() => expect(rail()).toBeTruthy());
     expect(roomHeading()).toBeTruthy();
-    expect(screen.getByText("Room chat is not available on this server yet.")).toBeTruthy();
+    expect(screen.getByText("Room chat couldn't start on this machine.")).toBeTruthy();
+    expect(screen.getByText("listen: address in use")).toBeTruthy();
+    // Neither server sentence — the missing hub's, the slow room's — is a
+    // failure's.
+    expect(screen.queryByText(/not available on this server/i)).toBeNull();
   });
 
-  it("when the word goes (Leave) the app closes back onto the room card, and a dialog open at the time stays closed", async () => {
+  it("a server without the chat hub keeps the app open: the room view says so at once", async () => {
+    vi.mocked(api.roomsState).mockResolvedValue(roomUnavailable);
+    render(<App />);
+    await screen.findByRole("heading", { name: "Human chat" });
+    expect(screen.getByText("Room chat is not available on this server yet.")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "The app looks again on its own; your machines are still grouped by the word.",
+      ),
+    ).toBeTruthy();
+    // Not the generic line of a room that is merely not ready.
+    expect(screen.queryByText(/Room is unavailable…/)).toBeNull();
+    // The machine is in its room either way: the header's verbs are there.
+    expect(changeRoomVerb()).toBeTruthy();
+    expect(leaveVerb()).toBeTruthy();
+    expect(rail()).toBeTruthy();
+  });
+
+  it("when the word goes (Leave, once confirmed) the app closes back onto the room card, and a dialog open at the time stays closed", async () => {
     // jsdom has no layout: the Config dialog scrolls to its section on open.
     Element.prototype.scrollIntoView = vi.fn();
     try {
@@ -499,8 +550,11 @@ describe("App behind the room gate", () => {
       fireEvent.click(screen.getByRole("button", { name: "Config" }));
       fireEvent.click(screen.getByRole("menuitem", { name: "Advanced…" }));
       expect(screen.getByRole("dialog", { name: "Configuration" })).toBeTruthy();
-      // Leave: Rust clears the word and says so.
-      fireEvent.click(screen.getByRole("button", { name: "Leave" }));
+      // Leave asks first: the first press only raises the question.
+      fireEvent.click(leaveVerb());
+      expect(api.roomsLeave).not.toHaveBeenCalled();
+      // The answer does it: Rust clears the word and says so.
+      fireEvent.click(leaveVerb());
       expect(api.roomsLeave).toHaveBeenCalledTimes(1);
       pushRoom(roomUnset);
       await screen.findByRole("heading", { name: "Join a room" });
@@ -516,6 +570,79 @@ describe("App behind the room gate", () => {
     } finally {
       Reflect.deleteProperty(Element.prototype, "scrollIntoView");
     }
+  });
+
+  it("Leave asks first: the first press leaves nothing, and Stay keeps the room", async () => {
+    await roomApp();
+    fireEvent.click(leaveVerb());
+    expect(api.roomsLeave).not.toHaveBeenCalled();
+    expect(screen.getByRole("alertdialog", { name: "Leave the room" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Stay" }));
+    expect(api.roomsLeave).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    // The app is still here, in its room — on the conversation.
+    expect(roomHeading()).toBeTruthy();
+    expect(changeRoomVerb()).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Join a room" })).toBeNull();
+  });
+
+  it("in a room already: Change room word… opens the word modal over the conversation — and being in a room does not close it", async () => {
+    await roomApp();
+    await roomListenerArmed();
+    fireEvent.click(changeRoomVerb());
+    expect(within(joinDialog()).getByRole("heading", { name: "Join a room" })).toBeTruthy();
+    expect(roomHeading()).toBeTruthy();
+    // The machine is in a room the whole time, and room states keep
+    // arriving: none of that closes the modal — only a submit or Cancel.
+    pushRoom(roomJoined);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(joinDialog()).toBeTruthy();
+    expect(api.roomsJoin).not.toHaveBeenCalled();
+    fireEvent.click(within(joinDialog()).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(roomHeading()).toBeTruthy();
+    expect(api.roomsJoin).not.toHaveBeenCalled();
+  });
+
+  it("typing another word moves the machine: the join verb gets it, the modal closes, the conversation is still there", async () => {
+    await roomApp();
+    fireEvent.click(changeRoomVerb());
+    type("Room word", "  garage ");
+    fireEvent.click(within(joinDialog()).getByRole("button", { name: "Join room" }));
+    await waitFor(() => expect(api.roomsJoin).toHaveBeenCalledWith("garage"));
+    await waitFor(() => expect(api.roomsJoin).toHaveBeenCalledTimes(1));
+    // The command's own promise closed the modal; the room view stays open.
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(roomHeading()).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Close human chat" })).toBeTruthy();
+    expect(rail()).toBeTruthy();
+    // A move is not a leave: the word is replaced, nothing is cleared.
+    expect(api.roomsLeave).not.toHaveBeenCalled();
+    expect(screen.queryByRole("heading", { name: "Join a room" })).toBeNull();
+  });
+
+  it("a rejected join keeps the modal open with its reason — the machine stays in its room", async () => {
+    vi.mocked(api.roomsJoin).mockRejectedValue("settings: write refused");
+    await roomApp();
+    fireEvent.click(changeRoomVerb());
+    type("Room word", "garage");
+    fireEvent.click(within(joinDialog()).getByRole("button", { name: "Join room" }));
+    // Asked of the modal alone: the doubles' rejecting hooks also put the
+    // app's own error banner on the page.
+    await waitFor(() =>
+      expect(within(joinDialog()).getByRole("alert").textContent).toBe("settings: write refused"),
+    );
+    // Still up, the conversation behind it, and no gate: nothing moved.
+    expect(within(joinDialog()).getByRole("heading", { name: "Join a room" })).toBeTruthy();
+    expect(roomHeading()).toBeTruthy();
+    expect(rail()).toBeTruthy();
+    // Cancel is the way out; the room is as it was.
+    fireEvent.click(within(joinDialog()).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(roomHeading()).toBeTruthy();
+    expect(api.roomsLeave).not.toHaveBeenCalled();
   });
 
   it("after the room was closed, the next time the app opens it opens on the room again", async () => {

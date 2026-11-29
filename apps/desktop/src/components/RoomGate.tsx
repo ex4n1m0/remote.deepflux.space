@@ -97,7 +97,10 @@ export function RoomGate({
               <button type="submit" className="primary" disabled={!entered || busy}>
                 {busy ? "Entering…" : "Enter the room"}
               </button>
-              <p className="hint gate-note">The word groups your machines. Remember it.</p>
+              <p className="hint gate-note">
+                A long word only you know. It groups your machines — remember it: it cannot be
+                recovered.
+              </p>
             </div>
           </form>
         )}

@@ -112,11 +112,11 @@ describe("roomGate", () => {
         epoch: 1,
         we_are_host: true,
       }),
-      // Saved, the chat could not start on this server (the node never
-      // counted the room as joined): still a room — machines are grouped
-      // by the word in the background.
-      room({ ...saved, status: "failed", error: "net::spawn: HTTP 404" }),
-      room({ ...saved, joined: true, status: "failed", error: "hub: refused" }),
+      // Saved, the chat node could not start on this machine (the Rust side
+      // does not count the room as joined): still a room — machines are
+      // grouped by the word in the background.
+      room({ ...saved, status: "failed", error: "listen: address in use" }),
+      room({ ...saved, joined: true, status: "failed", error: "Access is denied. (os error 5)" }),
       // The id is not the gate signal: the word alone opens.
       room({ room_set: true }),
     ];
@@ -145,7 +145,12 @@ describe("roomGate", () => {
   });
 
   it("follows room_set alone — every other field equal", () => {
-    const state = room({ ...saved, joined: true, status: "failed", error: "hub: refused" });
+    const state = room({
+      ...saved,
+      joined: true,
+      status: "failed",
+      error: "Access is denied. (os error 5)",
+    });
     expect(roomGate(state, true)).toBe("open");
     expect(roomGate({ ...state, room_set: false }, true)).toBe("closed");
   });

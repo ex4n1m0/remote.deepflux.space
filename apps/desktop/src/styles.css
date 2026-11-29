@@ -1359,6 +1359,19 @@ button.link {
   margin-top: 0;
 }
 
+/* Leave asks first: the question and its two answers share one line (the
+   machine page's "Forget" question, in the header). */
+.human-room-leave-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.human-room-leave-confirm .hint {
+  margin: 0;
+}
+
 .human-room-status {
   padding: 0 12px;
   margin: 6px 0 0;

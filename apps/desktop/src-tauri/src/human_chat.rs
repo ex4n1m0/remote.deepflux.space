@@ -57,7 +57,9 @@ impl From<MemberInfo> for HumanMember {
 /// room id hex, `epoch` the current key epoch.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct HumanRoomState {
-    /// A node is running for a joined word (false before join / after leave).
+    /// A room word is joined: true from the join on — also while the node
+    /// is still starting, and on a server without the chat hub, where no
+    /// node runs (false before a join / after leave).
     pub joined: bool,
     /// The derived room id hex (None until the node reports RoomReady).
     pub room: Option<String>,
@@ -66,7 +68,8 @@ pub struct HumanRoomState {
     /// Whether this machine hosts the room (the only role that can rotate).
     pub we_are_host: bool,
     /// Join-flow status line: idle | connecting | searching | joining |
-    /// founding | hosting | connected | sealed | failed.
+    /// founding | hosting | connected | sealed | failed | unavailable (the
+    /// server has no chat hub — ADR-019, see [`HubProbe`]).
     pub status: String,
     /// Room members (peer id + display name).
     pub peers: Vec<HumanMember>,

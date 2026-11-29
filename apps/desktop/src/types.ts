@@ -304,7 +304,9 @@ export interface HumanRoomState {
   epoch: number;
   we_are_host: boolean;
   /** idle | connecting | searching | joining | founding | hosting |
-   * connected | sealed | failed. */
+   * connected | sealed | failed | unavailable. `failed`: the node could
+   * not start on this machine. `unavailable` (ADR-019): the account server
+   * has no chat hub — said at once, no node started, looked at again later. */
   status: string;
   peers: HumanMember[];
   my_peer: string | null;

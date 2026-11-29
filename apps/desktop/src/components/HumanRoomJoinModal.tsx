@@ -1,9 +1,13 @@
 /** Join-a-room modal (ADR-013 D4/P3): the humans-only E2E chat's one user
  * step — type the room word. Everyone who enters the same word (on the same
  * app build) lands in the same end-to-end-encrypted room; the word itself
- * never crosses the network, only hashes of it do. The modal closes on a
- * successful join (App's effect, per the component-props doctrine) and on
- * Cancel; an invoke-level rejection surfaces inline. */
+ * never crosses the network, only hashes of it do. It also moves a machine
+ * that is in a room already (ADR-019 "Change room word…"): the typed word
+ * is saved in place of the old one. The modal closes on Cancel, and on a
+ * successful join — `onJoin` resolving is what closes it (App wraps the
+ * verb, per the component-props doctrine: this component only reports), so
+ * being in a room never closes it; an invoke-level rejection surfaces
+ * inline and leaves it open. */
 
 import { useState } from "react";
 import { normalizeRoomWord } from "../state/roomWord";
