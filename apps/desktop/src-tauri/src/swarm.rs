@@ -2758,6 +2758,39 @@ mod tests {
         );
     }
 
+    /// The app's real prover (identity from the seed store) makes a proof
+    /// that the host-side check accepts for the same request fields — the
+    /// live test of 2026-11-29 found the check failing on real machines, and
+    /// nothing connected the two sides in a test before.
+    #[test]
+    fn the_app_account_prover_makes_a_proof_the_host_accepts() {
+        let creds = InMemorySessionStore::default();
+        let identity = SwarmIdentity::load_or_create(&creds).unwrap();
+        let prover = identity.account_prover();
+        let now = now_ms();
+        let proof = prover
+            .prove(
+                "0123456789abcdef",
+                "fedcba9876543210",
+                "sess-1",
+                "msg-1",
+                now,
+            )
+            .expect("the signer works");
+        assert_eq!(proof.installation_id, identity.installation_id());
+        assert!(
+            node_runtime::account_proof::verify_account_proof(
+                Some(&proof),
+                "0123456789abcdef",
+                "fedcba9876543210",
+                "sess-1",
+                "msg-1",
+                now,
+            ),
+            "the same fields must verify"
+        );
+    }
+
     #[test]
     fn sign_in_fields_are_checked_before_any_request() {
         assert_eq!(
