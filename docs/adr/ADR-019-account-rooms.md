@@ -2,7 +2,8 @@
 
 - Status: Accepted (the owner, 2026-11-29 — approved the summary, then added the
   clarification below). Steps 1 and 2 were built the same day (see "Step 1"
-  and "Step 2" below); steps 3–4 are not built.
+  and "Step 2" below), and the account key the day after (see "The account
+  key"); steps 3–4 are not built.
 - Deciders: the user (owner).
 - Relates to: ADR-007 (named accounts), ADR-013 P2 (the account directory and
   account-scoped sessions), ADR-013 D4/P3 (the OnlyHumans rooms), ADR-006
@@ -33,6 +34,13 @@ computers in another word".
 Later the same day, on what the login asks for (the first build used the
 account's email): "let's make it simple without email first, just user
 name and password, do it".
+
+2026-11-30, on the room word's safety: "yes the word should also be
+combined with a additional longer key to make it safe, you can propose from
+the only humans protocol how to handle the word complexity to make it safe,
+from the user perspective it is only one word but under there is a lot more
+to it." — and to the proposal that followed ("The account key" below):
+"go".
 
 ## Decision
 
@@ -99,12 +107,13 @@ name and password, do it".
 - **Machines of one account in different rooms do not trust each other**
   by default: the word is the group.
 - **A machine leaves a room by the word changing** — "Change room word…"
-  moves it. *Corrected while building step 2:* a lost machine is NOT kept
-  out by a new word. A machine that is still in the account can try words
-  (the tracker answers at once which machines are in a room), so a lost
-  machine is removed from the account on the website — as before rooms
-  existed. A new word helps only if nobody can guess it; the window asks
-  for a long one.
+  moves it. *Corrected twice:* a lost machine is NOT kept out by a new
+  word — it is removed from the account on the website ("revoke"), as
+  before rooms existed; and since the account key (below) a new word is
+  no longer something a machine of the account can hunt for by trying
+  words: the account server takes ten room moves per machine an hour.
+  Changing the account's password locks every room at once ("The account
+  key").
 - The account dashboard on the website loses its machine-enrolment role
   (the pairing-code approval retires with step 1).
 
@@ -244,11 +253,13 @@ section pointed at the retired signaling-service account.)*
   machine. The first machine of a room types a new word; every further
   machine types the same one. The app then opens on the room's
   conversation; a machine page is one pick away.
-- **The tracker never sees the word.** The app derives the room's id from
-  the word alone — its own derivation, NOT the chat room's — and reports
-  only that id in its signed heartbeat (`roomId`; `null` when the machine
-  is in no room, so a machine that left its room drops out of the others'
-  lists). (Found in the live test: the first build used the chat room's
+- **The tracker never sees the word.** *(2026-11-30: the room id is now the
+  word stretched with the account's key — "The account key" below; this
+  bullet is how the first build did it.)* The app derives the room's id
+  from the word — on this day from the word alone, NOT the chat room's —
+  and reports only that id in its signed heartbeat (`roomId`; `null` when
+  the machine is in no room, so a machine that left its room drops out of
+  the others' lists). (Found in the live test: the first build used the chat room's
   id, which follows the build's chat key — a build made without the
   release key shares gets a key of its own, so the same word had a
   different id in every test build, and machines on two builds would not
@@ -286,7 +297,9 @@ section pointed at the retired signaling-service account.)*
   against the tracker without rooms: one refusal in the log, heartbeats
   normal from then on.
 - **The chat inside the room needs the chat hub on the account server.**
-  Production has none yet. A server without it says so (`503 hub storage
+  Production has it since 2026-11-30 (the tracker's own copy of the
+  OnlyHumans hub, given the OnlyHumans hub's database — see "The account
+  key", last bullet). A server without it says so (`503 hub storage
   not configured`): the app then starts no chat node — it would retry its
   registration every two seconds for the rest of the run — shows "Room
   chat is not available on this server yet." at once, and looks again ten
@@ -296,18 +309,15 @@ section pointed at the retired signaling-service account.)*
   folder, a busy port) says that instead.
 - **Taken while building (the owner has not ruled on these):** a machine in
   no room sees no machines of its account; the website's machine list is
-  not room-scoped; the machines' group and the chat's room are two ids
-  made from one word — the chat needs the build's chat key and the hub,
-  the machine group needs neither; a lost machine is removed by revoking
-  it on the account website (see "Open in implementation").
-- **Known limits left (said to the owner):** the room word has no strength
-  rule — a short or common word can be guessed by a machine that is still
-  in the account, so a lost machine must be revoked, not re-worded; the
-  room id is an unsalted slow hash of the word, the same for every account,
-  kept on the tracker and shown to the window — anyone who obtains it can
-  run a dictionary against it (that gives the chat room's key, never the
-  account); a machine on the step-1 build sees no machines on a tracker
-  with rooms; a live session is not cut when a machine changes rooms; a
+  not room-scoped. (Until 2026-11-30 the machines' group and the chat's
+  room were two ids made from one word — the chat needed the build's chat
+  key; the account key made them one room again.)
+- **Known limits left (said to the owner):** *(the first two — a word that
+  anyone could turn into a room id, and an id that was a slow hash of the
+  word — ended with the account key below)* a machine on a build before
+  the account key computes the old id for a word, so it is in another room
+  than the machines on the new build; a live session is not cut when a
+  machine changes rooms; a
   pairing a human made before the account ignores rooms; and one that is
   NOT about rooms but was met in every live test: a connect to a machine
   that was RESTARTED a few minutes after a session with it fails once
@@ -335,6 +345,50 @@ section pointed at the retired signaling-service account.)*
   pinned by a test instead).
 - **Not in step 2:** direct messages (step 3), machine talk over OnlyHumans
   chat (step 4).
+
+## The account key — built 2026-11-30
+
+The owner's rule (see "The owner's words"): to the user it is one word; underneath there is more, and it must be safe. What OnlyHumans does about a word, read from its own code and site the same day: it stretches the word with a slow, memory-hungry function (Argon2id, 64 MiB), so each guess is expensive; its hub holds addresses and sealed envelopes only, never a word; a newcomer proves it holds the room key before it is admitted; the host can rotate the room key; and it says plainly that a guessable word is not access control — "share an unguessable word". DeepMulti adds what OnlyHumans does not have: the account.
+
+**What the user does is unchanged.** Sign in with the user name and password; type one room word. No code, no second step.
+
+**What the app does underneath.**
+
+- **The account key.** At sign-in (and at account creation, which signs in) the app stretches the password into a 256-bit key: Argon2id, 64 MiB, over a salt made from the account's canonical user name (as the tracker spells it, so every machine agrees whatever case was typed). It is made once, on the sign-in thread; the password is still never stored. The key is kept with the session in the Windows credential store — it has to survive restarts, because a signed-in machine stays signed in — and it is never sent anywhere, never logged (the session's `Debug` redacts it), never in a state or an IPC payload (the IPC walk forbids the name). The value for a (password, user name) pair is pinned by a test: a change would move every account's rooms.
+- **The room key and the room id** are OnlyHumans' own derivation with the account key in place of its public global key (`effective_gk(account key, word)`, then `global_room_hex`). The machines' group and the chat's room are ONE room again: the account heartbeat reports that id, and the chat node is given the same key (pin deviation #7 of the copied OnlyHumans core: `NodeConfig.gk`; with no key it behaves exactly as before). So: the same word in another account is another room; nobody outside the account can find the room, even with the word; the chat room of a DeepMulti room is not reachable from the OnlyHumans site or app; and rooms no longer depend on the app build (a build made without the release key shares used to have a chat key of its own).
+- **The server stays untrusted storage — and the hub answers only members.** The tracker receives only the room id; it holds no account key and no word. The hub inside the tracker (the chat's rendezvous) used to answer "who hosts this room?" to anyone who asked. A machine of the account can compute the id of any guessed word, so that was a way to test words at over a hundred a minute — more than the limit below could ever bound (found in review). The hub's two room routes — lookup and claim — now answer only to a request signed by a machine that the tracker has in that very room; anyone else gets the same answer as a room that does not exist. (Pin deviation #8 of the copied OnlyHumans core: the app signs each room request as the account's device, with a fresh timestamp and nonce, and the client never follows a redirect with it. The OnlyHumans standalone hub is a separate deployment and unchanged.) So the chat node starts only after the tracker has taken the room. The hub also takes the address lists a node publishes as they are — up to 128 addresses of 1024 characters; the source's 16 × 256 refused a node behind a chain of relays, whose record then lapsed. A node dials the first 32 addresses of a looked-up record and no more (pin deviation #10): a node looks a peer up to answer that peer's mail, so a stranger's record must not turn one mail into a dial of a hundred endpoints.
+- **A chat Join is vouched by the account (pin deviation #9).** OnlyHumans' rule is that whoever proves the room key may join. In DeepMulti the room key follows from the account key and the word, so a machine of the account can compute the id of any guessed word — and a Join sent straight to a known member's chat node used to be answered about the room: one answer for a word that named no room the member was in, another for a wrong proof. That was a way to try words at the speed of the slow hash, with no move on the account server and so past the limit below (found in the second security review). Now every Join carries a voucher — the joining machine's device key's signature over exactly that join (room, guest, nonce) — and the member asked lets it through only if its own list of the machines of its room has that machine: the list every machine already keeps, which the account server scopes to the caller's room. Anything else gets ONE answer before anything else is looked at, the same whether or not the asked member is in that room. So a member's chat node tells a machine nothing until the account server has placed it in that very room — which is what the limit below bounds. With neither hook set, the source's rule holds. Two things the second reviews found, the same day: the member decides by a list it reads only every thirty seconds, so a newcomer's first Join is usually refused once — and the join flow sent the same Join again only after two minutes. A refused Join is now sent again from one five-second tick to the next, at most twelve times; a stranger is back at the two-minute cadence after that. And a list of the PREVIOUS room could vouch a Join for a machine's new room for as long as the list was old: the list is dropped the moment the word changes, and the heartbeat this wakes reads the new room's at once. And the list remembers the room the account server scoped it to: a Join is vouched only by a list of the node's own room, so a list read for the previous room — one still in flight, or one not yet replaced when a deferred move is finally taken — vouches nobody, whenever it was read.
+- **Admission is OnlyHumans' own proof-of-key**; nothing was added.
+- **A machine may enter at most ten rooms an hour.** The tracker's rule (its migration 0014: a fixed one-hour window from the first change). A change over the limit is not taken — the machine stays with the machines of its previous room, its heartbeat still counts, and the reply says so (`roomAccepted: false`). Leaving a room is free and never refused: it tells a caller nothing about which rooms exist (a review found that a refused Leave kept a machine in a room its user believed they had left). Why the limit: with the account key, the gated hub and the vouched Join, the one way left for a machine that is in the account to find out which rooms exist is to try words one by one — move into a candidate's room and read the machine list — at one heartbeat a try. Ten blind tries an hour is what that costs. The window is told once per word ("takes this room change a little later … stays with the machines of its previous room") and again when the move is taken; every heartbeat asks again by itself. A new sign-in does not refill the allowance (a machine that can sign in again must not refill it by doing so), and a sign-in itself costs one move, because every binding starts in no room.
+- **What this does not cover, said plainly:** someone who holds the account PASSWORD is the account. They can sign in as many new machines as they like, each with its own allowance, and can check guessed words offline against the eight room characters the account website shows. A machine alone cannot: the list a machine gets names the machines of its own room and no other, and the website takes the password. The room word protects against outsiders and against a machine that stayed signed in; it adds nothing against the password itself.
+
+**Locking someone out.** Revoke the machine on the account website: it leaves every machine list, no member vouches its Join and the hub answers it no more — from that moment on it cannot find or join any room's chat. What it still holds: the account key and the room keys it already knew, saved on its disk. The honest app never uses them without an account. To make them useless everywhere, change the account's password (the admin reset — to a DIFFERENT password: the same password gives the same key): every machine derives the new key at its next sign-in and every room re-keys by itself from the saved words. To lock it out of one room only, change that room's word: a revoked machine cannot learn the new one, since it can neither ask the hub nor move on the tracker. "Rotate key" in the room's header is OnlyHumans' epoch rotation and is NOT a way to shut out a machine that holds the room's key — the new key is delivered to every current member, a departed one included. (A review found that an earlier draft of this record said otherwise.)
+
+**The room belongs to the account.** When the account ends for a machine — sign-out, a confirmed move, the tracker saying the session or binding is gone, an expired or keyless restored session — the chat node is stopped; the word stays saved and the next sign-in joins it again under that account's key. A session saved by a build before the account key is asked to sign in again, once ("The app was updated — sign in again to use your rooms."), and is ended on the tracker too, so the machine does not stay in its old room, listed and trusted, in the meantime. A sign-out the account server did not take — it could not be reached, or it answered "later" (429, a 5xx, anything but 2xx, 401 and 404) — is kept and tried again by itself: at once and once a minute for half an hour after the sign-out, after a start that finds one waiting, and at every heartbeat once the machine is signed in. A sign-in ends the one that waits before it logs in. One try runs at a time, and the end of an older token never clears a newer one kept meanwhile. One rule for every sign-out (the ordinary one, the restored session without a key, a sign-in that lands after a sign-out); the first version kept only the second, so a machine could stay listed and trusted on the server after its user had signed out (found in both second reviews).
+
+**Putting it live.** The server half and the app half meet in the chat: from tracker commit 48ea9c8 the hub's room routes answer members only, and an app build before 3f92f6e sends those requests unsigned. Such a build can still be grouped with its machines against the new tracker, but cannot start a room chat. So the tracker is deployed first and the app after it; the new app against the old tracker loses nothing. (No production machine was in a room when this was deployed: the owner's account did not exist yet.)
+
+**The alternative, and why not.** The account server could generate the account key and hand it out at sign-in: then no password-derived secret sits on a machine, but the server would hold every key and could derive any room whose word it guesses. The password version keeps OnlyHumans' rule that the server never holds anything that opens a room.
+
+**Limits left (said to the owner):**
+
+- A stolen machine holds a key made from the password, so a weak password could be guessed offline from it (one Argon2id a guess — the same cost as guessing an OnlyHumans word). The 10-character rule at sign-up is what stands against it.
+- A machine on a build before the account key computes the old room id for the same word: it is in another room than updated machines, and it cannot use the chat against the new account server. (No such machine existed outside the test machines when this was built.)
+- Ten room changes in an hour: the eleventh is not taken until the window closes, and that room's chat waits with it — meanwhile the machine stays with the machines of its previous room. It can still leave (free), but then it is alone until the window closes: it cannot get into any room, not even the one it just left.
+- The list of a room's machines is read every thirty seconds, so it is that old at most: for that long after a machine was revoked or left, a member may still vouch its Join.
+- A departed machine's chat identity and the room keys it knew stay on its disk. The honest app never uses them without an account; a modified client could keep reading a room it is still connected to until that room's word (or the password) changes — a revocation shuts the door at the next Join, it does not cut a connection that is already open.
+- A session that came from pairing a machine by code has no account key. With a room word saved, its room card says the chat could not start on this machine.
+- When the chat could not start (`failed`), the room's pane offers only Close: the next sign-in joins the saved room again (it changes nothing for a machine whose session has no key — that one must sign in anyway).
+- A Join carries the joining machine's device key, and Joins travel through the hub's mailboxes as the source's do: the hub can link a chat identity, an installation and a room. No secret is in a Join — the voucher is a signature.
+- A machine that is in a room may vouch any chat identity it likes: it can fill its own room's chat with identities. That is inside the room it was placed in.
+- A machine that restarts with a saved room sends one re-join for it. If that one is refused, nothing repeats it until the room changes. (A machine that restarts never left its room on the account server, so the member's list has it.)
+- A sign-out that waited longer than its session lived is answered `401` when it is finally taken, and the server then ends nothing — its sign-out route answers a live session only. The machine's binding stays until it is revoked on the account website (a server-side follow-up: take a sign-out on the device's signature alone).
+- A node dials the same first 32 addresses of a record at every lookup. A record holds two to eight today.
+- A node may register with the hub twice a minute. Three chat starts inside one minute (room changes, a sign-in, a re-join): the third waits for the hub, up to a minute.
+- The word gets no Unicode normalisation (OnlyHumans' rule): two spellings that look the same can be two rooms.
+- Typing into a room's chat is still not exercised by any test driver (it cannot, by design).
+
+**Checked (2026-11-30):** Rust format, lint and 1160 tests — a refused Join is counted for the host asked and is due again soon, not on every tick and not for ever; a lookup is dialled at its first 32 addresses; a sign-out the server did not take is noted at once and one it took is not, a newer kept token survives the end of an older one, a refusal of another host starts from zero, and the list remembers its room; the heartbeat's answer as the chat needs it; the envelope and the voucher verify with the device key they were signed with, over that method, path and body, and that join and no other. Also: the account key and the room id pinned; the room id equals OnlyHumans' derivation under the key; tests in the copied OnlyHumans core open the same room with the key, another room under another key, pass a message inside it, carry the shell's headers on the room routes, let in a Join vouched by a device the shell allows and no other, and answer every unvouched Join alike, whatever room it names; in the app, the node's credentials sign the room routes and a join, and a waiting sign-out is kept through "later" and ended by a definitive answer; the startup decision on a saved session; the heartbeat's answer and the notice. The window's type check, lint and 237 tests. The tracker's type check, 337 tests and build, its Postgres suites in CI on the final commit (migration 0014 applied and the limit exercised there). Two independent reviews (security, correctness) of the first cut, and the same two again of the fixes to it, and once more on those: the second and third passes found no blocker left. Their findings are the fixes above: the hub's public room lookup; the refused Leave; a second waiting change told to nobody; a keyless session left live on the server; the Join that was a way to try words — and, in its first form, a join that waited two minutes, a sign-out dropped at three of its four sites, and the previous room's list; and, found by the correctness review, a regression of the night before: the machine list had been refreshed every 60 s instead of every 30 s since the heartbeat was restructured. **The live run** (2026-11-30, 19:16–19:45; the test kit `605dc9`, built from this branch's code, against a local account server from the tracker's branch with the chat hub). Three machines signed in as one account in room "alpha": the room id was the account key's (`…6a62984c`), each listed the other two, the controller connected to each in three seconds on account trust, and the room's chat showed three members. A laptop moved to another word: it left the others' lists and its old pairings, and a connect from the first account was declined ("not a listed machine"); back, it was accepted again. A second account with the SAME word was another room on the server (`…b20e6c5b`) and another chat — the laptop alone in it, "1 member" — and the first account's machines no longer listed it. A laptop restarted without a sign-in kept its room (no "signed in" line). A revoked laptop signed itself out twelve seconds later ("the account server said gone"), left the chat ("1 members" on its neighbour), and a fresh sign-in brought it back ("3 members"). In the second account, eleven moves by file: ten moves were used there — one at each of its two sign-ins and eight by file — and the ninth and the eleventh by file were not taken: the server kept the previous room, the heartbeats went on, and the app wrote that the change is asked for again by itself and that the chat starts when it is taken. The hub answered an unsigned room lookup and an unsigned claim with `401`; no registration was refused on any machine. One connect in that run failed on the first try two minutes after the laptop had been restarted and went through on the retry — the session layer's known pattern, not the room's. Not seen live: a move left for later and then taken (its window is an hour), a sign-out made while the account server is away, and a stranger's Join — those rest on their tests.
 
 ## Consequences
 

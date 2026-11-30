@@ -144,7 +144,7 @@ const roomUnset = room();
 /** The one sentence under the gate's verb (ADR-019: the word is admission
  * material — strong, secret, and unrecoverable). */
 const GATE_NOTE =
-  "A long word only you know. It groups your machines — remember it: it cannot be recovered.";
+  "The word groups the machines of your account that type it. Remember it: it cannot be recovered.";
 /** The word "studio" saved (Rust derives the id at once), the node
  * connecting. */
 const roomSaved = room({

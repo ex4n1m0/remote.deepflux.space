@@ -253,6 +253,22 @@ pub struct NodeConfig {
     /// parallel room universe from (GK, word) instead of joining the
     /// main room. Same word + same binary -> same room.
     pub passcode: Option<String>,
+    /// Pin deviation #7 (DeepMulti, ADR-019): the base key the room word is
+    /// stretched with, in place of the public global key. `None` keeps the
+    /// OnlyHumans rule (same word + same binary -> same room); `Some(key)`
+    /// is a room universe of that key's own — DeepMulti passes an account's
+    /// key, so a word opens a room only inside its account.
+    pub gk: Option<crate::crypto::Key>,
+    /// Pin deviation #8 (DeepMulti, ADR-019): the headers every room-route
+    /// request to the hub carries ([`crate::hub::RoomRouteHeaders`]). `None`
+    /// is the source's behaviour.
+    pub room_route_headers: Option<crate::hub::RoomRouteHeaders>,
+    /// Pin deviation #9 (DeepMulti, ADR-019): with a join gate, only a Join
+    /// vouched by a device the shell allows gets past the first line
+    /// ([`crate::rooms::JoinGate`]); a signer vouches this node's own Joins
+    /// ([`crate::rooms::VoucherSigner`]). Both `None` is the source's rule.
+    pub join_gate: Option<crate::rooms::JoinGate>,
+    pub voucher_signer: Option<crate::rooms::VoucherSigner>,
     /// Mailbox-only member (what the web portal is): register with NO
     /// direct addresses and deliver exclusively through the site
     /// mailbox. Hosts still hold the room record; joiners reach them by
@@ -282,6 +298,10 @@ impl Default for NodeConfig {
             room_host: None,
             username: None,
             passcode: None,
+            gk: None,
+            room_route_headers: None,
+            join_gate: None,
+            voucher_signer: None,
             mailbox_only: false,
             public_addr: None,
             presence_token: {
@@ -301,7 +321,8 @@ pub async fn spawn(
     let identity = Identity::load_or_create(&cfg.data_dir)?;
     let store = Store::open(&cfg.data_dir)?;
     let peer_id = identity.peer_id();
-    let hub = HubClient::new(cfg.hub_base.as_deref().unwrap_or(crate::hub::DEFAULT_HUB));
+    let hub = HubClient::new(cfg.hub_base.as_deref().unwrap_or(crate::hub::DEFAULT_HUB))
+        .with_room_headers(cfg.room_route_headers.clone());
 
     let mut swarm = libp2p::SwarmBuilder::with_existing_identity(identity.keypair().clone())
         .with_tokio()
@@ -378,10 +399,15 @@ pub async fn spawn(
         .unwrap_or_else(|| "earth".to_string());
 
     let mut rooms = Rooms::new(
-        crate::rooms::effective_gk(&crate::global_key(), Some(room_word.as_str())),
+        crate::rooms::effective_gk(
+            &cfg.gk.unwrap_or_else(crate::global_key),
+            Some(room_word.as_str()),
+        ),
         identity.id_string(),
         cfg.username.clone().unwrap_or_default(),
     );
+    // Pin deviation #9: the account's word for a join, both ways.
+    rooms.set_join_hooks(cfg.join_gate.clone(), cfg.voucher_signer.clone());
     let room_hex = rooms.room_hex().to_string();
 
     // Restore the room so chats and the key survive restarts.
@@ -1181,6 +1207,42 @@ fn join_status_hint(cfg: &NodeConfig) -> bool {
     cfg.assume_host
 }
 
+/// How long the online join flow waits before it queues the same Join
+/// for the same host again (a lost Join: the worst-case mail round trip
+/// is ~80 s).
+const JOIN_RESEND: Duration = Duration::from_secs(120);
+/// Pin deviation #9: the same, once the host REFUSED the Join. The shell
+/// that vouches a Join goes by a list of the room it reads every thirty
+/// seconds, so a newcomer's first Join is usually refused once; the Join
+/// is then sent again from one tick to the next, at most
+/// [`JOIN_FAST_TRIES`] times — after that the usual cadence, which is
+/// what anyone gets in the source.
+const JOIN_RESEND_SOON: Duration = Duration::from_secs(5);
+const JOIN_FAST_TRIES: u32 = 12;
+
+/// Pin deviation #9: is the Join for `host` due to be queued again?
+/// Never sent, or last sent to another host: yes. Last sent to this
+/// host: once [`JOIN_RESEND`] has passed — or, while that host keeps
+/// answering [`crate::rooms::JOIN_REFUSED`] (up to [`JOIN_FAST_TRIES`]
+/// times), once [`JOIN_RESEND_SOON`] has.
+fn join_due(
+    sent: Option<(PeerId, std::time::Instant)>,
+    host: PeerId,
+    refusals: u32,
+    now: std::time::Instant,
+) -> bool {
+    let Some((sent_to, at)) = sent else {
+        return true;
+    };
+    sent_to != host
+        || now.duration_since(at)
+            >= if refusals > 0 && refusals <= JOIN_FAST_TRIES {
+                JOIN_RESEND_SOON
+            } else {
+                JOIN_RESEND
+            }
+}
+
 /// The automatic join/host election state machine, ticked every 5 s.
 #[allow(clippy::too_many_arguments)]
 async fn room_orchestration(
@@ -1370,12 +1432,13 @@ async fn room_orchestration(
                 // dial ticks. The 120 s cadence covers a lost Join (the
                 // worst-case mail round trip is ~80 s) without flooding
                 // the host's inbox with duplicate re-admits.
-                let retry_due = match join_mail.as_ref() {
-                    Some((sent_to, at)) => {
-                        *sent_to != host || at.elapsed() >= Duration::from_secs(120)
-                    }
-                    None => true,
-                };
+                // Pin deviation #9: a refused Join is sent again soon.
+                let retry_due = join_due(
+                    *join_mail,
+                    host,
+                    rooms.join_refusals(),
+                    std::time::Instant::now(),
+                );
                 if retry_due {
                     rooms.set_join_target(&host);
                     enqueue(outbox, host, rooms.join_envelope());
@@ -1468,6 +1531,35 @@ fn try_reserve(
     }
 }
 
+/// Pin deviation #10 (DeepMulti, ADR-019): how many of a looked-up peer's
+/// published addresses are dialled at once. DeepMulti's hub takes 128
+/// addresses in a record (the source's took 16: a node behind chains of
+/// relays was refused, and its record lapsed). A node looks a peer up to
+/// answer that peer's mail, so a stranger's record would turn one mail into
+/// a fan-out over every address in it; the first 32 are dialled — twice what
+/// the source's hub took in a record.
+const MAX_DIALS_PER_LOOKUP: usize = 32;
+
+/// The addresses to dial for `pid` from its published record: the ones that
+/// parse, a bare circuit address completed with the peer, and at most
+/// [`MAX_DIALS_PER_LOOKUP`] of them.
+fn dial_addresses(addrs: &[String], pid: PeerId) -> Vec<Multiaddr> {
+    addrs
+        .iter()
+        .filter_map(|a| a.parse::<Multiaddr>().ok())
+        .map(|mut ma| {
+            // A peer's published circuit address is
+            // .../p2p/<relay>/p2p-circuit; dialing THEM through it
+            // requires appending /p2p/<target>.
+            if ma.iter().last() == Some(Protocol::P2pCircuit) {
+                ma = ma.with(Protocol::P2p(pid));
+            }
+            ma
+        })
+        .take(MAX_DIALS_PER_LOOKUP)
+        .collect()
+}
+
 async fn dial_peer(
     swarm: &mut Swarm<Behaviour>,
     hub: &HubClient,
@@ -1482,18 +1574,9 @@ async fn dial_peer(
     if !cfg.offline
         && let Ok(Some(reg)) = hub.lookup(&pid.to_string()).await
     {
-        for a in &reg.addrs {
-            if let Ok(ma) = a.parse::<Multiaddr>() {
-                let mut ma = ma;
-                // A peer's published circuit address is
-                // .../p2p/<relay>/p2p-circuit; dialing THEM through it
-                // requires appending /p2p/<target>.
-                let is_bare_circuit = ma.iter().last() == Some(Protocol::P2pCircuit);
-                if is_bare_circuit {
-                    ma = ma.with(Protocol::P2p(pid));
-                }
-                let _ = swarm.dial(ma);
-            }
+        // Pin deviation #10: the first [`MAX_DIALS_PER_LOOKUP`] of them.
+        for ma in dial_addresses(&reg.addrs, pid) {
+            let _ = swarm.dial(ma);
         }
         let _ = identity; // signature already verified inside lookup
     }
@@ -1810,5 +1893,75 @@ mod tests {
         };
         let j = serde_json::to_string(&ev).unwrap();
         assert_eq!(j, r#"{"kind":"presence","linked":true,"online":3}"#);
+    }
+
+    /// Pin deviation #9: the Join is sent again soon while the host refuses
+    /// it — but not on every tick, not for ever, and not when it was not refused.
+    #[test]
+    fn a_refused_join_is_due_again_soon_and_a_lost_one_after_the_cadence() {
+        let host = PeerId::random();
+        let other = PeerId::random();
+        let now = std::time::Instant::now();
+        let ago = |secs: u64| now - Duration::from_secs(secs);
+        // Never sent, or sent to another host: due at once.
+        assert!(join_due(None, host, 0, now));
+        assert!(join_due(Some((other, ago(1))), host, 0, now));
+        // Not refused: the usual cadence.
+        assert!(!join_due(Some((host, ago(119))), host, 0, now));
+        assert!(join_due(Some((host, ago(121))), host, 0, now));
+        // Refused: due again after five seconds, from the first refusal on.
+        assert!(!join_due(Some((host, ago(1))), host, 1, now));
+        assert!(join_due(Some((host, ago(6))), host, 1, now));
+        assert!(join_due(Some((host, ago(6))), host, JOIN_FAST_TRIES, now));
+        // Over the cap: the usual cadence again.
+        assert!(!join_due(
+            Some((host, ago(6))),
+            host,
+            JOIN_FAST_TRIES + 1,
+            now
+        ));
+        assert!(join_due(
+            Some((host, ago(121))),
+            host,
+            JOIN_FAST_TRIES + 1,
+            now
+        ));
+    }
+
+    /// Pin deviation #10: a looked-up record is dialled at its first 32
+    /// addresses, not all 128; a bare circuit address is completed with the
+    /// peer; what does not parse is skipped.
+    #[test]
+    fn a_lookup_is_dialled_at_its_first_thirty_two_addresses() {
+        let peer = PeerId::random();
+        let relay = PeerId::random().to_string();
+        let mut addrs: Vec<String> = (0..40)
+            .map(|i| format!("/ip4/1.2.3.{i}/udp/4001/quic-v1/p2p/{relay}/p2p-circuit"))
+            .collect();
+        addrs.push("not an address".to_owned());
+        let dialed = dial_addresses(&addrs, peer);
+        assert_eq!(dialed.len(), MAX_DIALS_PER_LOOKUP);
+        assert_eq!(dialed[0].iter().last(), Some(Protocol::P2p(peer)));
+        assert_eq!(
+            dialed[0].to_string(),
+            format!("/ip4/1.2.3.0/udp/4001/quic-v1/p2p/{relay}/p2p-circuit/p2p/{peer}")
+        );
+        assert_eq!(
+            dialed[MAX_DIALS_PER_LOOKUP - 1].to_string(),
+            format!(
+                "/ip4/1.2.3.{}/udp/4001/quic-v1/p2p/{relay}/p2p-circuit/p2p/{peer}",
+                MAX_DIALS_PER_LOOKUP - 1
+            )
+        );
+        // A short record is dialled whole; junk is skipped.
+        let two = dial_addresses(
+            &[
+                "/ip4/10.0.0.1/udp/4001/quic-v1".to_owned(),
+                "junk".to_owned(),
+            ],
+            peer,
+        );
+        assert_eq!(two.len(), 1);
+        assert_eq!(two[0].to_string(), "/ip4/10.0.0.1/udp/4001/quic-v1");
     }
 }

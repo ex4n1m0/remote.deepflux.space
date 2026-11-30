@@ -162,6 +162,174 @@ fn parse_hex32(text: &str) -> Option<[u8; 32]> {
     Some(seed)
 }
 
+/// ADR-019 (2026-11-30): the account's key, made from the sign-in password.
+/// Argon2id (64 MiB, t = 3 — the cost class onlyhumans-core stretches a room
+/// word with) over a salt made from the account's canonical user name, so
+/// every machine of the account derives the same key and nothing else can.
+/// Made once, at sign-in, on the sign-in thread; the password is not kept.
+/// The value for a (password, user name) pair must never change between app
+/// versions — a change would move every account's rooms (pinned in a test).
+fn account_key_for(password: &str, user_name: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut salt_hash = Sha256::new();
+    salt_hash.update(b"DeepMulti-account-v1|");
+    salt_hash.update(user_name.as_bytes());
+    let salt = salt_hash.finalize();
+    let params = argon2::Params::new(65_536, 3, 1, Some(32)).expect("valid Argon2id parameters");
+    let kdf = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut key = [0u8; 32];
+    kdf.hash_password_into(password.as_bytes(), &salt, &mut key)
+        .expect("argon2 derives 32 bytes");
+    key
+}
+
+/// ADR-019 (2026-11-30): the account key of the saved session — what the room
+/// word is stretched with (`human_chat`). None when nobody is signed in, or
+/// the session has no key; then there is no room.
+pub(crate) fn saved_account_key() -> Option<[u8; 32]> {
+    load_session(&crate::credstore::WindowsCredStore)?
+        .account_key
+        .as_deref()
+        .and_then(parse_hex32)
+}
+
+/// ADR-019 (2026-11-30): what a chat node signs with — this installation's
+/// device identity and the saved session's token, read ONCE per node, so
+/// that no request does credential-store I/O on the node's async runtime.
+#[derive(Clone)]
+pub(crate) struct NodeCredentials {
+    identity: SwarmIdentity,
+    session_token: String,
+}
+
+impl NodeCredentials {
+    /// For the node being started; None when nobody is signed in — then the
+    /// node can use no room route and no join of ours is vouched.
+    pub(crate) fn node_credentials_now() -> Option<Self> {
+        let identity = SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore).ok()?;
+        let session_token = load_session(&crate::credstore::WindowsCredStore)?.token;
+        Some(Self {
+            identity,
+            session_token,
+        })
+    }
+
+    /// The headers the hub's room routes want (pin deviation #8): the same
+    /// device signature and session every account request carries, so the hub
+    /// answers a room only to a machine the tracker has in it. The path is the
+    /// URL path and the body the exact bytes sent; called for every request,
+    /// each with its own timestamp and nonce.
+    pub(crate) fn room_headers(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<Vec<(String, String)>, String> {
+        let body = String::from_utf8_lossy(body);
+        let auth = msp1_authorization(&self.identity.identity, method, path, &body)?;
+        Ok(vec![
+            ("authorization".to_owned(), auth),
+            ("x-msp-session".to_owned(), self.session_token.clone()),
+        ])
+    }
+
+    /// This node's word for a join (pin deviation #9): the account device's
+    /// signature over exactly that join — its room, this node, its nonce.
+    pub(crate) fn join_voucher(
+        &self,
+        room_id_hex: &str,
+        guest_id: &str,
+        nonce: &[u8; 16],
+    ) -> onlyhumans_core::rooms::JoinVoucher {
+        use onlyhumans_core::crypto::base64_encode;
+        let message = onlyhumans_core::rooms::join_voucher_message(
+            room_id_hex,
+            guest_id,
+            &base64_encode(nonce),
+        );
+        onlyhumans_core::rooms::JoinVoucher {
+            device_pub_key_b64: base64_encode(&self.identity.identity.public_key_bytes()),
+            sig_b64: base64_encode(&self.identity.identity.sign_raw(&message).to_bytes()),
+        }
+    }
+}
+
+/// ADR-019 (2026-11-30): one heartbeat that names `room_id`, from the
+/// calling thread, for the chat to start on: the hub answers a room only to
+/// a machine the tracker has in it, and the tracker takes at most ten room
+/// moves an hour — so the room is reported before the node starts. The
+/// account key the node will run under must still be the saved one (a sign-in
+/// to another account must not slip in between): then
+/// [`RoomReport::Changed`], and no node — as when the tracker says the
+/// session or binding is gone ([`room_report_of`]). A tracker that could
+/// not be asked is [`RoomReport::Unknown`] (said on the log). The
+/// heartbeat loop goes on as before; a repeat costs nothing.
+pub(crate) fn report_room(app: &AppHandle, room_id: &str, account_key: &[u8; 32]) -> RoomReport {
+    // One read: the key and the token come from the same saved session, so a
+    // sign-in or a sign-out cannot slip in between two reads.
+    let Some(session) = load_session(&crate::credstore::WindowsCredStore) else {
+        return RoomReport::Changed;
+    };
+    if session.account_key.as_deref().and_then(parse_hex32) != Some(*account_key) {
+        return RoomReport::Changed;
+    }
+    let Ok(identity) = SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore) else {
+        return RoomReport::Unknown;
+    };
+    let signaling = {
+        let services = app.state::<crate::commands::AppServices>();
+        let store = services.store.lock().expect("store");
+        let settings = store.settings();
+        (
+            settings.host_sharing.then(|| settings.device_id.clone()),
+            crate::commands::display_name(settings).to_owned(),
+        )
+    };
+    match TrackerClient::new().heartbeat_reply(
+        &identity,
+        &session.token,
+        signaling.0.as_deref(),
+        &signaling.1,
+        RoomField::Id(room_id),
+    ) {
+        Ok(reply) => room_report_of(reply),
+        Err(reason) => {
+            eprintln!("[chat] the room could not be reported yet: {reason}");
+            RoomReport::Unknown
+        }
+    }
+}
+
+/// The heartbeat's answer as the chat needs it. The tracker's own word that
+/// the session or binding is gone counts as the account having changed: the
+/// heartbeat loop signs the machine out, and no node starts meanwhile.
+fn room_report_of(reply: HeartbeatReply) -> RoomReport {
+    if reply.machine_gone {
+        return RoomReport::Changed;
+    }
+    match reply.room_accepted {
+        Some(true) => RoomReport::Taken,
+        Some(false) => RoomReport::NotTaken,
+        None => RoomReport::Unknown,
+    }
+}
+
+/// What [`report_room`] learned about a room before a chat node starts on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoomReport {
+    /// The tracker took the room.
+    Taken,
+    /// The tracker left the move for later (ten room moves an hour): the
+    /// chat waits for it.
+    NotTaken,
+    /// The tracker does not say (one before the limit) — or could not be
+    /// asked. The node starts: it cannot reach the hub either while the
+    /// tracker is away, and finds it again by itself when it is back.
+    Unknown,
+    /// The account changed under the join: no node under the old key.
+    Changed,
+}
+
 /// Days from 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
 /// `days_from_civil` — the standard compact civil-calendar algorithm).
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
@@ -356,6 +524,16 @@ struct SessionDoc {
     /// the pairing-code flow.
     #[serde(default)]
     account: Option<AccountDto>,
+    /// ADR-019 (2026-11-30): this account's key, made on this machine from
+    /// the sign-in password ([`account_key_for`]) — the base key every room
+    /// word is stretched with, so a word opens a room only inside its
+    /// account. Hex. It is kept with the session because the password itself
+    /// is never stored; it is never sent anywhere and never put in a state.
+    /// Absent on a session that came from the pairing-code flow, and on one
+    /// saved by a build before this field (that session is asked to sign in
+    /// again, once).
+    #[serde(default)]
+    account_key: Option<String>,
 }
 
 impl core::fmt::Debug for SessionDoc {
@@ -365,6 +543,10 @@ impl core::fmt::Debug for SessionDoc {
             .field("token", &"<redacted>")
             .field("expires_at_ms", &self.expires_at_ms)
             .field("account", &self.account)
+            .field(
+                "account_key",
+                &self.account_key.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -391,6 +573,133 @@ fn load_session(creds: &dyn SessionStore) -> Option<SessionDoc> {
 
 fn clear_session(creds: &dyn SessionStore) {
     let _ = creds.clear(SESSION_USER);
+}
+
+/// ADR-019 (2026-11-30): the token of a session that must still be ended on
+/// the account server — one that was ended here while the server could not
+/// take it — kept until the server has taken it. A bare name under the
+/// session's target prefix, like [`SESSION_USER`].
+const SESSION_LOGOUT_PENDING: &str = "swarm-logout-pending";
+
+fn save_pending_logout(creds: &dyn SessionStore, token: &str) {
+    if let Err(reason) = creds.save(SESSION_LOGOUT_PENDING, token) {
+        eprintln!("[swarm] the sign-out that waits could not be noted: {reason}");
+    }
+}
+
+fn pending_logout(creds: &dyn SessionStore) -> Option<String> {
+    creds
+        .load(SESSION_LOGOUT_PENDING)
+        .ok()
+        .flatten()
+        .filter(|token| !token.is_empty())
+}
+
+/// Whether the account server's answer to a sign-out ended that session for
+/// good: any 2xx, or its own word that it knows neither the session (401)
+/// nor the machine (404) any more. Everything else says nothing about the
+/// session, which may still be live: 429, a 5xx, another 4xx (a clock that
+/// is off, a nonce it saw), a redirect — and no answer at all.
+fn logout_ended(answer: &Result<u16, String>) -> bool {
+    matches!(answer, Ok(status) if (200..300).contains(status) || matches!(status, 401 | 404))
+}
+
+/// End the session `token` on the account server, or keep it to be ended
+/// later: when the answer did not end it for good ([`logout_ended`]) the
+/// token is saved and tried again by itself ([`finish_pending_logout`]) —
+/// at the next start, and at every heartbeat once the machine is signed in.
+/// Returns whether it ended now. Every sign-out goes through here (the sites
+/// by [`sign_out_or_keep`]): a session the server never heard the end of
+/// stays live there, its machine listed in its room and trusted, until it
+/// expires (found in review).
+fn end_session_or_keep(creds: &dyn SessionStore, token: &str, answer: Result<u16, String>) -> bool {
+    if logout_ended(&answer) {
+        return true;
+    }
+    match &answer {
+        Ok(status) => eprintln!(
+            "[swarm] sign-out: the account server answered {status} — it waits until the server takes it"
+        ),
+        Err(reason) => eprintln!(
+            "[swarm] sign-out did not reach the server: {reason} — it waits until the server does"
+        ),
+    }
+    save_pending_logout(creds, token);
+    false
+}
+
+/// What every sign-out site calls: [`end_session_or_keep`], and the retries
+/// begin whenever a token is kept (the heartbeat's own tries and the start
+/// do not need the thread).
+fn sign_out_or_keep(creds: &dyn SessionStore, token: &str, answer: Result<u16, String>) -> bool {
+    let ended = end_session_or_keep(creds, token, answer);
+    if !ended {
+        spawn_pending_logout_retries();
+    }
+    ended
+}
+
+/// Whether a thread is trying the sign-out that waits (one at a time).
+static PENDING_LOGOUT_RETRIES: AtomicBool = AtomicBool::new(false);
+/// One try of the waiting sign-out at a time: the retry thread and a
+/// heartbeat must not both read the entry and each clear it.
+static PENDING_LOGOUT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Try the sign-out that waits now and, while it still waits, once a minute
+/// for half an hour — a machine that is signed out has no heartbeat to try
+/// it. Started at a start that finds one waiting, and whenever a sign-out is
+/// kept. One such thread at a time; after it gives up the next start,
+/// sign-out or sign-in's heartbeat tries again.
+fn spawn_pending_logout_retries() {
+    if PENDING_LOGOUT_RETRIES.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        for _ in 0..30 {
+            if finish_pending_logout() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+        PENDING_LOGOUT_RETRIES.store(false, Ordering::SeqCst);
+    });
+}
+
+/// End a waiting session on the account server ([`settle_pending_logout`]
+/// with this installation's identity). Returns whether nothing is waiting
+/// any more.
+fn finish_pending_logout() -> bool {
+    let creds = &crate::credstore::WindowsCredStore;
+    settle_pending_logout(creds, |token| {
+        SwarmIdentity::load_or_create(creds)
+            .map_err(|reason| format!("no device identity: {reason}"))
+            .and_then(|identity| TrackerClient::new().device_logout(&identity, token))
+    })
+}
+
+/// The rule of a waiting sign-out: the entry goes once the account server
+/// ended the session for good ([`logout_ended`]); any other answer keeps it
+/// for the next try. Returns whether nothing is waiting any more.
+fn settle_pending_logout(
+    creds: &dyn SessionStore,
+    end: impl FnOnce(&str) -> Result<u16, String>,
+) -> bool {
+    // One at a time, and: the entry goes only if it is still THIS token — a
+    // sign-out during the call may have kept a newer one, which waits on.
+    let _one_at_a_time = PENDING_LOGOUT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(token) = pending_logout(creds) else {
+        return true;
+    };
+    if !end_session_or_keep(creds, &token, end(&token)) {
+        return false;
+    }
+    if pending_logout(creds).as_deref() == Some(token.as_str()) {
+        let _ = creds.clear(SESSION_LOGOUT_PENDING);
+    }
+    eprintln!("[swarm] the sign-out that waited is ended on the account server");
+    pending_logout(creds).is_none()
 }
 
 // ---------------------------------------------------------------------------
@@ -1194,19 +1503,23 @@ impl TrackerClient {
         {
             Ok(resp) => {
                 let text = read_reply_body(resp);
-                let session_expires_at_ms = serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .and_then(|value| {
-                        value
-                            .get("sessionExpiresAt")
-                            .and_then(|v| v.as_str())
-                            .and_then(parse_iso_ms)
-                    });
+                let body = serde_json::from_str::<serde_json::Value>(&text).ok();
+                let session_expires_at_ms = body.as_ref().and_then(|value| {
+                    value
+                        .get("sessionExpiresAt")
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_iso_ms)
+                });
+                let room_accepted = body
+                    .as_ref()
+                    .and_then(|value| value.get("roomAccepted"))
+                    .and_then(serde_json::Value::as_bool);
                 Ok(HeartbeatReply {
                     status: 200,
                     session_expires_at_ms,
                     machine_gone: false,
                     room_refused: false,
+                    room_accepted,
                 })
             }
             Err(ureq::Error::Status(status, resp)) => {
@@ -1224,6 +1537,7 @@ impl TrackerClient {
                     session_expires_at_ms: None,
                     machine_gone,
                     room_refused,
+                    room_accepted: None,
                 })
             }
             Err(e) => Err(format!("swarm heartbeat: {e}")),
@@ -1296,12 +1610,17 @@ impl TrackerClient {
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
+            let room_id = row
+                .get("roomId")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
             machines.push(crate::account_directory::AccountMachineDto {
                 installation_id,
                 label,
                 last_seen_at_ms,
                 signaling_device_id,
                 is_self: false,
+                room_id,
             });
         }
         Ok(machines)
@@ -1350,6 +1669,11 @@ struct HeartbeatReply {
     /// `invalid_body`) — for a heartbeat that named the room, the tracker
     /// has no rooms. Another 400 (a stale timestamp) is not that.
     room_refused: bool,
+    /// ADR-019 (2026-11-30): whether the tracker took the room this
+    /// heartbeat named. It takes at most ten room moves per machine an
+    /// hour; one more is left for later. None when the heartbeat named no
+    /// room, and on a tracker that does not say.
+    room_accepted: Option<bool>,
 }
 
 /// ADR-019: how many ticks (30 s each) the heartbeat goes out WITHOUT the
@@ -1357,6 +1681,37 @@ struct HeartbeatReply {
 /// tracker rolled back and then forward must not leave the machines
 /// ungrouped until a restart.
 const ROOM_RETRY_TICKS: u32 = 20;
+
+/// What the window is told about a room move the tracker did not take yet
+/// (ADR-019, 2026-11-30): the account server takes at most ten room moves per
+/// machine an hour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoomMoveNotice {
+    None,
+    /// The tracker left this move for later: said once per word.
+    Deferred,
+    /// A move that waited is taken: said once, because it changes who this
+    /// machine is with.
+    Taken,
+}
+
+/// The sentence for a move that waits. True about the machine group: until
+/// the tracker takes the move, the machine is still where the tracker has
+/// it — its previous room, or none after a sign-in or a leave (its chat
+/// waits with it).
+const ROOM_MOVE_DEFERRED_TEXT: &str = "The account server takes this room change a little later — room changes are limited to ten an hour. Until then it keeps this machine where it was (its previous room, or none).";
+const ROOM_MOVE_TAKEN_TEXT: &str = "The room change is through now.";
+
+/// The notice for one heartbeat's answer: `accepted` is the tracker's word on
+/// the room that heartbeat named (None: it named none, or the tracker does
+/// not say), `deferred` whether the window is already waiting on a move.
+fn room_move_notice(accepted: Option<bool>, deferred: bool) -> RoomMoveNotice {
+    match (accepted, deferred) {
+        (Some(false), false) => RoomMoveNotice::Deferred,
+        (Some(true), true) => RoomMoveNotice::Taken,
+        _ => RoomMoveNotice::None,
+    }
+}
 
 /// How far ahead the tracker's session expiry must be before the stored
 /// copy is rewritten: the heartbeat moves it thirty days ahead every time,
@@ -1432,6 +1787,9 @@ pub fn swarm_leave(app: AppHandle) -> CmdResult<()> {
         guard.clone()
     };
     clear_session(&crate::credstore::WindowsCredStore);
+    // The account ended for this machine: its trust and its chat end with
+    // it, as on every other way out (review, 2026-11-30).
+    forget_account_trust(&app);
     // No membership, no account view (security review finding 2).
     app.state::<crate::commands::AppServices>()
         .account_directory
@@ -1475,6 +1833,9 @@ pub fn swarm_rekey(app: AppHandle) -> CmdResult<String> {
     // the suspected-stolen identity still installed.
     let identity = SwarmIdentity::rekey(&crate::credstore::WindowsCredStore)?;
     clear_session(&crate::credstore::WindowsCredStore);
+    // The account ended for this machine: its trust and its chat end with
+    // it (review, 2026-11-30).
+    forget_account_trust(&app);
     // The old identity's account view is dead (finding 2).
     app.state::<crate::commands::AppServices>()
         .account_directory
@@ -1605,11 +1966,13 @@ pub fn account_logout(app: AppHandle) -> CmdResult<()> {
                 let worker = std::thread::Builder::new()
                     .name("swarm-sign-out".into())
                     .spawn(move || {
-                        if let Err(reason) =
-                            TrackerClient::new().device_logout(&identity, &session.token)
-                        {
-                            eprintln!("[swarm] sign-out did not reach the server: {reason}");
-                        }
+                        // Not taken for good (offline, "later"): kept, and ended
+                        // by itself at the next start or heartbeat.
+                        sign_out_or_keep(
+                            &crate::credstore::WindowsCredStore,
+                            &session.token,
+                            TrackerClient::new().device_logout(&identity, &session.token),
+                        );
                     });
                 // Kept, so the next sign-in waits for this request (N5).
                 if let Ok(worker) = worker {
@@ -1633,6 +1996,9 @@ pub fn account_logout(app: AppHandle) -> CmdResult<()> {
 /// event per machine (the window re-reads its list), and a sign-in makes
 /// them again with the new account's machines. Returns how many there were.
 fn forget_account_trust(app: &AppHandle) -> usize {
+    // ADR-019 (2026-11-30): the room is the account's — its chat ends with
+    // the account. The word stays saved: a sign-in joins it again.
+    crate::human_chat::suspend_room(app);
     let codes: Vec<String> = crate::chat::pairings(app)
         .into_iter()
         .map(|pairing| pairing.code)
@@ -1694,6 +2060,12 @@ fn spawn_sign_in(
                 return;
             }
             wait_for_sign_out(&app);
+            // A sign-out that still waits is ended first: a retry of it landing
+            // between this sign-in's binding and its session would revoke the
+            // binding the session relies on.
+            if pending_logout(&crate::credstore::WindowsCredStore).is_some() {
+                finish_pending_logout();
+            }
             let identity = match SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore)
             {
                 Ok(identity) => identity,
@@ -1741,6 +2113,13 @@ fn spawn_sign_in(
                     expires_at_ms,
                     account,
                 } => {
+                    // ADR-019 (2026-11-30): the account's key is made here,
+                    // from the password this thread still holds. The
+                    // tracker's own spelling of the user name salts it, so
+                    // every machine of the account agrees whatever case was
+                    // typed.
+                    let account_key =
+                        hex_lower(&account_key_for(&password, &account.user_name));
                     let outcome = {
                         let services = app.state::<crate::commands::AppServices>();
                         complete_approved(
@@ -1753,6 +2132,7 @@ fn spawn_sign_in(
                                 token,
                                 expires_at_ms,
                                 account: Some(account),
+                                account_key: Some(account_key),
                             },
                         )
                     };
@@ -1782,6 +2162,11 @@ fn spawn_sign_in(
                             if move_other {
                                 forget_account_trust(&app);
                             }
+                            // ADR-019 (2026-11-30): the room belongs to the
+                            // account — a saved word joins its chat again,
+                            // under this account's key (the first join of a
+                            // kit, or a machine that just moved, needs it).
+                            crate::human_chat::rejoin_saved_room(&app);
                             let _ = spawn_heartbeat(app, identity, cycle);
                         }
                         Approval::Stale(orphan) => {
@@ -1789,9 +2174,11 @@ fn spawn_sign_in(
                             // here: end it there too, or the machine stays in the
                             // account with nobody signed in (security review, S5).
                             eprintln!("[swarm] the sign-in finished after a sign-out — leaving the account again on the server");
-                            if let Err(reason) = client.device_logout(&identity, &orphan.token) {
-                                eprintln!("[swarm] could not end the orphaned session: {reason}");
-                            }
+                            sign_out_or_keep(
+                                &crate::credstore::WindowsCredStore,
+                                &orphan.token,
+                                client.device_logout(&identity, &orphan.token),
+                            );
                         }
                         Approval::SaveFailed(reason) => {
                             eprintln!("[swarm] sign-in: the session could not be saved: {reason}");
@@ -1991,6 +2378,7 @@ fn spawn_join(app: AppHandle, cycle: u64) -> CmdResult<()> {
                                     token,
                                     expires_at_ms: session_expires,
                                     account: None,
+                                    account_key: None,
                                 },
                             )
                         };
@@ -2006,12 +2394,11 @@ fn spawn_join(app: AppHandle, cycle: u64) -> CmdResult<()> {
                                     "[swarm] the enrolment finished after a sign-out — leaving \
                                      the account again on the server"
                                 );
-                                if let Err(reason) = client.device_logout(&identity, &orphan.token)
-                                {
-                                    eprintln!(
-                                        "[swarm] could not end the orphaned session: {reason}"
-                                    );
-                                }
+                                sign_out_or_keep(
+                                    &crate::credstore::WindowsCredStore,
+                                    &orphan.token,
+                                    client.device_logout(&identity, &orphan.token),
+                                );
                             }
                             Approval::SaveFailed(reason) => {
                                 apply_state(&app, cycle, SwarmState::Failed { reason });
@@ -2118,6 +2505,9 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
             // the tick at which the tracker last refused the room field.
             let mut room_cache: Option<(Option<String>, Option<String>)> = None;
             let mut room_refused_at: Option<u32> = None;
+            // ADR-019 (2026-11-30): said once while the tracker leaves a room
+            // move for later.
+            let mut room_move_deferred = false;
             // ADR-019: saving or clearing the room word (human_chat) sends
             // here; the tick then reports the room at once.
             let (room_wake_tx, room_wake_rx) = std::sync::mpsc::channel::<()>();
@@ -2136,7 +2526,7 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                     let _ = room_wake_rx.recv_timeout(DIRECTORY_POLL_PERIOD);
                 }
                 tick = tick.wrapping_add(1);
-                let (session_token, session_expires, contact, from_sign_in) = {
+                let (session_token, session_expires, contact, from_sign_in, account_key) = {
                     let services = app.state::<crate::commands::AppServices>();
                     if services.swarm.cycle.load(Ordering::SeqCst) != cycle {
                         return;
@@ -2170,11 +2560,19 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             // ADR-019: only a session that came from the
                             // sign-in carries account trust to end.
                             let from_sign_in = session.account.is_some();
+                            // ADR-019 (2026-11-30): the key the room word is
+                            // stretched with; read again every tick, like the
+                            // token — it belongs to this session.
+                            let account_key = session
+                                .account_key
+                                .as_deref()
+                                .and_then(parse_hex32);
                             (
                                 session.token,
                                 session_expires_at_ms,
                                 (signaling, name),
                                 from_sign_in,
+                                account_key,
                             )
                         }
                         _ => return, // superseded by a newer cycle's state
@@ -2186,17 +2584,34 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                 let room_word = crate::human_chat::saved_room_word(&app);
                 let room_changed = room_cache.as_ref().map(|(word, _)| word) != Some(&room_word);
                 if room_changed {
-                    let room_id = room_word
-                        .as_deref()
-                        .map(crate::human_chat::room_id_for_word);
+                    // ADR-019 (2026-11-30): the word opens a room only inside
+                    // its account — it is stretched with the account key. A
+                    // word without a key (the session is not from the
+                    // sign-in) opens none.
+                    let room_id = match (room_word.as_deref(), account_key) {
+                        (Some(word), Some(key)) => {
+                            Some(crate::human_chat::room_id_for_word(word, &key))
+                        }
+                        (Some(_), None) => {
+                            eprintln!(
+                                "[swarm] a room word is saved, but this session has no account \
+                                 key — this machine is in no room"
+                            );
+                            None
+                        }
+                        (None, _) => None,
+                    };
                     eprintln!(
                         "[swarm] this machine's room: {}",
                         room_id.as_deref().unwrap_or("none")
                     );
                     room_cache = Some((room_word, room_id));
                     // A new word gets its chance again on a tracker that
-                    // refused the field before.
+                    // refused the field before, and it is a new request
+                    // to the tracker: the window is told again if this
+                    // one has to wait.
                     room_refused_at = None;
+                    room_move_deferred = false;
                 }
                 let in_room = room_cache.as_ref().is_some_and(|(word, _)| word.is_some());
                 // A tracker that refused the field gets the heartbeat without
@@ -2247,6 +2662,43 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             )
                             .ok();
                     }
+                    // ADR-019 (2026-11-30): the tracker takes at most ten room
+                    // moves per machine an hour and leaves one more for later.
+                    // Every heartbeat asks again; the window hears it once,
+                    // and once more when the move is taken.
+                    match room_move_notice(
+                        reply.and_then(|reply| reply.room_accepted),
+                        room_move_deferred,
+                    ) {
+                        RoomMoveNotice::None => {}
+                        RoomMoveNotice::Deferred => {
+                            eprintln!(
+                                "[swarm] the account server did not take this room change yet — room moves are limited; it is asked for again by itself"
+                            );
+                            room_move_deferred = true;
+                            let _ = app.emit(
+                                crate::commands::events::INFO,
+                                Some(json!({ "message": ROOM_MOVE_DEFERRED_TEXT })),
+                            );
+                        }
+                        RoomMoveNotice::Taken => {
+                            eprintln!("[swarm] the account server took the room change");
+                            room_move_deferred = false;
+                            let _ = app.emit(
+                                crate::commands::events::INFO,
+                                Some(json!({ "message": ROOM_MOVE_TAKEN_TEXT })),
+                            );
+                        }
+                    }
+                    // A chat that waited for this room starts now — on any
+                    // "taken" answer, whether or not this thread saw the
+                    // waiting (the hub answers a room only to a machine the
+                    // tracker has in it).
+                    if reply.and_then(|reply| reply.room_accepted) == Some(true)
+                        && crate::human_chat::room_is_deferred(&app)
+                    {
+                        crate::human_chat::rejoin_saved_room(&app);
+                    }
                     let status = reply.as_ref().map(|reply| reply.status);
                     let decision = heartbeat_decision(status, session_expires, now_ms());
                     match decision {
@@ -2259,6 +2711,9 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                                 session_expires,
                                 reply.and_then(|reply| reply.session_expires_at_ms),
                             );
+                            // A sign-out that did not reach the tracker is tried
+                            // again while the tracker is answering.
+                            finish_pending_logout();
                         }
                         HeartbeatDecision::NeedsRejoin | HeartbeatDecision::Expired => {
                             // A superseded thread (sign-out, new sign-in) must
@@ -2313,68 +2768,68 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             return;
                         }
                     }
-                    // Directory every tick (30 s) — the discovery + membership
-                    // snapshot. A successful poll also PRUNES armed account
-                    // intents for machines no longer in the account (security
-                    // review finding 3); a transport blip keeps the last
-                    // snapshot; auth death (401/404) FAILS CLOSED — an empty
-                    // cache means a revoked installation's proof immediately
-                    // stops matching "same account" (finding 2).
-                    match client.account_directory(&identity, &session_token) {
-                        // ADR-019: an empty answer is a real one — this machine is in
-                        // no room, so it is in no group: the snapshot empties and the
-                        // pairings made in the account go. With a word saved, the
-                        // tracker has simply not heard the room yet (the heartbeat
-                        // that carries it did not get through): the last snapshot
-                        // stays.
-                        Ok(machines) if machines.is_empty() && in_room => {}
-                        Ok(machines) => {
-                            let present: Vec<String> =
-                                machines.iter().map(|m| m.installation_id.clone()).collect();
-                            {
-                                let services = app.state::<crate::commands::AppServices>();
-                                // Security review, S4: a sign-out, leave or rekey
-                                // may have run while this poll was in flight — its
-                                // answer must not refill the cache they emptied.
-                                if !heartbeat_owns_account(&app, cycle, &session_token) {
-                                    return;
-                                }
-                                services
-                                    .account_directory
-                                    .update(&identity.installation_id(), machines.clone());
-                            }
-                            let _ = crate::chat::prune_account_intents(&app, &present);
-                            // ADR-019 (security review, B1): pairings made with
-                            // account machines end when the machine leaves the
-                            // account — and are marked here while it stays.
-                            for code in crate::chat::sync_account_pairings(&app, &machines) {
-                                eprintln!(
-                                    "[swarm] {code}: its machine left this machine's account or \
-                                 room — pairing forgotten"
-                                );
-                                let _ = app.emit(
-                                    crate::commands::events::PAIRING,
-                                    Some(json!({ "device_id": code, "paired": false })),
-                                );
-                            }
-                            let _ = app
-                                .emit(crate::commands::events::ACCOUNT_DIRECTORY, Some(machines));
-                        }
-                        Err(Some(401)) | Err(Some(404)) => {
+                }
+                // Directory every tick (30 s) — the discovery + membership
+                // snapshot. A successful poll also PRUNES armed account
+                // intents for machines no longer in the account (security
+                // review finding 3); a transport blip keeps the last
+                // snapshot; auth death (401/404) FAILS CLOSED — an empty
+                // cache means a revoked installation's proof immediately
+                // stops matching "same account" (finding 2).
+                match client.account_directory(&identity, &session_token) {
+                    // ADR-019: an empty answer is a real one — this machine is in
+                    // no room, so it is in no group: the snapshot empties and the
+                    // pairings made in the account go. With a word saved, the
+                    // tracker has simply not heard the room yet (the heartbeat
+                    // that carries it did not get through): the last snapshot
+                    // stays.
+                    Ok(machines) if machines.is_empty() && in_room => {}
+                    Ok(machines) => {
+                        let present: Vec<String> =
+                            machines.iter().map(|m| m.installation_id.clone()).collect();
+                        {
+                            let services = app.state::<crate::commands::AppServices>();
+                            // Security review, S4: a sign-out, leave or rekey
+                            // may have run while this poll was in flight — its
+                            // answer must not refill the cache they emptied.
                             if !heartbeat_owns_account(&app, cycle, &session_token) {
                                 return;
                             }
-                            {
-                                let services = app.state::<crate::commands::AppServices>();
-                                services.account_directory.clear();
-                            }
+                            services
+                                .account_directory
+                                .update(&identity.installation_id(), machines.clone());
+                        }
+                        let _ = crate::chat::prune_account_intents(&app, &present);
+                        // ADR-019 (security review, B1): pairings made with
+                        // account machines end when the machine leaves the
+                        // account — and are marked here while it stays.
+                        for code in crate::chat::sync_account_pairings(&app, &machines) {
+                            eprintln!(
+                                "[swarm] {code}: its machine left this machine's account or \
+                             room — pairing forgotten"
+                            );
                             let _ = app.emit(
-                                crate::commands::events::ACCOUNT_DIRECTORY,
-                                Some(Vec::<crate::account_directory::AccountMachineDto>::new()),
+                                crate::commands::events::PAIRING,
+                                Some(json!({ "device_id": code, "paired": false })),
                             );
                         }
-                        Err(_) => { /* transient: keep the last snapshot */ }
+                        let _ = app
+                            .emit(crate::commands::events::ACCOUNT_DIRECTORY, Some(machines));
                     }
+                    Err(Some(401)) | Err(Some(404)) => {
+                        if !heartbeat_owns_account(&app, cycle, &session_token) {
+                            return;
+                        }
+                        {
+                            let services = app.state::<crate::commands::AppServices>();
+                            services.account_directory.clear();
+                        }
+                        let _ = app.emit(
+                            crate::commands::events::ACCOUNT_DIRECTORY,
+                            Some(Vec::<crate::account_directory::AccountMachineDto>::new()),
+                        );
+                    }
+                    Err(_) => { /* transient: keep the last snapshot */ }
                 }
             }
         });
@@ -2403,6 +2858,13 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
 /// wakes to report the room at once instead of at its next tick. No
 /// loop is running (not signed in): nothing to wake.
 pub(crate) fn room_word_changed(app: &AppHandle) {
+    // The list of the PREVIOUS room must not vouch a Join for the new one
+    // (ADR-019): the chat node can be up in the new room a second later,
+    // and the list is read only every thirty seconds. It goes now, and the
+    // woken loop reads the new room's list at once (security review).
+    app.state::<crate::commands::AppServices>()
+        .account_directory
+        .clear();
     let services = app.state::<crate::commands::AppServices>();
     if let Some(wake) = services.swarm.room_wake.lock().expect("room wake").as_ref() {
         let _ = wake.send(());
@@ -2474,17 +2936,75 @@ fn refresh_session_expiry(
     );
 }
 
+/// Why a saved session ends at startup (ADR-019).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// It does not: the machine is signed in.
+    No,
+    /// Its window is over.
+    Expired,
+    /// ADR-019 (2026-11-30): a session from the sign-in without a usable
+    /// account key — saved by a build before the key, or the key is not
+    /// readable. One sign-in makes it; until then this machine cannot be in
+    /// a room, so it is asked to sign in again, once. The session itself is
+    /// still live on the tracker and is ended there too.
+    Keyless,
+}
+
+/// What a saved session means at startup (ADR-019): the state to show from
+/// the first moment, and whether the session is over and must go
+/// ([`Ended`]).
+fn restore_decision(session: &SessionDoc, installation_id: &str, now: u64) -> (SwarmState, Ended) {
+    if now >= session.expires_at_ms {
+        (
+            SwarmState::NeedsRejoin {
+                reason: "The account session on this computer ran out while the app was closed — \
+                         sign in again."
+                    .to_owned(),
+            },
+            Ended::Expired,
+        )
+    } else if session.account.is_some()
+        && session
+            .account_key
+            .as_deref()
+            .and_then(parse_hex32)
+            .is_none()
+    {
+        (
+            SwarmState::NeedsRejoin {
+                reason: "The app was updated — sign in again to use your rooms.".to_owned(),
+            },
+            Ended::Keyless,
+        )
+    } else {
+        (
+            SwarmState::Joined {
+                installation_id: installation_id.to_owned(),
+                session_expires_at_ms: session.expires_at_ms,
+                account: session.account.clone(),
+            },
+            Ended::No,
+        )
+    }
+}
+
 /// Startup restore: a surviving credstore session picks up where the last
 /// run left off (Joined + heartbeat), or reports NeedsRejoin when its
 /// window is over (no silent renewal without the tracker — ADR-019: the
 /// sign-in screen returns with the reason). The DECISION is made here, on
-/// the caller's thread, before the window loads: the window's first
-/// `swarm_status` must never say `NotJoined` for a signed-in machine and
-/// show the sign-in card for a moment. The follow-up work (clearing an
-/// expired session, telling the window, the heartbeat) runs on a thread.
-/// Only runs when nothing else has touched the swarm yet this run.
+/// the caller's thread, before the window loads ([`restore_decision`]): the
+/// window's first `swarm_status` must never say `NotJoined` for a signed-in
+/// machine and show the sign-in card for a moment. The follow-up work
+/// (clearing an ended session, telling the window, the heartbeat) runs on a
+/// thread. Only runs when nothing else has touched the swarm yet this run.
 pub fn spawn_startup(app: AppHandle) {
     let Some(session) = load_session(&crate::credstore::WindowsCredStore) else {
+        // Nobody is signed in, but a sign-out may still be waiting to reach
+        // the tracker (it is tried again at every heartbeat otherwise).
+        if pending_logout(&crate::credstore::WindowsCredStore).is_some() {
+            spawn_pending_logout_retries();
+        }
         return;
     };
     let Ok(identity) = SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore) else {
@@ -2499,42 +3019,43 @@ pub fn spawn_startup(app: AppHandle) {
         if !matches!(*guard, SwarmState::NotJoined) || swarm.cycle.load(Ordering::SeqCst) != 0 {
             None
         } else {
-            // Decide under the lock; the expired-session CLEAR is credstore
+            // Decide under the lock; clearing an ended session is credstore
             // I/O and happens on the thread below (the swarm_leave ordering).
-            let expired = now_ms() >= session.expires_at_ms;
+            let (next, ended) = restore_decision(&session, &identity.installation_id(), now_ms());
             let cycle = swarm.begin_cycle();
-            let next = if expired {
-                SwarmState::NeedsRejoin {
-                    reason: "The account session on this computer ran out while the app was \
-                             closed — sign in again."
-                        .to_owned(),
-                }
-            } else {
-                SwarmState::Joined {
-                    installation_id: identity.installation_id(),
-                    session_expires_at_ms: session.expires_at_ms,
-                    account: session.account.clone(),
-                }
-            };
             *guard = next.clone();
-            Some((cycle, next, expired))
+            Some((cycle, next, ended))
         }
     };
-    let Some((cycle, next, expired)) = restored else {
+    let Some((cycle, next, ended)) = restored else {
         return;
     };
     std::thread::Builder::new()
         .name("swarm-restore".into())
         .spawn(move || {
-            if expired {
+            // An ended session goes, and with it the trust made in the account.
+            let keyless = ended == Ended::Keyless;
+            if !matches!(ended, Ended::No) {
                 clear_session(&crate::credstore::WindowsCredStore);
-                // A session that came from the sign-in carried the
-                // account's trust; its window is over, so is that trust.
                 if session.account.is_some() {
                     forget_account_trust(&app);
                 }
             }
             let _ = app.emit(crate::commands::events::SWARM, next.clone());
+            if keyless {
+                // The session is still live on the tracker: end it there too,
+                // or the machine stays in its room, listed and trusted, until
+                // it signs in again (the same as a sign-in that lands late).
+                eprintln!(
+                    "[swarm] a saved session without an account key — ending it on the account server"
+                );
+                // Not taken for good: kept, and tried again by itself.
+                sign_out_or_keep(
+                    &crate::credstore::WindowsCredStore,
+                    &session.token,
+                    TrackerClient::new().device_logout(&identity, &session.token),
+                );
+            }
             if matches!(next, SwarmState::Joined { .. }) {
                 let _ = spawn_heartbeat(app, identity, cycle);
             }
@@ -2585,6 +3106,196 @@ mod tests {
         assert!(parse_hex32(&creds.load(SEED_USER).unwrap().unwrap()).is_some());
     }
 
+    /// ADR-019 (2026-11-30): the account key follows from the password and
+    /// the account's canonical user name alone — pinned here, because every
+    /// machine of an account must derive the same key on every app version: a
+    /// change would move every account's rooms.
+    #[test]
+    fn the_account_key_follows_from_the_password_and_the_name() {
+        let key = account_key_for("correct-horse-battery", "fleetowner");
+        assert_eq!(
+            hex_lower(&key),
+            "e62b8172cc6c15971169e4c823b8d72d0080bffb43d751fa26eeca5c3bd6bc1c"
+        );
+        // The canonical (lower-case) name salts it; another account, another key.
+        assert_eq!(account_key_for("correct-horse-battery", "fleetowner"), key);
+        assert_ne!(account_key_for("correct-horse-battery", "someoneelse"), key);
+        // The password is taken as typed.
+        assert_ne!(account_key_for("Correct-horse-battery", "fleetowner"), key);
+        assert_eq!(hex_lower(&key).len(), 64);
+    }
+
+    /// ADR-019 (2026-11-30): a chat node signs with the account's device and
+    /// session — the room routes get an envelope that verifies, over THAT
+    /// method, path and body; a join's voucher is the device key's signature
+    /// over exactly that join, and no other.
+    #[test]
+    fn a_chat_node_signs_with_the_account_device_and_session() {
+        use onlyhumans_core::crypto::{base64_decode, base64_encode};
+        let creds = InMemorySessionStore::default();
+        let identity = SwarmIdentity::load_or_create(&creds).unwrap();
+        let node = NodeCredentials {
+            identity: identity.clone(),
+            session_token: "session-token".to_owned(),
+        };
+        let envelope_of = |method: &str, path: &str, body: &[u8]| {
+            let headers = node.room_headers(method, path, body).unwrap();
+            let value = |name: &str| {
+                headers
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| v.as_str())
+            };
+            let auth = value("authorization").unwrap();
+            let auth = auth
+                .strip_prefix("MSP1 ")
+                .unwrap_or_else(|| panic!("{auth}"));
+            assert_eq!(value("x-msp-session"), Some("session-token"));
+            let envelope: modelswarm_identity::SignedEnvelope =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(auth).unwrap()).unwrap();
+            assert_eq!(envelope.method, method);
+            assert_eq!(envelope.path, path);
+            assert_eq!(
+                envelope.body_digest,
+                format!("sha256:{}", hex_lower(&Sha256::digest(body))),
+                "the digest is of the exact bytes sent"
+            );
+            assert_eq!(envelope.installation_id, identity.installation_id());
+            assert!(
+                envelope.verify(&identity.identity.verifying_key()),
+                "the envelope verifies with this installation's device key"
+            );
+            envelope
+        };
+        let lookup = envelope_of("GET", "/api/hub/room/ab", &[]);
+        let claim = envelope_of("PUT", "/api/hub/room", br#"{"room_id":"ab"}"#);
+        // Each request is its own: a replay of one envelope is not the other.
+        assert_ne!(lookup.nonce, claim.nonce);
+
+        let nonce = [7u8; 16];
+        let voucher = node.join_voucher("ab", "guest", &nonce);
+        assert_eq!(
+            base64_decode(&voucher.device_pub_key_b64).unwrap(),
+            identity.identity.public_key_bytes().to_vec(),
+            "the voucher names this installation's device key"
+        );
+        let signature = base64_decode(&voucher.sig_b64).unwrap();
+        assert_eq!(signature.len(), 64);
+        // The message is the copied core's own, over this join's fields …
+        let message =
+            onlyhumans_core::rooms::join_voucher_message("ab", "guest", &base64_encode(&nonce));
+        assert_eq!(message, {
+            let mut v = b"OH1-join-voucher-v1|".to_vec();
+            v.extend_from_slice(b"ab|guest|");
+            v.extend_from_slice(base64_encode(&nonce).as_bytes());
+            v
+        });
+        // … and the signature verifies with THIS installation's device key — what a
+        // member's node checks — and is no good for another join.
+        assert!(identity.identity.verify_raw(&message, &signature));
+        let other_join =
+            onlyhumans_core::rooms::join_voucher_message("ab", "guest", &base64_encode(&[8u8; 16]));
+        assert!(!identity.identity.verify_raw(&other_join, &signature));
+    }
+
+    /// ADR-019 (2026-11-30): a sign-out the account server did not take is
+    /// noted at once, wherever it was made — and one it took is not.
+    #[test]
+    fn a_sign_out_the_server_did_not_take_is_noted_at_once() {
+        let creds = InMemorySessionStore::default();
+        assert!(end_session_or_keep(&creds, "taken", Ok(200)));
+        assert!(end_session_or_keep(&creds, "already-dead", Ok(401)));
+        assert!(
+            pending_logout(&creds).is_none(),
+            "nothing waits for a session that ended"
+        );
+        assert!(!end_session_or_keep(
+            &creds,
+            "offline",
+            Err("offline".to_owned())
+        ));
+        assert_eq!(pending_logout(&creds).as_deref(), Some("offline"));
+        assert!(!end_session_or_keep(&creds, "later", Ok(503)));
+        assert_eq!(
+            pending_logout(&creds).as_deref(),
+            Some("later"),
+            "the one that waits now"
+        );
+        assert!(!end_session_or_keep(&creds, "clock-off", Ok(400)));
+        assert_eq!(pending_logout(&creds).as_deref(), Some("clock-off"));
+        // Ended for good: nothing waits.
+        assert!(settle_pending_logout(&creds, |_| Ok(404)));
+        assert!(pending_logout(&creds).is_none());
+        // A sign-out during the call kept a NEWER token: the older one ended,
+        // the newer one waits on — and the answer says so.
+        save_pending_logout(&creds, "older");
+        assert!(!settle_pending_logout(&creds, |_| {
+            save_pending_logout(&creds, "newer");
+            Ok(200)
+        }));
+        assert_eq!(pending_logout(&creds).as_deref(), Some("newer"));
+    }
+
+    /// ADR-019 (2026-11-30): what the chat is told from one heartbeat.
+    #[test]
+    fn a_room_report_follows_the_heartbeat() {
+        let reply = |machine_gone, room_accepted| HeartbeatReply {
+            status: 200,
+            session_expires_at_ms: None,
+            machine_gone,
+            room_refused: false,
+            room_accepted,
+        };
+        assert_eq!(room_report_of(reply(false, Some(true))), RoomReport::Taken);
+        assert_eq!(
+            room_report_of(reply(false, Some(false))),
+            RoomReport::NotTaken
+        );
+        assert_eq!(
+            room_report_of(reply(false, None)),
+            RoomReport::Unknown,
+            "a tracker that does not say"
+        );
+        // The tracker's own word that the machine is gone outranks the room.
+        assert_eq!(room_report_of(reply(true, Some(true))), RoomReport::Changed);
+    }
+
+    /// ADR-019 (2026-11-30): a sign-out that did not reach the tracker is
+    /// kept until the tracker has taken it — an answer that says "later"
+    /// keeps it too, and a definitive one ends it, whichever it says.
+    #[test]
+    fn a_sign_out_that_waited_is_kept_until_it_is_taken() {
+        let creds = InMemorySessionStore::default();
+        assert!(settle_pending_logout(&creds, |_| {
+            panic!("nothing waits: the tracker is not asked")
+        }));
+        save_pending_logout(&creds, "waiting-token");
+        // No answer: kept.
+        assert!(!settle_pending_logout(
+            &creds,
+            |_| Err("offline".to_owned())
+        ));
+        assert_eq!(pending_logout(&creds).as_deref(), Some("waiting-token"));
+        // An answer that says nothing about the session: kept.
+        for status in [307, 400, 429, 500, 503] {
+            assert!(!settle_pending_logout(&creds, |_| Ok(status)), "{status}");
+            assert_eq!(pending_logout(&creds).as_deref(), Some("waiting-token"));
+        }
+        // A definitive answer — 200, or the session or installation already
+        // gone — ends it, with the waiting token.
+        for status in [200, 204, 401, 404] {
+            save_pending_logout(&creds, "waiting-token");
+            let mut asked = None;
+            assert!(settle_pending_logout(&creds, |token| {
+                asked = Some(token.to_owned());
+                Ok(status)
+            }));
+            assert_eq!(asked.as_deref(), Some("waiting-token"));
+            assert!(pending_logout(&creds).is_none());
+            assert!(load_session(&creds).is_none());
+        }
+    }
+
     #[test]
     fn session_doc_debug_redacts_the_bearer() {
         let doc = SessionDoc {
@@ -2592,10 +3303,13 @@ mod tests {
             token: "a".repeat(64),
             expires_at_ms: 1,
             account: None,
+            account_key: Some("b".repeat(64)),
         };
         let dbg = format!("{doc:?}");
         assert!(dbg.contains("<redacted>"));
         assert!(!dbg.contains("aaaa"));
+        // The account key is a secret like the bearer.
+        assert!(!dbg.contains("bbbb"));
     }
 
     #[test]
@@ -2609,11 +3323,14 @@ mod tests {
                 token: "t".repeat(64),
                 expires_at_ms: 42,
                 account: None,
+                account_key: Some("c".repeat(64)),
             },
         )
         .unwrap();
         let loaded = load_session(&creds).unwrap();
         assert_eq!(loaded.expires_at_ms, 42);
+        // ADR-019: the account key rides with the session.
+        assert_eq!(loaded.account_key.as_deref(), Some("c".repeat(64).as_str()));
         clear_session(&creds);
         assert!(load_session(&creds).is_none());
     }
@@ -2960,6 +3677,40 @@ mod tests {
         assert!(!requests[1].body.contains("word"));
     }
 
+    /// ADR-019 (2026-11-30): the tracker says whether it took the room a
+    /// heartbeat named; a reply without the word (a tracker without rooms,
+    /// a heartbeat that named none) says nothing.
+    #[test]
+    fn the_heartbeat_answer_says_whether_the_room_was_taken() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for body in [
+                r#"{"seenAt":"2026-11-30T10:00:00.000Z","roomAccepted":false}"#,
+                r#"{"seenAt":"2026-11-30T10:00:00.000Z","roomAccepted":true}"#,
+                r#"{"seenAt":"2026-11-30T10:00:00.000Z"}"#,
+            ] {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = serve_exchange(stream, Some(&http_response("200 OK", body)));
+            }
+        });
+        unsafe { std::env::set_var("DEEPFLUX_TRACKER_URL", format!("http://{addr}")) };
+        let identity = SwarmIdentity::load_or_create(&InMemorySessionStore::default()).unwrap();
+        let client = TrackerClient::new();
+        let token = "t".repeat(64);
+        let room = "ab".repeat(16);
+        for expected in [Some(false), Some(true), None] {
+            let reply = client
+                .heartbeat_reply(&identity, &token, None, "Test Rig", RoomField::Id(&room))
+                .unwrap();
+            assert_eq!((reply.status, reply.room_accepted), (200, expected));
+        }
+        unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
+    }
+
     /// ADR-019: only the tracker's own `invalid_body` says it has no rooms;
     /// another 400 (a stale timestamp) does not latch the fallback.
     #[test]
@@ -3070,12 +3821,81 @@ mod tests {
         assert!(!heartbeat_ends_trust(HeartbeatDecision::Retry, true));
     }
 
+    /// ADR-019 (2026-11-30): the window hears a waiting room move once per
+    /// word, and hears it again when the move is taken; a tracker that does
+    /// not say, or a heartbeat that named no room, says nothing.
+    #[test]
+    fn a_waiting_room_move_is_told_once_and_its_taking_once() {
+        assert_eq!(
+            room_move_notice(Some(false), false),
+            RoomMoveNotice::Deferred
+        );
+        // Still waiting: the heartbeat repeats the answer every minute.
+        assert_eq!(room_move_notice(Some(false), true), RoomMoveNotice::None);
+        assert_eq!(room_move_notice(Some(true), true), RoomMoveNotice::Taken);
+        // An ordinary move, taken at once: nothing to say.
+        assert_eq!(room_move_notice(Some(true), false), RoomMoveNotice::None);
+        assert_eq!(room_move_notice(None, false), RoomMoveNotice::None);
+        assert_eq!(room_move_notice(None, true), RoomMoveNotice::None);
+    }
+
+    /// ADR-019 (2026-11-30): at startup a session from the sign-in WITHOUT
+    /// an account key (saved by a build before it) is asked to sign in
+    /// again; a keyed one restores; the pairing-code flow's session, which
+    /// never had an account, restores as before.
+    #[test]
+    fn a_saved_session_without_an_account_key_is_asked_to_sign_in_again() {
+        let now = 1_000u64;
+        let keyed = SessionDoc {
+            v: 1,
+            token: "t".repeat(64),
+            expires_at_ms: now + 10_000,
+            account: Some(AccountDto {
+                user_name: "someone".to_owned(),
+                display_name: "E".to_owned(),
+            }),
+            account_key: Some("c".repeat(64)),
+        };
+        let (state, ended) = restore_decision(&keyed, "inst", now);
+        assert!(matches!(state, SwarmState::Joined { .. }) && ended == Ended::No);
+        let keyless = SessionDoc {
+            account_key: None,
+            ..keyed.clone()
+        };
+        let (state, ended) = restore_decision(&keyless, "inst", now);
+        assert_eq!(
+            ended,
+            Ended::Keyless,
+            "a session without a key cannot be in a room"
+        );
+        assert!(
+            matches!(state, SwarmState::NeedsRejoin { ref reason } if reason.contains("sign in again"))
+        );
+        let (state, ended) = restore_decision(&keyed, "inst", now + 10_000);
+        assert!(ended == Ended::Expired && matches!(state, SwarmState::NeedsRejoin { .. }));
+        // A key that is there but not readable counts as none.
+        let corrupt = SessionDoc {
+            account_key: Some("not-hex".to_owned()),
+            ..keyed.clone()
+        };
+        assert_eq!(restore_decision(&corrupt, "inst", now).1, Ended::Keyless);
+        let enrolment = SessionDoc {
+            account: None,
+            account_key: None,
+            ..keyed.clone()
+        };
+        let (state, ended) = restore_decision(&enrolment, "inst", now);
+        assert!(matches!(state, SwarmState::Joined { account: None, .. }) && ended == Ended::No);
+    }
+
     #[test]
     fn session_doc_from_before_sign_in_still_loads() {
         let doc: SessionDoc =
             serde_json::from_str(r#"{"v":1,"token":"abc","expires_at_ms":5}"#).unwrap();
         assert_eq!(doc.account, None);
         assert_eq!(doc.expires_at_ms, 5);
+        // ADR-019 (2026-11-30): saved by a build before the account key.
+        assert_eq!(doc.account_key, None);
         let with_account: SessionDoc = serde_json::from_str(
             r#"{"v":1,"token":"abc","expires_at_ms":5,"account":{"user_name":"someone","display_name":"E"}}"#,
         )
@@ -3239,7 +4059,8 @@ mod tests {
                 status: 200,
                 session_expires_at_ms: fresh,
                 machine_gone: false,
-                room_refused: false
+                room_refused: false,
+                room_accepted: None
             }
         );
         assert_eq!(
@@ -3250,7 +4071,8 @@ mod tests {
                 status: 404,
                 session_expires_at_ms: None,
                 machine_gone: true,
-                room_refused: false
+                room_refused: false,
+                room_accepted: None
             },
             "the tracker's own unknown_machine"
         );
@@ -3262,7 +4084,8 @@ mod tests {
                 status: 404,
                 session_expires_at_ms: None,
                 machine_gone: false,
-                room_refused: false
+                room_refused: false,
+                room_accepted: None
             },
             "a bare 404 is not the tracker saying the machine is gone"
         );
@@ -3274,7 +4097,8 @@ mod tests {
                 status: 401,
                 session_expires_at_ms: None,
                 machine_gone: true,
-                room_refused: false
+                room_refused: false,
+                room_accepted: None
             }
         );
         assert_eq!(client.device_logout(&identity, &token).unwrap(), 200);
@@ -3572,6 +4396,7 @@ mod tests {
             token: "old".to_owned(),
             expires_at_ms: 7,
             account: None,
+            account_key: None,
         };
         save_session(&creds, &sentinel).unwrap();
 
@@ -3589,6 +4414,7 @@ mod tests {
                 token: "new".to_owned(),
                 expires_at_ms: 9,
                 account: None,
+                account_key: None,
             },
         ) {
             Approval::Stale(_) => {}
@@ -3612,6 +4438,7 @@ mod tests {
                 token: "new".to_owned(),
                 expires_at_ms: 9,
                 account: None,
+                account_key: None,
             },
         ) {
             Approval::Applied(dto) => assert!(matches!(dto, SwarmState::Joined { .. })),

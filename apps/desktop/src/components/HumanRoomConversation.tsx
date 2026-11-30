@@ -28,6 +28,13 @@ const ROOM_CHAT_UNAVAILABLE = "Room chat is not available on this server yet.";
 const ROOM_CHAT_UNAVAILABLE_HINT =
   "The app looks again on its own; your machines are still grouped by the word.";
 
+/** The one sentence for `status: "deferred"` (ADR-019): the account
+ * server takes at most ten room moves per machine an hour and left this
+ * one for later; the chat starts by itself once it is taken. True for a
+ * first entry too — where the machine was is then no room. */
+const ROOM_CHAT_DEFERRED =
+  "The account server takes this room change a little later — room changes are limited to ten an hour. The chat starts by itself once it is taken; until then this machine stays where it was (its previous room, or none).";
+
 /** How long a joined room may stay not ready before the pane says so: a new
  * room takes about a minute to found even on a working server, and a join
  * that does not finish for another reason is never reported as a failure.
@@ -76,9 +83,12 @@ export function HumanRoomConversation({
   // out before it would start a node, says so at once, and looks again on
   // its own. Keyed on the status alone, like `failed`.
   const unavailable = state?.status === "unavailable";
+  // ADR-019: the account server left this room move for later (ten an
+  // hour); no node runs until it is taken. Keyed on the status alone.
+  const deferred = state?.status === "deferred";
   // Joined, the node has not reported the room yet, and nothing is known to
   // be wrong: the wait the slow sentence is about.
-  const waiting = joined && !ready && !failed && !unavailable;
+  const waiting = joined && !ready && !failed && !unavailable && !deferred;
   const room = state?.room;
   const roomId = state?.room_id;
   const names = new Map((state?.peers ?? []).map((p) => [p.peer, p.name]));
@@ -210,6 +220,8 @@ export function HumanRoomConversation({
           <p className="muted">{ROOM_CHAT_FAILED}</p>
         ) : unavailable ? (
           <p className="muted">{ROOM_CHAT_UNAVAILABLE}</p>
+        ) : deferred ? (
+          <p className="muted">{ROOM_CHAT_DEFERRED}</p>
         ) : !joined ? (
           <p className="muted">
             You're not in a room. Join one from the rail to chat
@@ -248,7 +260,8 @@ export function HumanRoomConversation({
         <p className="hint human-room-status" role="status">
           {ROOM_CHAT_UNAVAILABLE_HINT}
         </p>
-      ) : joined && !ready ? (
+      ) : /* a deferred move's sentence sits in the log; nothing else */ deferred ? null : joined &&
+        !ready ? (
         <p className="hint human-room-status" role="status">
           {`Room is ${state?.status ?? "connecting"}… messages can be sent once it's ready.`}
         </p>

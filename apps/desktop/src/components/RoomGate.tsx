@@ -98,8 +98,8 @@ export function RoomGate({
                 {busy ? "Entering…" : "Enter the room"}
               </button>
               <p className="hint gate-note">
-                A long word only you know. It groups your machines — remember it: it cannot be
-                recovered.
+                The word groups the machines of your account that type it. Remember it: it
+                cannot be recovered.
               </p>
             </div>
           </form>
