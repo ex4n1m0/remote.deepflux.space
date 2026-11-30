@@ -253,6 +253,12 @@ pub struct NodeConfig {
     /// parallel room universe from (GK, word) instead of joining the
     /// main room. Same word + same binary -> same room.
     pub passcode: Option<String>,
+    /// Pin deviation #7 (DeepMulti, ADR-019): the base key the room word is
+    /// stretched with, in place of the public global key. `None` keeps the
+    /// OnlyHumans rule (same word + same binary -> same room); `Some(key)`
+    /// is a room universe of that key's own — DeepMulti passes an account's
+    /// key, so a word opens a room only inside its account.
+    pub gk: Option<crate::crypto::Key>,
     /// Mailbox-only member (what the web portal is): register with NO
     /// direct addresses and deliver exclusively through the site
     /// mailbox. Hosts still hold the room record; joiners reach them by
@@ -282,6 +288,7 @@ impl Default for NodeConfig {
             room_host: None,
             username: None,
             passcode: None,
+            gk: None,
             mailbox_only: false,
             public_addr: None,
             presence_token: {
@@ -378,7 +385,10 @@ pub async fn spawn(
         .unwrap_or_else(|| "earth".to_string());
 
     let mut rooms = Rooms::new(
-        crate::rooms::effective_gk(&crate::global_key(), Some(room_word.as_str())),
+        crate::rooms::effective_gk(
+            &cfg.gk.unwrap_or_else(crate::global_key),
+            Some(room_word.as_str()),
+        ),
         identity.id_string(),
         cfg.username.clone().unwrap_or_default(),
     );

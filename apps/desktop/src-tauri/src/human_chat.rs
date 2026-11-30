@@ -83,11 +83,11 @@ pub struct HumanRoomState {
     /// ADR-019: a room WORD is saved on this machine (the word itself never
     /// crosses IPC). The window opens only once this is true.
     pub room_set: bool,
-    /// ADR-019: the id of the saved word's room — known as soon as the word
-    /// is set, before the chat node is up and where the server has no chat
-    /// hub. The account heartbeat derives the same id on its own (swarm.rs)
-    /// and reports it, so the machines that share a word find each other.
-    /// None while no word is set.
+    /// ADR-019: the id of the saved word's room in this account — known as
+    /// soon as the word is set, before the chat node is up and where the
+    /// server has no chat hub. The account heartbeat derives the same id
+    /// on its own (swarm.rs) and reports it, so the machines of one account
+    /// that share a word find each other. None while no word is set.
     pub room_id: Option<String>,
 }
 
@@ -110,40 +110,21 @@ impl Default for HumanRoomState {
     }
 }
 
-/// ADR-019: the id of the room a WORD names — for the MACHINES' grouping,
-/// derived here from the word alone, so the account heartbeat can name this
-/// machine's room without the chat node or the hub. Deliberately NOT the
-/// chat room's id: that one follows the build's chat key (a build made
-/// without the release key shares gets a key of its own), and machines on
-/// different builds must still find each other by the word. Slow by design
-/// (one Argon2id, 64 MiB, like the chat's): the id is a verifier of the
-/// word, so a weak word can be guessed from it — the window asks for a long
-/// one. The word itself never leaves this process. Empty for a blank word.
-/// Call it off the WebView thread. The value for a given word must never
-/// change between app versions: a change would split every room between
-/// the machines that updated and those that did not (pinned in the tests).
-pub fn room_id_for_word(word: &str) -> String {
-    use sha2::{Digest, Sha256};
+/// ADR-019 (2026-11-30): the id of the room a WORD names — for the
+/// machines' grouping AND the chat, one room. The word is stretched with the
+/// ACCOUNT's key by OnlyHumans' own derivation (`effective_gk`, the account
+/// key standing in for its public global key) and hashed as OnlyHumans does
+/// (`global_room_hex`): the same word in another account is another room,
+/// and nobody outside the account can find it, even with the word. Empty for
+/// a blank word. The word itself never leaves this process. Costs one
+/// Argon2id (64 MiB): call it off the WebView thread.
+pub fn room_id_for_word(word: &str, account_key: &[u8; 32]) -> String {
     let word = normalize_passcode(word);
     if word.is_empty() {
         return String::new();
     }
-    let mut salt_hash = Sha256::new();
-    salt_hash.update(b"DeepMulti-room-v1|");
-    salt_hash.update(word.as_bytes());
-    let salt = salt_hash.finalize();
-    let params = argon2::Params::new(65_536, 3, 1, Some(32)).expect("valid Argon2id parameters");
-    let kdf = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-    let mut key = [0u8; 32];
-    kdf.hash_password_into(word.as_bytes(), &salt, &mut key)
-        .expect("argon2 derives 32 bytes");
-    let mut id_hash = Sha256::new();
-    id_hash.update(b"DeepMulti-room-id-v1|");
-    id_hash.update(key);
-    id_hash.finalize()[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let key = onlyhumans_core::rooms::effective_gk(account_key, Some(&word));
+    onlyhumans_core::rooms::global_room_hex(&key)
 }
 
 /// ADR-019: the saved room word, normalized; None while this machine is in
@@ -325,6 +306,26 @@ pub fn rooms_rotate(app: AppHandle) -> CmdResult<()> {
     services.human_chat.send(Ctrl::Rotate)
 }
 
+/// ADR-019 (2026-11-30): the account ended for this machine (sign-out, a
+/// move, the tracker saying so) — the room is the account's, so its chat
+/// ends too. The node is torn down; the saved word stays, and a sign-in
+/// joins it again ([`rejoin_saved_room`]).
+pub(crate) fn suspend_room(app: &AppHandle) {
+    let _ = app.state::<AppServices>().human_chat.send(Ctrl::Leave);
+}
+
+/// ADR-019 (2026-11-30): after a sign-in, join the saved room's chat again
+/// under this account's key. Nothing to do when no word is saved (the
+/// usual order: sign in first, then type the word).
+pub(crate) fn rejoin_saved_room(app: &AppHandle) {
+    if let Some(word) = saved_room_word(app) {
+        let _ = app
+            .state::<AppServices>()
+            .human_chat
+            .send(Ctrl::Join { word });
+    }
+}
+
 /// Leave the room: tears the node down and clears the persisted word.
 #[tauri::command]
 pub fn rooms_leave(app: AppHandle) -> CmdResult<()> {
@@ -431,6 +432,21 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                     Ctrl::Join { word } => {
                         teardown(&mut node, &mut forward).await;
                         generation += 1;
+                        // ADR-019 (2026-11-30): the room is the account's — the
+                        // word is stretched with the account key of the saved
+                        // session. Without one (the word was saved before the
+                        // sign-in finished, or the account ended) there is no
+                        // room; the sign-in sends this join again.
+                        let Some(account_key) = crate::swarm::saved_account_key() else {
+                            snap = HumanRoomState {
+                                joined: false,
+                                status: "failed".to_owned(),
+                                error: Some("Sign in to use rooms.".to_owned()),
+                                ..HumanRoomState::default()
+                            };
+                            push_state(&app, snap.clone());
+                            continue 'run;
+                        };
                         // Said at once, before the id is derived (one
                         // Argon2id): "not in a room" must not show in between.
                         snap = HumanRoomState {
@@ -439,14 +455,15 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                             ..HumanRoomState::default()
                         };
                         push_state(&app, snap.clone());
-                        // ADR-019: the room's id follows from the word alone —
-                        // known before, and independently of, the chat node
-                        // (which needs the server's chat hub; the room id
-                        // does not).
+                        // The id follows from the word and the account key
+                        // alone — known before, and independently of, the
+                        // chat node (which needs the server's chat hub).
                         let word_for_id = word.clone();
-                        let room_id = tokio::task::spawn_blocking(move || room_id_for_word(&word_for_id))
-                            .await
-                            .unwrap_or_default();
+                        let room_id = tokio::task::spawn_blocking(move || {
+                            room_id_for_word(&word_for_id, &account_key)
+                        })
+                        .await
+                        .unwrap_or_default();
                         snap.room_id = (!room_id.is_empty()).then_some(room_id);
                         push_state(&app, snap.clone());
                         // ADR-019: a server without the chat hub says so
@@ -467,7 +484,7 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                             continue 'run;
                         }
                         hub_recheck_at = None;
-                        match spawn_node(&app, &word, generation, &event_tx).await {
+                        match spawn_node(&app, &word, &account_key, generation, &event_tx).await {
                             Ok((handle, fwd)) => {
                                 snap.my_peer = Some(handle.peer_id.to_string());
                                 node = Some(handle);
@@ -580,6 +597,7 @@ fn probe_hub(hub_base: &str, room_id: &str) -> HubProbe {
 async fn spawn_node(
     app: &AppHandle,
     word: &str,
+    account_key: &[u8; 32],
     generation: u64,
     event_tx: &mpsc::UnboundedSender<(u64, NodeEvent)>,
 ) -> Result<(NodeHandle, JoinHandle<()>), String> {
@@ -598,6 +616,11 @@ async fn spawn_node(
         hub_base: Some(crate::swarm::tracker_url()),
         username: Some(username),
         passcode: Some(word.to_owned()),
+        // ADR-019 (2026-11-30): the room is the account's — the word is
+        // stretched with the account key, not with the build's public one
+        // (pin deviation #7), so this is the same room the account
+        // heartbeat names (`room_id_for_word`).
+        gk: Some(*account_key),
         ..NodeConfig::default()
     };
     let (node_tx, mut node_rx) = mpsc::unbounded_channel::<NodeEvent>();
@@ -734,18 +757,18 @@ mod tests {
         }
     }
 
-    /// ADR-019: the machines' room id follows from the word ALONE — not
-    /// from the build's chat key — pinned here, because the account
-    /// heartbeat sends this id to the tracker and the machines that share a
-    /// word must land in the same room on every build and every version. A
-    /// change of the pinned value splits every room between the machines
-    /// that updated and those that did not.
+    /// ADR-019 (2026-11-30): the room id is the word stretched with the
+    /// ACCOUNT key, the way OnlyHumans derives a room — pinned here, because
+    /// the account heartbeat sends this id to the tracker and every machine
+    /// of an account must land in the same room on every build and version. A
+    /// change of the pinned value would split every room.
     #[test]
-    fn the_room_id_follows_from_the_word_alone() {
-        let studio = room_id_for_word("Studio");
+    fn the_room_id_is_the_word_stretched_with_the_account_key() {
+        let key = [7u8; 32];
+        let studio = room_id_for_word("Studio", &key);
         assert_eq!(
-            studio, "e40ee8c99c72b81384d3f09a03de42b7",
-            "the id of a word must never change between app versions"
+            studio, "ab135ba19597312735f1914e16810a3c",
+            "must never change between versions"
         );
         assert_eq!(studio.len(), 32);
         assert!(
@@ -753,13 +776,28 @@ mod tests {
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         );
-        // Not the chat room's id: that one follows the build's chat key.
-        let word = normalize_passcode("Studio");
-        let key = onlyhumans_core::rooms::effective_gk(&onlyhumans_core::global_key(), Some(&word));
-        assert_ne!(studio, onlyhumans_core::rooms::global_room_hex(&key));
+        // It IS OnlyHumans' derivation with our key in place of its public
+        // one — the chat node, given the same key and word (pin deviation
+        // #7), opens this very room.
+        assert_eq!(
+            studio,
+            onlyhumans_core::rooms::global_room_hex(&onlyhumans_core::rooms::effective_gk(
+                &key,
+                Some("studio"),
+            ))
+        );
+        // Another account, another room; the word alone computes nothing.
+        assert_ne!(room_id_for_word("Studio", &[8u8; 32]), studio);
+        assert_ne!(
+            studio,
+            onlyhumans_core::rooms::global_room_hex(&onlyhumans_core::rooms::effective_gk(
+                &onlyhumans_core::global_key(),
+                Some("studio"),
+            ))
+        );
         // Case and surrounding space do not matter; another word is another room.
-        assert_eq!(room_id_for_word("  studio "), studio);
-        assert_ne!(room_id_for_word("garage"), studio);
-        assert_eq!(room_id_for_word("   "), "");
+        assert_eq!(room_id_for_word("  studio ", &key), studio);
+        assert_ne!(room_id_for_word("garage", &key), studio);
+        assert_eq!(room_id_for_word("   ", &key), "");
     }
 }

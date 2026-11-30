@@ -55,7 +55,7 @@ export function HumanRoomJoinModal({
         <p className="muted">
           Human chat is end-to-end encrypted — only people in the room can
           read it, never the server and never the assistant. Enter the room
-          word; everyone who types the same word joins the same room.
+          word; every machine of your account that types it joins this room.
         </p>
         <input
           value={word}
@@ -77,8 +77,7 @@ export function HumanRoomJoinModal({
           </p>
         ) : (
           <p className="hint">
-            Pick a long, hard-to-guess word and share it only with the people
-            you want in the room.
+            Machines of your account that type the same word share this room.
           </p>
         )}
         <div className="row">

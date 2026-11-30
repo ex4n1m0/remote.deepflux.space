@@ -81,6 +81,11 @@ members = [
     # paths prefixed /api/hub to match the tracker's hub mount (MSP PR #2) and
     # DEFAULT_HUB fallback retargeted — the app overrides the base at runtime
     # via swarm::tracker_url(); canonical preimages/crypto untouched.
+    # (7) NodeConfig.gk (net.rs, ADR-019, 2026-11-30): an optional base key
+    # for the room-word stretch in place of the public global key — `None`
+    # is the source's behaviour; DeepMulti passes an account's key, so a
+    # word opens a room only inside its account. The stretch itself is the
+    # source's own effective_gk, untouched.
     # build.rs writes its per-clone secret to crates/secrets/ (gitignored).
     "crates/onlyhumans-core",
 ]
