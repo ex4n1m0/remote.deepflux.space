@@ -529,7 +529,17 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                             continue 'run;
                         }
                         hub_recheck_at = None;
-                        match spawn_node(&app, &word, &account_key, generation, &event_tx).await {
+                        let room_for_node = snap.room_id.clone().unwrap_or_default();
+                        match spawn_node(
+                            &app,
+                            &word,
+                            &account_key,
+                            &room_for_node,
+                            generation,
+                            &event_tx,
+                        )
+                        .await
+                        {
                             Ok((handle, fwd)) => {
                                 snap.my_peer = Some(handle.peer_id.to_string());
                                 node = Some(handle);
@@ -639,10 +649,13 @@ fn probe_hub(hub_base: &str, room_id: &str) -> HubProbe {
 /// `generation`. The hub base is the app's tracker URL (the same
 /// `DEEPFLUX_TRACKER_URL` mechanism swarm enrollment uses); the data dir is
 /// `<app-data>/human-chat` so the identity + room store survive restarts.
+/// `room_id` is the room the node is about (the id the word and the key
+/// give): the gate answers only for a list of that very room.
 async fn spawn_node(
     app: &AppHandle,
     word: &str,
     account_key: &[u8; 32],
+    room_id: &str,
     generation: u64,
     event_tx: &mpsc::UnboundedSender<(u64, NodeEvent)>,
 ) -> Result<(NodeHandle, JoinHandle<()>), String> {
@@ -671,21 +684,24 @@ async fn spawn_node(
     // A join is vouched by the account's device (pin deviation #9), and the
     // host lets a joiner in only when the account's list of THIS machine's
     // room has its installation: someone who merely knows a member's chat
-    // address learns nothing about any room.
+    // address learns nothing about any room. The list must BE this room's,
+    // by the account server's own word — a list read for the previous room
+    // (one still in flight, or one not yet replaced when a deferred move is
+    // taken) vouches nobody, whenever it was read.
     let signing = credentials;
     let voucher_signer: onlyhumans_core::rooms::VoucherSigner =
         std::sync::Arc::new(move |room: &str, guest: &str, nonce: &[u8; 16]| {
             Some(signing.join_voucher(room, guest, nonce))
         });
     let app_for_gate = app.clone();
+    let room_for_gate = room_id.to_owned();
     let join_gate: onlyhumans_core::rooms::JoinGate =
         std::sync::Arc::new(move |device_key: &[u8; 32]| {
-            let installation = modelswarm_identity::installation_id_for(device_key);
-            app_for_gate
-                .state::<AppServices>()
-                .account_directory
-                .lookup(&installation)
-                .is_some()
+            let directory = &app_for_gate.state::<AppServices>().account_directory;
+            directory.room().as_deref() == Some(room_for_gate.as_str())
+                && directory
+                    .lookup(&modelswarm_identity::installation_id_for(device_key))
+                    .is_some()
         });
     let cfg = NodeConfig {
         data_dir,

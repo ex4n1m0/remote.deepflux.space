@@ -608,9 +608,10 @@ fn logout_ended(answer: &Result<u16, String>) -> bool {
 /// later: when the answer did not end it for good ([`logout_ended`]) the
 /// token is saved and tried again by itself ([`finish_pending_logout`]) —
 /// at the next start, and at every heartbeat once the machine is signed in.
-/// Returns whether it ended now. Every sign-out goes through here: a session
-/// the server never heard the end of stays live there, its machine listed
-/// in its room and trusted, until it expires (found in review).
+/// Returns whether it ended now. Every sign-out goes through here (the sites
+/// by [`sign_out_or_keep`]): a session the server never heard the end of
+/// stays live there, its machine listed in its room and trusted, until it
+/// expires (found in review).
 fn end_session_or_keep(creds: &dyn SessionStore, token: &str, answer: Result<u16, String>) -> bool {
     if logout_ended(&answer) {
         return true;
@@ -627,17 +628,40 @@ fn end_session_or_keep(creds: &dyn SessionStore, token: &str, answer: Result<u16
     false
 }
 
+/// What every sign-out site calls: [`end_session_or_keep`], and the retries
+/// begin whenever a token is kept (the heartbeat's own tries and the start
+/// do not need the thread).
+fn sign_out_or_keep(creds: &dyn SessionStore, token: &str, answer: Result<u16, String>) -> bool {
+    let ended = end_session_or_keep(creds, token, answer);
+    if !ended {
+        spawn_pending_logout_retries();
+    }
+    ended
+}
+
+/// Whether a thread is trying the sign-out that waits (one at a time).
+static PENDING_LOGOUT_RETRIES: AtomicBool = AtomicBool::new(false);
+/// One try of the waiting sign-out at a time: the retry thread and a
+/// heartbeat must not both read the entry and each clear it.
+static PENDING_LOGOUT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Try the sign-out that waits now and, while it still waits, once a minute
 /// for half an hour — a machine that is signed out has no heartbeat to try
-/// it. After that the next start or sign-in does.
+/// it. Started at a start that finds one waiting, and whenever a sign-out is
+/// kept. One such thread at a time; after it gives up the next start,
+/// sign-out or sign-in's heartbeat tries again.
 fn spawn_pending_logout_retries() {
+    if PENDING_LOGOUT_RETRIES.swap(true, Ordering::SeqCst) {
+        return;
+    }
     std::thread::spawn(|| {
         for _ in 0..30 {
             if finish_pending_logout() {
-                return;
+                break;
             }
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
+        PENDING_LOGOUT_RETRIES.store(false, Ordering::SeqCst);
     });
 }
 
@@ -660,15 +684,22 @@ fn settle_pending_logout(
     creds: &dyn SessionStore,
     end: impl FnOnce(&str) -> Result<u16, String>,
 ) -> bool {
+    // One at a time, and: the entry goes only if it is still THIS token — a
+    // sign-out during the call may have kept a newer one, which waits on.
+    let _one_at_a_time = PENDING_LOGOUT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(token) = pending_logout(creds) else {
         return true;
     };
     if !end_session_or_keep(creds, &token, end(&token)) {
         return false;
     }
-    let _ = creds.clear(SESSION_LOGOUT_PENDING);
+    if pending_logout(creds).as_deref() == Some(token.as_str()) {
+        let _ = creds.clear(SESSION_LOGOUT_PENDING);
+    }
     eprintln!("[swarm] the sign-out that waited is ended on the account server");
-    true
+    pending_logout(creds).is_none()
 }
 
 // ---------------------------------------------------------------------------
@@ -1579,12 +1610,17 @@ impl TrackerClient {
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
+            let room_id = row
+                .get("roomId")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
             machines.push(crate::account_directory::AccountMachineDto {
                 installation_id,
                 label,
                 last_seen_at_ms,
                 signaling_device_id,
                 is_self: false,
+                room_id,
             });
         }
         Ok(machines)
@@ -1932,7 +1968,7 @@ pub fn account_logout(app: AppHandle) -> CmdResult<()> {
                     .spawn(move || {
                         // Not taken for good (offline, "later"): kept, and ended
                         // by itself at the next start or heartbeat.
-                        end_session_or_keep(
+                        sign_out_or_keep(
                             &crate::credstore::WindowsCredStore,
                             &session.token,
                             TrackerClient::new().device_logout(&identity, &session.token),
@@ -2024,6 +2060,12 @@ fn spawn_sign_in(
                 return;
             }
             wait_for_sign_out(&app);
+            // A sign-out that still waits is ended first: a retry of it landing
+            // between this sign-in's binding and its session would revoke the
+            // binding the session relies on.
+            if pending_logout(&crate::credstore::WindowsCredStore).is_some() {
+                finish_pending_logout();
+            }
             let identity = match SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore)
             {
                 Ok(identity) => identity,
@@ -2132,7 +2174,7 @@ fn spawn_sign_in(
                             // here: end it there too, or the machine stays in the
                             // account with nobody signed in (security review, S5).
                             eprintln!("[swarm] the sign-in finished after a sign-out — leaving the account again on the server");
-                            end_session_or_keep(
+                            sign_out_or_keep(
                                 &crate::credstore::WindowsCredStore,
                                 &orphan.token,
                                 client.device_logout(&identity, &orphan.token),
@@ -2352,7 +2394,7 @@ fn spawn_join(app: AppHandle, cycle: u64) -> CmdResult<()> {
                                     "[swarm] the enrolment finished after a sign-out — leaving \
                                      the account again on the server"
                                 );
-                                end_session_or_keep(
+                                sign_out_or_keep(
                                     &crate::credstore::WindowsCredStore,
                                     &orphan.token,
                                     client.device_logout(&identity, &orphan.token),
@@ -3008,7 +3050,7 @@ pub fn spawn_startup(app: AppHandle) {
                     "[swarm] a saved session without an account key — ending it on the account server"
                 );
                 // Not taken for good: kept, and tried again by itself.
-                end_session_or_keep(
+                sign_out_or_keep(
                     &crate::credstore::WindowsCredStore,
                     &session.token,
                     TrackerClient::new().device_logout(&identity, &session.token),
@@ -3184,6 +3226,14 @@ mod tests {
         // Ended for good: nothing waits.
         assert!(settle_pending_logout(&creds, |_| Ok(404)));
         assert!(pending_logout(&creds).is_none());
+        // A sign-out during the call kept a NEWER token: the older one ended,
+        // the newer one waits on — and the answer says so.
+        save_pending_logout(&creds, "older");
+        assert!(!settle_pending_logout(&creds, |_| {
+            save_pending_logout(&creds, "newer");
+            Ok(200)
+        }));
+        assert_eq!(pending_logout(&creds).as_deref(), Some("newer"));
     }
 
     /// ADR-019 (2026-11-30): what the chat is told from one heartbeat.

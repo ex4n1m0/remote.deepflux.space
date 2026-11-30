@@ -27,43 +27,78 @@ pub struct AccountMachineDto {
     pub signaling_device_id: Option<String>,
     /// True for this machine's own row.
     pub is_self: bool,
+    /// ADR-019 (2026-11-30): the room the account server says this machine
+    /// is in — the server scopes the whole list to the caller's room, so
+    /// every row names the same one. Kept here for the chat's join gate
+    /// ([`AccountDirectory::room`]); never sent to the window.
+    #[serde(skip)]
+    pub room_id: Option<String>,
+}
+
+/// One read of the directory: the rows, and the room they belong to.
+#[derive(Default)]
+struct Snapshot {
+    machines: Vec<AccountMachineDto>,
+    room: Option<String>,
 }
 
 /// Latest-wins snapshot of the account's machines.
 #[derive(Default)]
 pub struct AccountDirectory {
-    machines: Mutex<Vec<AccountMachineDto>>,
+    snapshot: Mutex<Snapshot>,
 }
 
 impl AccountDirectory {
     /// Replace the snapshot (poller only). `own_installation_id` marks the
-    /// self row for the rail.
+    /// self row for the rail. The room is the server's word from the rows
+    /// ([`AccountMachineDto::room_id`]); an empty list is in no room.
     pub fn update(&self, own_installation_id: &str, rows: Vec<AccountMachineDto>) {
+        let room = rows.iter().find_map(|m| m.room_id.clone());
         let mut rows = rows;
         for row in &mut rows {
             row.is_self = row.installation_id == own_installation_id;
         }
-        *self.machines.lock().expect("account directory") = rows;
+        let mut snapshot = self.snapshot.lock().expect("account directory");
+        snapshot.machines = rows;
+        snapshot.room = room;
     }
 
     /// Current rows (the rail command).
     pub fn machines(&self) -> Vec<AccountMachineDto> {
-        self.machines.lock().expect("account directory").clone()
+        self.snapshot
+            .lock()
+            .expect("account directory")
+            .machines
+            .clone()
+    }
+
+    /// ADR-019 (2026-11-30): the room this list belongs to, by the account
+    /// server's own word — `None` while the list is empty or was dropped
+    /// ([`Self::clear`]).
+    pub fn room(&self) -> Option<String> {
+        self.snapshot
+            .lock()
+            .expect("account directory")
+            .room
+            .clone()
     }
 
     /// Empty the snapshot (security review finding 2: the cache must FAIL
     /// CLOSED — auth death, membership loss, leave, and re-key all drop
     /// every row, so a revoked installation's proof stops matching a
-    /// stale "same account" view immediately).
+    /// stale "same account" view immediately). ADR-019: a changed room word
+    /// drops it too, so the previous room's list never vouches for the new
+    /// one.
     pub fn clear(&self) {
-        *self.machines.lock().expect("account directory") = Vec::new();
+        *self.snapshot.lock().expect("account directory") = Snapshot::default();
     }
 
     /// The host-side consent check: is this installation in OUR account?
     /// Returns its label for the prompt when it is.
     pub fn lookup(&self, installation_id: &str) -> Option<Option<String>> {
-        let guard = self.machines.lock().expect("account directory");
+        let guard = self.snapshot.lock().expect("account directory");
         guard
+            .machines
             .iter()
             .find(|m| m.installation_id == installation_id)
             .map(|m| m.label.clone())
@@ -73,9 +108,10 @@ impl AccountDirectory {
     /// code is `device_id` (pairings are marked by it). None when no listed
     /// machine shares that code.
     pub fn installation_of_device(&self, device_id: &str) -> Option<String> {
-        self.machines
+        self.snapshot
             .lock()
             .expect("account directory")
+            .machines
             .iter()
             .find(|m| m.signaling_device_id.as_deref() == Some(device_id))
             .map(|m| m.installation_id.clone())
@@ -86,9 +122,10 @@ impl AccountDirectory {
     /// lists for it. A machine with sharing off lists no code; it is then
     /// known by its installation alone.
     pub fn member_asks_as(&self, installation_id: &str, device_id: &str) -> bool {
-        self.machines
+        self.snapshot
             .lock()
             .expect("account directory")
+            .machines
             .iter()
             .find(|m| m.installation_id == installation_id)
             .is_some_and(|m| {
@@ -96,5 +133,44 @@ impl AccountDirectory {
                     .as_deref()
                     .is_none_or(|code| code == device_id)
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(installation: &str, room: Option<&str>) -> AccountMachineDto {
+        AccountMachineDto {
+            installation_id: installation.to_owned(),
+            label: None,
+            last_seen_at_ms: None,
+            signaling_device_id: None,
+            is_self: false,
+            room_id: room.map(str::to_owned),
+        }
+    }
+
+    /// ADR-019 (2026-11-30): the list remembers the room the account server
+    /// scoped it to; an empty or dropped list belongs to none.
+    #[test]
+    fn the_list_remembers_the_room_the_server_scoped_it_to() {
+        let directory = AccountDirectory::default();
+        assert_eq!(directory.room(), None);
+        directory.update("me", vec![row("me", Some("ab")), row("other", Some("ab"))]);
+        assert_eq!(directory.room().as_deref(), Some("ab"));
+        assert!(directory.lookup("other").is_some());
+        // Another room's answer replaces both together.
+        directory.update("me", vec![row("me", Some("cd"))]);
+        assert_eq!(directory.room().as_deref(), Some("cd"));
+        assert!(directory.lookup("other").is_none());
+        // Dropped: no rows and no room — nothing of it can vouch.
+        directory.clear();
+        assert_eq!(directory.room(), None);
+        assert!(directory.lookup("me").is_none());
+        // The window never sees the room of a row.
+        let json = serde_json::to_string(&row("me", Some("ROOM-OF-THE-ROW"))).unwrap();
+        assert!(json.contains("\"installation_id\":\"me\""), "{json}");
+        assert!(!json.contains("ROOM-OF-THE-ROW"), "{json}");
     }
 }

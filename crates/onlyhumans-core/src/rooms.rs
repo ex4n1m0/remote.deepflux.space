@@ -363,6 +363,11 @@ impl Rooms {
     /// Record the host a Join envelope is being sent to (gates the first
     /// KeyDelivery we accept).
     pub fn set_join_target(&mut self, host: &PeerId) {
+        // Pin deviation #9: a refusal of another host does not count against
+        // this one — the room's record moved, and this join begins again.
+        if self.expect_host != Some(*host) {
+            self.join_refusals = 0;
+        }
         self.expect_host = Some(*host);
     }
 
@@ -1640,6 +1645,11 @@ mod seal_tests {
         rooms.handle(host, refused(JOIN_REFUSED));
         rooms.handle(host, refused(JOIN_REFUSED));
         assert_eq!(rooms.join_refusals(), 2);
+        // Another host: its refusals start from zero.
+        rooms.set_join_target(&other);
+        assert_eq!(rooms.join_refusals(), 0);
+        rooms.set_join_target(&host);
+        assert_eq!(rooms.join_refusals(), 0);
         rooms.reset();
         assert_eq!(rooms.join_refusals(), 0, "a new join starts from zero");
     }
