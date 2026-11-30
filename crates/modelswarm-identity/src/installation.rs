@@ -1,6 +1,6 @@
 //! Per-installation Ed25519 identity (ADR-004, msp-v1 §2.1).
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand_core::{CryptoRngCore, OsRng};
 use sha2::{Digest, Sha256};
 
@@ -92,6 +92,14 @@ impl InstallationIdentity {
     /// one consumer, worth porting upstream).
     pub fn sign_raw(&self, message: &[u8]) -> Signature {
         self.signing_key.sign(message)
+    }
+
+    /// Whether `signature` (its 64 bytes) is this installation's signature over
+    /// `message` — what a receiver of [`Self::sign_raw`] checks. A malformed
+    /// signature is simply not one.
+    pub fn verify_raw(&self, message: &[u8], signature: &[u8]) -> bool {
+        ed25519_dalek::Signature::from_slice(signature)
+            .is_ok_and(|signature| self.verifying_key().verify(message, &signature).is_ok())
     }
 }
 

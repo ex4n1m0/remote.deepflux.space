@@ -100,6 +100,9 @@ pub struct JoinVoucher {
     pub sig_b64: String,
 }
 
+/// Pin deviation #9: the one answer a host gives a Join that is not vouched.
+pub const JOIN_REFUSED: &str = "join refused";
+
 /// Pin deviation #9: what a join voucher signs.
 pub fn join_voucher_message(room_id_hex: &str, guest_id: &str, guest_nonce_b64: &str) -> Vec<u8> {
     let mut v = b"OH1-join-voucher-v1|".to_vec();
@@ -192,6 +195,11 @@ pub struct Rooms {
     /// key we never held). Session latch: stops the join retry loop and
     /// tells the UI the door is closed.
     pub sealed: bool,
+    /// Pin deviation #9: how many times the host we asked answered our
+    /// Join with the one refusal since this join began — the shell did not
+    /// (yet) have us in its list of the room. The join flow reads it and
+    /// sends again sooner (net.rs), a bounded number of times.
+    join_refusals: u32,
     /// Pin deviation #9: with a gate, a Join needs a voucher the shell
     /// allows; with a signer, the Joins we send carry one. Both `None` is
     /// the source's rule.
@@ -306,6 +314,7 @@ impl Rooms {
             dms: HashMap::new(),
             expect_host: None,
             sealed: false,
+            join_refusals: 0,
             join_gate: None,
             voucher_signer: None,
         }
@@ -473,6 +482,14 @@ impl Rooms {
     pub fn reset(&mut self) {
         self.room = None;
         self.expect_host = None;
+        self.join_refusals = 0;
+    }
+
+    /// Pin deviation #9: the refusals of the Join we are waiting on — the
+    /// host we asked answered [`JOIN_REFUSED`] that many times. The join
+    /// flow sends again sooner while this grows (net.rs).
+    pub fn join_refusals(&self) -> u32 {
+        self.join_refusals
     }
 
     /// Open (or re-open) a private room with `peer`. Returns the room hex
@@ -635,7 +652,7 @@ impl Rooms {
                     out.push(RoomEvent::Send {
                         peer: from,
                         envelope: Envelope::Error {
-                            message: "join refused".into(),
+                            message: JOIN_REFUSED.into(),
                         },
                     });
                     return out;
@@ -950,6 +967,15 @@ impl Rooms {
             }
             Envelope::Ack => {}
             Envelope::Error { message } => {
+                // Pin deviation #9: the host we asked does not have us in
+                // its list of the room YET (the app reads that list every
+                // thirty seconds) — or never will. Counted, so the join
+                // flow sends the Join again sooner instead of after the
+                // whole cadence. Only the host we asked counts: a refusal
+                // from anyone else is not an answer to our Join.
+                if message == JOIN_REFUSED && self.expect_host == Some(from) {
+                    self.join_refusals = self.join_refusals.saturating_add(1);
+                }
                 // A peer could not decrypt a DM frame (they lost the room
                 // to a restart): re-invite them with our existing key.
                 if let Some(hex) = message.strip_prefix("unknown-room:")
@@ -1590,5 +1616,31 @@ mod seal_tests {
             &join_voucher_message(&room_id_hex, &guest_id, &guest_nonce_b64),
             &crypto::base64_decode(&voucher.sig_b64).unwrap(),
         ));
+    }
+
+    /// Pin deviation #9: a refusal is counted for the host we asked, and for
+    /// nobody else; a new join starts from zero.
+    #[test]
+    fn a_refused_join_is_counted_for_the_host_we_asked() {
+        let mut rooms = Rooms::new(gk(), "me".into(), "me".into());
+        let host = PeerId::random();
+        let other = PeerId::random();
+        let refused = |message: &str| Envelope::Error {
+            message: message.to_owned(),
+        };
+        assert_eq!(rooms.join_refusals(), 0);
+        // Before we asked anyone, a refusal is nobody's answer.
+        rooms.handle(host, refused(JOIN_REFUSED));
+        assert_eq!(rooms.join_refusals(), 0);
+        rooms.set_join_target(&host);
+        rooms.handle(other, refused(JOIN_REFUSED));
+        assert_eq!(rooms.join_refusals(), 0, "not the host we asked");
+        rooms.handle(host, refused("room-sealed: rotated"));
+        assert_eq!(rooms.join_refusals(), 0, "another answer");
+        rooms.handle(host, refused(JOIN_REFUSED));
+        rooms.handle(host, refused(JOIN_REFUSED));
+        assert_eq!(rooms.join_refusals(), 2);
+        rooms.reset();
+        assert_eq!(rooms.join_refusals(), 0, "a new join starts from zero");
     }
 }

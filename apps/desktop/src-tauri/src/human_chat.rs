@@ -481,8 +481,8 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                         // taken. A server that does not say — one before the
                         // limit, or one that could not be asked — counts as
                         // taken (the node finds the hub again by itself). When
-                        // the move waits, the heartbeat loop sends this join
-                        // again once it is taken (swarm::room_move_notice).
+                        // the move waits, the heartbeat loop's next answer that
+                        // says "taken" sends this join again (its Keep arm).
                         let room_to_report = snap.room_id.clone().unwrap_or_default();
                         let app_for_report = app.clone();
                         let key_for_report = account_key;

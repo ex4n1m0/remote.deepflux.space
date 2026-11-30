@@ -100,6 +100,15 @@ members = [
     # gets one refusal before anything else is looked at; the source's rule
     # (whoever proves the room key may join) holds whenever both are unset.
     # The admission proof itself is untouched.
+    # (10) The dial cap and the sooner re-send (net.rs, ADR-019, 2026-11-30):
+    # a looked-up peer's record is dialled at its first 32 addresses
+    # (MAX_DIALS_PER_LOOKUP) — DeepMulti's hub takes 128 addresses in a record
+    # where the source's took 16, and a node looks a peer up to answer that
+    # peer's mail, so the cap keeps a stranger's record from turning one mail
+    # into a dial of every address in it. And a Join the host refused is sent
+    # again from one 5 s tick to the next, at most 12 times (JOIN_RESEND_SOON),
+    # because the shell that vouches a Join reads its list of the room only
+    # every thirty seconds; the source's 120 s cadence is unchanged otherwise.
     # build.rs writes its per-clone secret to crates/secrets/ (gitignored).
     "crates/onlyhumans-core",
 ]
