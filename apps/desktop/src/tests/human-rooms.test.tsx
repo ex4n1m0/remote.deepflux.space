@@ -146,6 +146,12 @@ const slowRoom: HumanRoomState = { ...hosting, room: null, status: "connecting" 
  * out before it would start a node, says so at once, and looks again on its
  * own — joined, the room never reported, no node running. */
 const noHubRoom: HumanRoomState = { ...hosting, room: null, status: "unavailable" };
+/** ADR-019: the account server left this room move for later (ten an
+ * hour) — joined, the room never reported, no node running until it is
+ * taken. */
+const deferredRoom: HumanRoomState = { ...hosting, room: null, status: "deferred" };
+const DEFERRED_SENTENCE =
+  "The account server takes this room change a little later — room changes are limited to ten an hour. The chat starts by itself once it is taken.";
 /** The server sentence — said at once — and the smaller line under it. */
 const SERVER_SENTENCE = "Room chat is not available on this server yet.";
 const SERVER_HINT =
@@ -616,6 +622,42 @@ describe("HumanRoomConversation on a server without the chat hub (ADR-019)", () 
       vi.advanceTimersByTime(1);
     });
     expect(screen.getByText(SLOW_SENTENCE)).toBeTruthy();
+  });
+});
+
+describe("HumanRoomConversation on a room move the account server left for later (ADR-019)", () => {
+  const show = (state: HumanRoomState) => (
+    <HumanRoomConversation rooms={binding({ state })} onClose={() => {}} onChangeRoom={() => {}} />
+  );
+
+  it("says so at once, alone: the pane's one sentence, no progress line, composer closed", () => {
+    vi.useFakeTimers();
+    render(show(deferredRoom));
+    const log = document.querySelector(".conversation-log") as HTMLElement;
+    expect(within(log).getByText(DEFERRED_SENTENCE).className).toBe("muted");
+    const pane = document.querySelector(".human-conversation") as HTMLElement;
+    expect([...pane.querySelectorAll("p")].map((p) => p.textContent)).toEqual([
+      DEFERRED_SENTENCE,
+    ]);
+    expect(screen.queryByText(/Room is deferred…/)).toBeNull();
+    expect(screen.queryByText(/messages can be sent once it's ready/)).toBeNull();
+    expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
+    expect(screen.queryByText(SERVER_SENTENCE)).toBeNull();
+    expect(screen.getByLabelText("Room message")).toHaveProperty("disabled", true);
+    expect(screen.getByText("deferred")).toBeTruthy();
+  });
+
+  it("the 90 s sentence never joins it, and once the move is taken and the room ready, the sentence goes", () => {
+    vi.useFakeTimers();
+    const { rerender } = render(show(deferredRoom));
+    act(() => {
+      vi.advanceTimersByTime(120_000);
+    });
+    expect(screen.getByText(DEFERRED_SENTENCE)).toBeTruthy();
+    expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
+    rerender(show(hosting));
+    expect(screen.queryByText(DEFERRED_SENTENCE)).toBeNull();
+    expect(screen.getByLabelText("Room message")).toHaveProperty("disabled", false);
   });
 });
 

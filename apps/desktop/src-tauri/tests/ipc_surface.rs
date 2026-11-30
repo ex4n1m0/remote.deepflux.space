@@ -31,6 +31,8 @@ const FORBIDDEN_KEYS: &[&str] = &[
     "sdp",
     "secret",
     "session_secret",
+    // ADR-019: the account's key never crosses IPC.
+    "account_key",
     "candidate",
     "input_event",
     "payload",

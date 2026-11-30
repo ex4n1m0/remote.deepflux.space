@@ -306,7 +306,9 @@ export interface HumanRoomState {
   /** idle | connecting | searching | joining | founding | hosting |
    * connected | sealed | failed | unavailable. `failed`: the node could
    * not start on this machine. `unavailable` (ADR-019): the account server
-   * has no chat hub — said at once, no node started, looked at again later. */
+   * has no chat hub — said at once, no node started, looked at again later.
+   * `deferred` (ADR-019): the account server left this room move for
+   * later (ten an hour); the chat starts by itself once it is taken. */
   status: string;
   peers: HumanMember[];
   my_peer: string | null;
@@ -316,9 +318,11 @@ export interface HumanRoomState {
   /** ADR-019: a room word is saved on this machine (the word itself never
    * crosses IPC). The gate signal: the window opens only once it is true. */
   room_set: boolean;
-  /** ADR-019: the id of the saved word's room (32 hex chars), known as
-   * soon as the word is saved — before the chat node is up, and where the
-   * server has no chat hub. Null while no word is saved. */
+  /** ADR-019: the id of the saved word's room in this account (32 hex
+   * chars) — the word stretched with the account's key. Known once the
+   * word is saved and this machine is signed in (one slow derivation),
+   * before the chat node is up, and where the server has no chat hub.
+   * Null while no word is saved. */
   room_id: string | null;
 }
 

@@ -1,7 +1,8 @@
 /** Join-a-room modal (ADR-013 D4/P3): the humans-only E2E chat's one user
- * step — type the room word. Everyone who enters the same word (on the same
- * app build) lands in the same end-to-end-encrypted room; the word itself
- * never crosses the network, only hashes of it do. It also moves a machine
+ * step — type the room word. Every machine of the account that enters the
+ * same word lands in the same end-to-end-encrypted room (ADR-019: the word
+ * is stretched with the account's key, so another account is another
+ * room); the word itself never crosses the network, only hashes of it do. It also moves a machine
  * that is in a room already (ADR-019 "Change room word…"): the typed word
  * is saved in place of the old one. The modal closes on Cancel, and on a
  * successful join — `onJoin` resolving is what closes it (App wraps the

@@ -259,6 +259,10 @@ pub struct NodeConfig {
     /// is a room universe of that key's own — DeepMulti passes an account's
     /// key, so a word opens a room only inside its account.
     pub gk: Option<crate::crypto::Key>,
+    /// Pin deviation #8 (DeepMulti, ADR-019): the headers every room-route
+    /// request to the hub carries ([`crate::hub::RoomRouteHeaders`]). `None`
+    /// is the source's behaviour.
+    pub room_route_headers: Option<crate::hub::RoomRouteHeaders>,
     /// Mailbox-only member (what the web portal is): register with NO
     /// direct addresses and deliver exclusively through the site
     /// mailbox. Hosts still hold the room record; joiners reach them by
@@ -289,6 +293,7 @@ impl Default for NodeConfig {
             username: None,
             passcode: None,
             gk: None,
+            room_route_headers: None,
             mailbox_only: false,
             public_addr: None,
             presence_token: {
@@ -308,7 +313,8 @@ pub async fn spawn(
     let identity = Identity::load_or_create(&cfg.data_dir)?;
     let store = Store::open(&cfg.data_dir)?;
     let peer_id = identity.peer_id();
-    let hub = HubClient::new(cfg.hub_base.as_deref().unwrap_or(crate::hub::DEFAULT_HUB));
+    let hub = HubClient::new(cfg.hub_base.as_deref().unwrap_or(crate::hub::DEFAULT_HUB))
+        .with_room_headers(cfg.room_route_headers.clone());
 
     let mut swarm = libp2p::SwarmBuilder::with_existing_identity(identity.keypair().clone())
         .with_tokio()

@@ -86,6 +86,12 @@ members = [
     # is the source's behaviour; DeepMulti passes an account's key, so a
     # word opens a room only inside its account. The stretch itself is the
     # source's own effective_gk, untouched.
+    # (8) NodeConfig.room_route_headers (net.rs + hub.rs, ADR-019, 2026-11-30):
+    # the hub's two room routes (lookup, claim) carry headers the shell
+    # supplies — a function of method, path and body, called per request;
+    # DeepMulti's hub answers a room only to a machine the account server
+    # knows to be in it, and the shell signs the request. `None` is the
+    # source's behaviour; the hub contract itself is untouched.
     # build.rs writes its per-clone secret to crates/secrets/ (gitignored).
     "crates/onlyhumans-core",
 ]

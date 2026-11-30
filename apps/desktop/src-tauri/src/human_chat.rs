@@ -441,7 +441,7 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                             snap = HumanRoomState {
                                 joined: false,
                                 status: "failed".to_owned(),
-                                error: Some("Sign in to use rooms.".to_owned()),
+                                error: Some("Sign in again to use rooms.".to_owned()),
                                 ..HumanRoomState::default()
                             };
                             push_state(&app, snap.clone());
@@ -465,6 +465,30 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                         .await
                         .unwrap_or_default();
                         snap.room_id = (!room_id.is_empty()).then_some(room_id);
+                        // ADR-019 (2026-11-30): the hub answers a room only to a
+                        // machine the account server has in it, and the server
+                        // takes at most ten room moves an hour. So the room is
+                        // reported first, and the node starts only once it is
+                        // taken. A server that does not say — one before the
+                        // limit — counts as taken. When the move waits, the
+                        // heartbeat loop sends this join again once it is
+                        // taken (swarm::room_move_notice).
+                        let room_to_report = snap.room_id.clone().unwrap_or_default();
+                        let app_for_report = app.clone();
+                        let reported =
+                            tokio::task::spawn_blocking(move || {
+                                crate::swarm::report_room(&app_for_report, &room_to_report)
+                            })
+                            .await
+                            .unwrap_or(None);
+                        if reported == Some(false) {
+                            eprintln!(
+                                "[chat] the account server did not take this room yet — the chat starts when it does"
+                            );
+                            snap.status = "deferred".to_owned();
+                            push_state(&app, snap.clone());
+                            continue 'run;
+                        }
                         push_state(&app, snap.clone());
                         // ADR-019: a server without the chat hub says so
                         // here, at once — and no node is started for it (see
@@ -611,9 +635,17 @@ async fn spawn_node(
         let store = services.store.lock().expect("store");
         crate::commands::display_name(store.settings())
     };
+    // ADR-019 (2026-11-30): the hub's room routes want the proof that this
+    // machine is signed in — signed per request by the swarm side (pin
+    // deviation #8).
+    let room_route_headers: onlyhumans_core::hub::RoomRouteHeaders =
+        std::sync::Arc::new(|method: &str, path: &str, body: &[u8]| {
+            crate::swarm::hub_room_headers(method, path, body)
+        });
     let cfg = NodeConfig {
         data_dir,
         hub_base: Some(crate::swarm::tracker_url()),
+        room_route_headers: Some(room_route_headers),
         username: Some(username),
         passcode: Some(word.to_owned()),
         // ADR-019 (2026-11-30): the room is the account's — the word is
