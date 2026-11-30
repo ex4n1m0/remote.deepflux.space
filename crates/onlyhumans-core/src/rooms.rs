@@ -30,6 +30,11 @@ pub enum Envelope {
         guest_proof_b64: String,
         /// Display name the joiner wants to be known by.
         name: String,
+        /// Pin deviation #9 (DeepMulti, ADR-019): the account's word for
+        /// this joiner ([`JoinVoucher`]). Absent where the source's rule
+        /// holds — whoever proves the room key may join.
+        #[serde(default)]
+        voucher: Option<JoinVoucher>,
     },
     /// Host -> guest: the room key GK-sealed for the recipient, plus the
     /// current member list (peer ids, including the recipient).
@@ -75,6 +80,46 @@ pub enum Envelope {
         message: String,
     },
 }
+
+/// Pin deviation #9 (DeepMulti, ADR-019): the account's word for a joiner.
+/// With a join gate set ([`Rooms::set_join_hooks`]) the host lets a Join
+/// through only when it carries this — the account DEVICE's Ed25519
+/// signature over [`join_voucher_message`] — and the shell says that
+/// device is a machine of the room. A Join without one, with a bad one,
+/// or from a device the shell does not allow gets ONE answer, before
+/// anything else about the room is looked at: the reply says nothing
+/// about whether this node is in that room (a different refusal for
+/// "not my room" and "wrong proof" is a way to try room words against
+/// a known member, at the speed of the slow hash and past every server
+/// limit).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct JoinVoucher {
+    /// The device key's 32 raw bytes, base64.
+    pub device_pub_key_b64: String,
+    /// The device key's signature over [`join_voucher_message`], base64.
+    pub sig_b64: String,
+}
+
+/// Pin deviation #9: what a join voucher signs.
+pub fn join_voucher_message(room_id_hex: &str, guest_id: &str, guest_nonce_b64: &str) -> Vec<u8> {
+    let mut v = b"OH1-join-voucher-v1|".to_vec();
+    v.extend_from_slice(room_id_hex.as_bytes());
+    v.push(b'|');
+    v.extend_from_slice(guest_id.as_bytes());
+    v.push(b'|');
+    v.extend_from_slice(guest_nonce_b64.as_bytes());
+    v
+}
+
+/// Pin deviation #9: the host asks whether a device (its public key)
+/// is a machine of the room. The shell knows: it derives the
+/// installation from the key and looks it up in the account's list.
+pub type JoinGate = std::sync::Arc<dyn Fn(&[u8; 32]) -> bool + Send + Sync>;
+
+/// Pin deviation #9: the voucher for a Join this node is about to send —
+/// (room id hex, this node's peer id, the Join's nonce).
+pub type VoucherSigner =
+    std::sync::Arc<dyn Fn(&str, &str, &[u8; 16]) -> Option<JoinVoucher> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -147,6 +192,11 @@ pub struct Rooms {
     /// key we never held). Session latch: stops the join retry loop and
     /// tells the UI the door is closed.
     pub sealed: bool,
+    /// Pin deviation #9: with a gate, a Join needs a voucher the shell
+    /// allows; with a signer, the Joins we send carry one. Both `None` is
+    /// the source's rule.
+    join_gate: Option<JoinGate>,
+    voucher_signer: Option<VoucherSigner>,
 }
 
 #[derive(Debug, Clone)]
@@ -256,7 +306,49 @@ impl Rooms {
             dms: HashMap::new(),
             expect_host: None,
             sealed: false,
+            join_gate: None,
+            voucher_signer: None,
         }
+    }
+
+    /// Pin deviation #9: who may join us (`gate` — the host asks the shell
+    /// about the device behind a voucher) and how our own Joins are
+    /// vouched (`signer`).
+    pub fn set_join_hooks(&mut self, gate: Option<JoinGate>, signer: Option<VoucherSigner>) {
+        self.join_gate = gate;
+        self.voucher_signer = signer;
+    }
+
+    /// Pin deviation #9: does this Join carry a voucher the gate allows?
+    /// The signature is checked over the join's own room, guest and
+    /// nonce, so a voucher cannot be moved to another join.
+    fn voucher_allows(
+        gate: &JoinGate,
+        voucher: Option<&JoinVoucher>,
+        room_id_hex: &str,
+        guest_id: &str,
+        guest_nonce_b64: &str,
+    ) -> bool {
+        let Some(voucher) = voucher else {
+            return false;
+        };
+        let (Ok(public_key), Ok(signature)) = (
+            crypto::base64_decode(&voucher.device_pub_key_b64),
+            crypto::base64_decode(&voucher.sig_b64),
+        ) else {
+            return false;
+        };
+        let Ok(device_key) = public_key.as_slice().try_into() else {
+            return false;
+        };
+        let Ok(public_key) = libp2p::identity::ed25519::PublicKey::try_from_bytes(&public_key)
+        else {
+            return false;
+        };
+        public_key.verify(
+            &join_voucher_message(room_id_hex, guest_id, guest_nonce_b64),
+            &signature,
+        ) && gate(&device_key)
     }
 
     /// Record the host a Join envelope is being sent to (gates the first
@@ -430,12 +522,18 @@ impl Rooms {
         let mut gnonce = [0u8; 16];
         rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut gnonce);
         let gproof = crypto::admission_proof(&self.gk, &self.my_id, &gnonce);
+        // Pin deviation #9: the account's word for this join.
+        let voucher = self
+            .voucher_signer
+            .as_ref()
+            .and_then(|signer| signer(&self.room_hex, &self.my_id, &gnonce));
         Envelope::Join {
             room_id_hex: self.room_hex.clone(),
             guest_id: self.my_id.clone(),
             guest_nonce_b64: crypto::base64_encode(&gnonce),
             guest_proof_b64: crypto::base64_encode(&gproof),
             name: self.my_name.clone(),
+            voucher,
         }
     }
 
@@ -518,7 +616,30 @@ impl Rooms {
                 guest_nonce_b64,
                 guest_proof_b64,
                 name,
+                voucher,
             } => {
+                // Pin deviation #9: with a gate, everything about the
+                // joiner is settled FIRST and with one answer — a Join
+                // that is not vouched learns nothing below.
+                if let Some(gate) = self.join_gate.clone()
+                    && !Self::voucher_allows(
+                        &gate,
+                        voucher.as_ref(),
+                        &room_id_hex,
+                        &guest_id,
+                        &guest_nonce_b64,
+                    )
+                {
+                    // A REPLY, like the source's own refusals — one text for
+                    // every unvouched join.
+                    out.push(RoomEvent::Send {
+                        peer: from,
+                        envelope: Envelope::Error {
+                            message: "join refused".into(),
+                        },
+                    });
+                    return out;
+                }
                 if room_id_hex != self.room_hex {
                     out.push(RoomEvent::Send {
                         peer: from,
@@ -1341,5 +1462,133 @@ mod seal_tests {
 
     fn host_id(host: &Rooms) -> PeerId {
         PeerId::from_str(&host.my_id).expect("valid peer id")
+    }
+
+    /// Pin deviation #9: with a join gate, a Join that is not vouched gets ONE
+    /// answer before anything else is looked at — the same for a room this
+    /// node is not in, so nothing tells a caller whether it is.
+    #[test]
+    fn a_join_gate_refuses_every_unvouched_join_the_same_way() {
+        use libp2p::identity::ed25519::Keypair;
+        let device = Keypair::generate();
+        let allowed = device.public().to_bytes();
+        let gate: JoinGate = std::sync::Arc::new(move |key: &[u8; 32]| key == &allowed);
+        let mut rooms = Rooms::new(gk(), "host-id".into(), "host".into());
+        rooms.set_join_hooks(Some(gate), None);
+        let outsider = Keypair::generate();
+        let from = libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        let guest_id = from.to_string();
+        let nonce_b64 = crypto::base64_encode(&[3u8; 16]);
+        let voucher = |key: &Keypair, room: &str, nonce_b64: &str| JoinVoucher {
+            device_pub_key_b64: crypto::base64_encode(&key.public().to_bytes()),
+            sig_b64: crypto::base64_encode(
+                &key.sign(&join_voucher_message(room, &guest_id, nonce_b64)),
+            ),
+        };
+        let join = |room: &str, voucher: Option<JoinVoucher>| Envelope::Join {
+            room_id_hex: room.to_owned(),
+            guest_id: guest_id.clone(),
+            guest_nonce_b64: nonce_b64.clone(),
+            guest_proof_b64: crypto::base64_encode(&[0u8; 32]),
+            name: "guest".into(),
+            voucher,
+        };
+        let reply = |events: Vec<RoomEvent>| -> Option<String> {
+            events.into_iter().find_map(|event| match event {
+                RoomEvent::Send {
+                    envelope: Envelope::Error { message },
+                    ..
+                } => Some(message),
+                _ => None,
+            })
+        };
+        let here = rooms.room_hex.clone();
+        let elsewhere = "00".repeat(16);
+        // No voucher: the one answer, whatever room was named.
+        assert_eq!(
+            reply(rooms.handle(from, join(&elsewhere, None))).as_deref(),
+            Some("join refused")
+        );
+        assert_eq!(
+            reply(rooms.handle(from, join(&here, None))).as_deref(),
+            Some("join refused")
+        );
+        // A voucher from a device the shell does not allow …
+        assert_eq!(
+            reply(rooms.handle(
+                from,
+                join(&here, Some(voucher(&outsider, &here, &nonce_b64)))
+            ))
+            .as_deref(),
+            Some("join refused")
+        );
+        // … or one signed for another join (another nonce).
+        let other_nonce = crypto::base64_encode(&[4u8; 16]);
+        assert_eq!(
+            reply(rooms.handle(
+                from,
+                join(&here, Some(voucher(&device, &here, &other_nonce)))
+            ))
+            .as_deref(),
+            Some("join refused")
+        );
+        // A vouched join for this room reaches the room's own checks: the node
+        // is not hosting, so the source's answer — not the gate's.
+        assert_eq!(
+            reply(rooms.handle(from, join(&here, Some(voucher(&device, &here, &nonce_b64)))))
+                .as_deref(),
+            Some("not the host (record expired?)")
+        );
+        // Without a gate the source's rule holds: a Join is answered about the room.
+        rooms.set_join_hooks(None, None);
+        assert_eq!(
+            reply(rooms.handle(from, join(&elsewhere, None))).as_deref(),
+            Some("unknown room")
+        );
+    }
+
+    /// Pin deviation #9: our own Joins carry a voucher that signs exactly
+    /// that join — and none without a signer.
+    #[test]
+    fn our_join_carries_a_voucher_for_that_join_when_a_signer_is_set() {
+        use libp2p::identity::ed25519::Keypair;
+        let device = Keypair::generate();
+        let public = device.public();
+        let mut rooms = Rooms::new(gk(), "me".into(), "me".into());
+        assert!(matches!(
+            rooms.join_envelope(),
+            Envelope::Join { voucher: None, .. }
+        ));
+        let signer: VoucherSigner = std::sync::Arc::new(move |room, guest, nonce| {
+            Some(JoinVoucher {
+                device_pub_key_b64: crypto::base64_encode(&public.to_bytes()),
+                sig_b64: crypto::base64_encode(&device.sign(&join_voucher_message(
+                    room,
+                    guest,
+                    &crypto::base64_encode(nonce),
+                ))),
+            })
+        });
+        rooms.set_join_hooks(None, Some(signer));
+        let Envelope::Join {
+            room_id_hex,
+            guest_id,
+            guest_nonce_b64,
+            voucher: Some(voucher),
+            ..
+        } = rooms.join_envelope()
+        else {
+            panic!("our join must carry a voucher");
+        };
+        let key = libp2p::identity::ed25519::PublicKey::try_from_bytes(
+            &crypto::base64_decode(&voucher.device_pub_key_b64).unwrap(),
+        )
+        .unwrap();
+        assert!(key.verify(
+            &join_voucher_message(&room_id_hex, &guest_id, &guest_nonce_b64),
+            &crypto::base64_decode(&voucher.sig_b64).unwrap(),
+        ));
     }
 }

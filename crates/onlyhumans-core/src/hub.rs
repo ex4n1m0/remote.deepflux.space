@@ -157,6 +157,9 @@ impl HubClient {
             base: base.into().trim_end_matches('/').to_string(),
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
+                // Pin deviation #8: the room requests carry the account's
+                // session; a redirect must not forward it elsewhere.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("reqwest client"),
             room_headers: None,

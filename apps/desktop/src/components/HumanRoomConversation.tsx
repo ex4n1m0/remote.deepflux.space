@@ -30,9 +30,10 @@ const ROOM_CHAT_UNAVAILABLE_HINT =
 
 /** The one sentence for `status: "deferred"` (ADR-019): the account
  * server takes at most ten room moves per machine an hour and left this
- * one for later; the chat starts by itself once it is taken. */
+ * one for later; the chat starts by itself once it is taken. True for a
+ * first entry too — where the machine was is then no room. */
 const ROOM_CHAT_DEFERRED =
-  "The account server takes this room change a little later — room changes are limited to ten an hour. The chat starts by itself once it is taken.";
+  "The account server takes this room change a little later — room changes are limited to ten an hour. The chat starts by itself once it is taken; until then this machine stays where it was (its previous room, or none).";
 
 /** How long a joined room may stay not ready before the pane says so: a new
  * room takes about a minute to found even on a working server, and a join

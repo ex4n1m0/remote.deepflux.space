@@ -92,6 +92,14 @@ members = [
     # DeepMulti's hub answers a room only to a machine the account server
     # knows to be in it, and the shell signs the request. `None` is the
     # source's behaviour; the hub contract itself is untouched.
+    # (9) The membership-vouched Join (rooms.rs + net.rs, ADR-019,
+    # 2026-11-30): `Envelope::Join` carries an optional voucher — the
+    # joining node's DEVICE key's Ed25519 signature over that join (room,
+    # guest, nonce) — and `Rooms::set_join_hooks` takes a gate and a signer.
+    # With a gate, a Join that is not vouched by a device the shell allows
+    # gets one refusal before anything else is looked at; the source's rule
+    # (whoever proves the room key may join) holds whenever both are unset.
+    # The admission proof itself is untouched.
     # build.rs writes its per-clone secret to crates/secrets/ (gitignored).
     "crates/onlyhumans-core",
 ]

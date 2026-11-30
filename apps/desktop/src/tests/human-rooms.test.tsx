@@ -151,7 +151,7 @@ const noHubRoom: HumanRoomState = { ...hosting, room: null, status: "unavailable
  * taken. */
 const deferredRoom: HumanRoomState = { ...hosting, room: null, status: "deferred" };
 const DEFERRED_SENTENCE =
-  "The account server takes this room change a little later — room changes are limited to ten an hour. The chat starts by itself once it is taken.";
+  "The account server takes this room change a little later — room changes are limited to ten an hour. The chat starts by itself once it is taken; until then this machine stays where it was (its previous room, or none).";
 /** The server sentence — said at once — and the smaller line under it. */
 const SERVER_SENTENCE = "Room chat is not available on this server yet.";
 const SERVER_HINT =

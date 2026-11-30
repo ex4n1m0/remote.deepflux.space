@@ -69,7 +69,8 @@ pub struct HumanRoomState {
     pub we_are_host: bool,
     /// Join-flow status line: idle | connecting | searching | joining |
     /// founding | hosting | connected | sealed | failed | unavailable (the
-    /// server has no chat hub — ADR-019, see [`HubProbe`]).
+    /// server has no chat hub — ADR-019, see [`HubProbe`]) | deferred (the
+    /// server has the room move waiting — ADR-019, [`crate::swarm`]).
     pub status: String,
     /// Room members (peer id + display name).
     pub peers: Vec<HumanMember>,
@@ -83,9 +84,10 @@ pub struct HumanRoomState {
     /// ADR-019: a room WORD is saved on this machine (the word itself never
     /// crosses IPC). The window opens only once this is true.
     pub room_set: bool,
-    /// ADR-019: the id of the saved word's room in this account — known as
-    /// soon as the word is set, before the chat node is up and where the
-    /// server has no chat hub. The account heartbeat derives the same id
+    /// ADR-019: the id of the saved word's room in this account — known once
+    /// the word is set and this machine is signed in (one slow derivation),
+    /// before the chat node is up and where the server has no chat hub.
+    /// The account heartbeat derives the same id
     /// on its own (swarm.rs) and reports it, so the machines of one account
     /// that share a word find each other. None while no word is set.
     pub room_id: Option<String>,
@@ -314,6 +316,13 @@ pub(crate) fn suspend_room(app: &AppHandle) {
     let _ = app.state::<AppServices>().human_chat.send(Ctrl::Leave);
 }
 
+/// ADR-019 (2026-11-30): is the chat waiting for the account server to take
+/// the room (`status: "deferred"`)? The heartbeat loop asks before it sends
+/// the join again.
+pub(crate) fn room_is_deferred(app: &AppHandle) -> bool {
+    app.state::<AppServices>().human_chat.current().status == "deferred"
+}
+
 /// ADR-019 (2026-11-30): after a sign-in, join the saved room's chat again
 /// under this account's key. Nothing to do when no word is saved (the
 /// usual order: sign in first, then type the word).
@@ -470,18 +479,30 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                         // takes at most ten room moves an hour. So the room is
                         // reported first, and the node starts only once it is
                         // taken. A server that does not say — one before the
-                        // limit — counts as taken. When the move waits, the
-                        // heartbeat loop sends this join again once it is
-                        // taken (swarm::room_move_notice).
+                        // limit, or one that could not be asked — counts as
+                        // taken (the node finds the hub again by itself). When
+                        // the move waits, the heartbeat loop sends this join
+                        // again once it is taken (swarm::room_move_notice).
                         let room_to_report = snap.room_id.clone().unwrap_or_default();
                         let app_for_report = app.clone();
-                        let reported =
-                            tokio::task::spawn_blocking(move || {
-                                crate::swarm::report_room(&app_for_report, &room_to_report)
-                            })
-                            .await
-                            .unwrap_or(None);
-                        if reported == Some(false) {
+                        let key_for_report = account_key;
+                        let reported = tokio::task::spawn_blocking(move || {
+                            crate::swarm::report_room(&app_for_report, &room_to_report, &key_for_report)
+                        })
+                        .await
+                        .unwrap_or(crate::swarm::RoomReport::Unknown);
+                        // The account changed under this join: no node under the
+                        // old account's key (the sign-in sends this join again).
+                        if reported == crate::swarm::RoomReport::Changed {
+                            eprintln!("[chat] the account changed under this join — no node");
+                            snap.joined = false;
+                            snap.status = "failed".to_owned();
+                            snap.error =
+                                Some("The account changed — join the room again.".to_owned());
+                            push_state(&app, snap.clone());
+                            continue 'run;
+                        }
+                        if reported == crate::swarm::RoomReport::NotTaken {
                             eprintln!(
                                 "[chat] the account server did not take this room yet — the chat starts when it does"
                             );
@@ -635,17 +656,43 @@ async fn spawn_node(
         let store = services.store.lock().expect("store");
         crate::commands::display_name(store.settings())
     };
-    // ADR-019 (2026-11-30): the hub's room routes want the proof that this
-    // machine is signed in — signed per request by the swarm side (pin
-    // deviation #8).
+    // ADR-019 (2026-11-30): what this node signs with — the account's device
+    // and session, read once — and who may join it.
+    let Some(credentials) = crate::swarm::NodeCredentials::node_credentials_now() else {
+        return Err("Sign in again to use rooms.".to_owned());
+    };
+    // The hub's room routes want the proof that this machine is signed in
+    // (pin deviation #8).
+    let signing = credentials.clone();
     let room_route_headers: onlyhumans_core::hub::RoomRouteHeaders =
-        std::sync::Arc::new(|method: &str, path: &str, body: &[u8]| {
-            crate::swarm::hub_room_headers(method, path, body)
+        std::sync::Arc::new(move |method: &str, path: &str, body: &[u8]| {
+            signing.room_headers(method, path, body)
+        });
+    // A join is vouched by the account's device (pin deviation #9), and the
+    // host lets a joiner in only when the account's list of THIS machine's
+    // room has its installation: someone who merely knows a member's chat
+    // address learns nothing about any room.
+    let signing = credentials;
+    let voucher_signer: onlyhumans_core::rooms::VoucherSigner =
+        std::sync::Arc::new(move |room: &str, guest: &str, nonce: &[u8; 16]| {
+            Some(signing.join_voucher(room, guest, nonce))
+        });
+    let app_for_gate = app.clone();
+    let join_gate: onlyhumans_core::rooms::JoinGate =
+        std::sync::Arc::new(move |device_key: &[u8; 32]| {
+            let installation = modelswarm_identity::installation_id_for(device_key);
+            app_for_gate
+                .state::<AppServices>()
+                .account_directory
+                .lookup(&installation)
+                .is_some()
         });
     let cfg = NodeConfig {
         data_dir,
         hub_base: Some(crate::swarm::tracker_url()),
         room_route_headers: Some(room_route_headers),
+        join_gate: Some(join_gate),
+        voucher_signer: Some(voucher_signer),
         username: Some(username),
         passcode: Some(word.to_owned()),
         // ADR-019 (2026-11-30): the room is the account's — the word is

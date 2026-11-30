@@ -263,6 +263,12 @@ pub struct NodeConfig {
     /// request to the hub carries ([`crate::hub::RoomRouteHeaders`]). `None`
     /// is the source's behaviour.
     pub room_route_headers: Option<crate::hub::RoomRouteHeaders>,
+    /// Pin deviation #9 (DeepMulti, ADR-019): with a join gate, only a Join
+    /// vouched by a device the shell allows gets past the first line
+    /// ([`crate::rooms::JoinGate`]); a signer vouches this node's own Joins
+    /// ([`crate::rooms::VoucherSigner`]). Both `None` is the source's rule.
+    pub join_gate: Option<crate::rooms::JoinGate>,
+    pub voucher_signer: Option<crate::rooms::VoucherSigner>,
     /// Mailbox-only member (what the web portal is): register with NO
     /// direct addresses and deliver exclusively through the site
     /// mailbox. Hosts still hold the room record; joiners reach them by
@@ -294,6 +300,8 @@ impl Default for NodeConfig {
             passcode: None,
             gk: None,
             room_route_headers: None,
+            join_gate: None,
+            voucher_signer: None,
             mailbox_only: false,
             public_addr: None,
             presence_token: {
@@ -398,6 +406,8 @@ pub async fn spawn(
         identity.id_string(),
         cfg.username.clone().unwrap_or_default(),
     );
+    // Pin deviation #9: the account's word for a join, both ways.
+    rooms.set_join_hooks(cfg.join_gate.clone(), cfg.voucher_signer.clone());
     let room_hex = rooms.room_hex().to_string();
 
     // Restore the room so chats and the key survive restarts.

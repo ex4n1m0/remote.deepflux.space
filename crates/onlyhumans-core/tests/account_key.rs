@@ -168,3 +168,184 @@ async fn a_base_key_of_our_own_makes_a_room_universe_of_that_key() {
         other => panic!("A should receive the room's chat, got {other:?}"),
     }
 }
+
+/// Wait for one event of a kind, or give up after `within` (None then).
+async fn maybe_event(
+    rx: &mut mpsc::UnboundedReceiver<NodeEvent>,
+    want: &str,
+    within: Duration,
+) -> Option<NodeEvent> {
+    tokio::time::timeout(within, async {
+        loop {
+            let ev = rx.recv().await?;
+            let kind = match &ev {
+                NodeEvent::Listening { .. } => "listening",
+                NodeEvent::JoinStatus { .. } => "join_status",
+                NodeEvent::RoomReady { .. } => "room_ready",
+                NodeEvent::Message { .. } => "message",
+                NodeEvent::MembersChanged { .. } => "members",
+                NodeEvent::MessagesCleared { .. } => "messages_cleared",
+                NodeEvent::Rotated { .. } => "rotated",
+                NodeEvent::ConnectionStateChanged { .. } => "conn",
+                NodeEvent::Log { .. } => "log",
+                NodeEvent::Presence { .. } => "presence",
+            };
+            if kind == want {
+                return Some(ev);
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Pin deviation #9 (DeepMulti, ADR-019): with a join gate, only a Join
+/// vouched by a device the shell allows gets in. The same node, vouched by a
+/// device that is not allowed — or not vouched at all — never joins.
+#[tokio::test]
+async fn a_join_the_shell_does_not_vouch_never_gets_in() {
+    use libp2p::identity::ed25519::Keypair;
+    let account = [7u8; 32];
+    let allowed = Keypair::generate();
+    let allowed_key = allowed.public().to_bytes();
+    let gate: onlyhumans_core::rooms::JoinGate =
+        std::sync::Arc::new(move |key: &[u8; 32]| key == &allowed_key);
+    let voucher_signer = |device: Keypair| -> onlyhumans_core::rooms::VoucherSigner {
+        let public = device.public();
+        std::sync::Arc::new(move |room, guest, nonce| {
+            let message = onlyhumans_core::rooms::join_voucher_message(
+                room,
+                guest,
+                &onlyhumans_core::crypto::base64_encode(nonce),
+            );
+            Some(onlyhumans_core::rooms::JoinVoucher {
+                device_pub_key_b64: onlyhumans_core::crypto::base64_encode(&public.to_bytes()),
+                sig_b64: onlyhumans_core::crypto::base64_encode(&device.sign(&message)),
+            })
+        })
+    };
+
+    // The host asks the shell about every joiner.
+    let (a_tx, mut a_rx) = mpsc::unbounded_channel();
+    let a = spawn(
+        NodeConfig {
+            data_dir: temp_dir("host"),
+            offline: true,
+            assume_host: true,
+            username: Some("alice".into()),
+            passcode: Some("studio".into()),
+            gk: Some(account),
+            join_gate: Some(gate),
+            ..Default::default()
+        },
+        a_tx,
+    )
+    .await
+    .unwrap();
+    let a_addr = loop {
+        match next_event(&mut a_rx, "listening").await {
+            NodeEvent::Listening { addr } if addr.contains("quic") => break addr,
+            _ => continue,
+        }
+    };
+    let _ = next_event(&mut a_rx, "room_ready").await;
+
+    // A joiner the shell allows gets in.
+    let (ok_tx, mut ok_rx) = mpsc::unbounded_channel();
+    let ok = spawn(
+        NodeConfig {
+            data_dir: temp_dir("ok"),
+            offline: true,
+            room_host: Some(a.peer_id.to_string()),
+            username: Some("bob".into()),
+            passcode: Some("studio".into()),
+            gk: Some(account),
+            voucher_signer: Some(voucher_signer(allowed)),
+            ..Default::default()
+        },
+        ok_tx,
+    )
+    .await
+    .unwrap();
+    ok.cmd_tx
+        .send(Command::Dial {
+            addr: a_addr.parse().unwrap(),
+        })
+        .await
+        .unwrap();
+    let _ = next_event(&mut ok_rx, "room_ready").await;
+    let _ = next_event(&mut a_rx, "members").await;
+
+    // A joiner vouched by a device the shell does not allow never gets in …
+    let (no_tx, mut no_rx) = mpsc::unbounded_channel();
+    let no = spawn(
+        NodeConfig {
+            data_dir: temp_dir("no"),
+            offline: true,
+            room_host: Some(a.peer_id.to_string()),
+            username: Some("mallory".into()),
+            passcode: Some("studio".into()),
+            gk: Some(account),
+            voucher_signer: Some(voucher_signer(Keypair::generate())),
+            ..Default::default()
+        },
+        no_tx,
+    )
+    .await
+    .unwrap();
+    no.cmd_tx
+        .send(Command::Dial {
+            addr: a_addr.parse().unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        maybe_event(&mut no_rx, "room_ready", Duration::from_secs(12))
+            .await
+            .is_none(),
+        "a join from a device the shell does not allow must be refused"
+    );
+
+    // … and neither does one that carries no voucher at all.
+    let (bare_tx, mut bare_rx) = mpsc::unbounded_channel();
+    let bare = spawn(
+        NodeConfig {
+            data_dir: temp_dir("bare"),
+            offline: true,
+            room_host: Some(a.peer_id.to_string()),
+            username: Some("eve".into()),
+            passcode: Some("studio".into()),
+            gk: Some(account),
+            ..Default::default()
+        },
+        bare_tx,
+    )
+    .await
+    .unwrap();
+    bare.cmd_tx
+        .send(Command::Dial {
+            addr: a_addr.parse().unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        maybe_event(&mut bare_rx, "room_ready", Duration::from_secs(12))
+            .await
+            .is_none(),
+        "an unvouched join must be refused"
+    );
+
+    // The room still works for its members.
+    ok.cmd_tx
+        .send(Command::SendMessage {
+            room: global_room_hex(&effective_gk(&account, Some("studio"))),
+            text: "still here".into(),
+        })
+        .await
+        .unwrap();
+    match next_event(&mut a_rx, "message").await {
+        NodeEvent::Message { body, .. } => assert_eq!(body, "still here"),
+        other => panic!("A should receive the room's chat, got {other:?}"),
+    }
+}
