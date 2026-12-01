@@ -170,21 +170,27 @@ fn the_agent_layer_only_answers_a_direct_ask() {
             if code.starts_with("//") {
                 continue; // a comment may explain
             }
-            for token in [
-                "Ctrl::",
-                "Command::OpenDm",
-                "Command::SendMessage",
-                "agent_dm::pack",
-                "agent_dm::send_ask",
-                "agent_dm::unpack",
-                "agent_dm::announce",
-                "agent_dm::received",
-                "agent_dm::gate",
-                "agent_dm::allowed",
-                "agent_dm::node_gone",
-            ] {
+            for token in ["Ctrl::", "Command::OpenDm", "Command::SendMessage"] {
                 if line.contains(token) {
                     violations.push(format!("{}:{}: {token}", path.display(), lineno + 1));
+                }
+            }
+            // Of the direct-message module itself, the agent layer uses two
+            // things and no others (found by review: a list of forbidden
+            // names misses the next one added): `send_reply`, the answer,
+            // and `is_dm_call`, which tells that answer's call id apart.
+            for (at, _) in line.match_indices("agent_dm::") {
+                let after = &line[at + "agent_dm::".len()..];
+                let name: String = after
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !matches!(name.as_str(), "send_reply" | "is_dm_call") {
+                    violations.push(format!(
+                        "{}:{}: agent_dm::{name}",
+                        path.display(),
+                        lineno + 1
+                    ));
                 }
             }
         }

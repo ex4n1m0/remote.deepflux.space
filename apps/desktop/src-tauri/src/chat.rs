@@ -1294,6 +1294,44 @@ pub fn record_outgoing_fleet(
     line
 }
 
+/// ADR-019 step 3: an ask to a machine's agent over a direct message — a
+/// "to-agent" line carrying the ask's call id. Recorded BEFORE the ask goes
+/// out: the direct-message module keeps its own memory of the asks this
+/// machine made, but that memory does not outlive the app — a restart empties
+/// it — and this file does, so the answer to an ask made before is recognised
+/// by this line (found by review). Bounded like every conversation: 500 lines
+/// on, it is gone.
+pub fn record_outgoing_ask(app: &AppHandle, peer: &str, body: &str, call: &str) -> ChatLine {
+    let line = ChatLine {
+        id: now_ms(),
+        ts_ms: now_ms(),
+        sender: "to-agent".to_owned(),
+        body: body.to_owned(),
+        fleet_call_id: Some(call.to_owned()),
+    };
+    append_history(app, peer, line.clone());
+    line
+}
+
+/// ADR-019 step 3: is the ask `call` of a direct message still open in the
+/// conversation with `peer` — made by this machine, and neither answered nor
+/// closed yet? Read from the stored conversation.
+pub(crate) fn ask_was_made(app: &AppHandle, peer: &str, call: &str) -> bool {
+    if !crate::agent_dm::is_dm_call(call) {
+        return false;
+    }
+    ask_is_open_in(&history(app, peer), call)
+}
+
+/// [`ask_was_made`]'s rule, as a function: a "to-agent" line carries the
+/// call, and no line of the machine's agent does (an answer carries it, and
+/// so does the line that closes an ask which never went out).
+fn ask_is_open_in(lines: &[ChatLine], call: &str) -> bool {
+    let carries = |line: &ChatLine| line.fleet_call_id.as_deref() == Some(call);
+    lines.iter().any(|l| carries(l) && l.sender == "to-agent")
+        && !lines.iter().any(|l| carries(l) && l.sender == "peer-agent")
+}
+
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2506,6 +2544,37 @@ mod tests {
         assert!(open(SECRET_B, "1111111111111111", &env).is_none());
         // Wrong recipient binding (AAD) also fails.
         assert!(open(SECRET_A, "2222222222222222", &env).is_none());
+    }
+
+    /// ADR-019 step 3: an ask made before this machine's app restarted is
+    /// still known by its conversation's line — until it is answered, or
+    /// closed as never sent.
+    #[test]
+    fn an_ask_made_before_a_restart_is_known_by_its_line_until_answered() {
+        let call = "agentdm-1760000000000-7";
+        let line = |sender: &str, id: Option<&str>| ChatLine {
+            id: 1,
+            ts_ms: 1,
+            sender: sender.to_owned(),
+            body: "x".to_owned(),
+            fleet_call_id: id.map(str::to_owned),
+        };
+        assert!(!ask_is_open_in(&[], call));
+        assert!(
+            !ask_is_open_in(&[line("to-agent", Some("fleet-42"))], call),
+            "another call"
+        );
+        assert!(ask_is_open_in(
+            &[line("user", None), line("to-agent", Some(call))],
+            call
+        ));
+        // Answered — or closed as never sent — the ask is no longer open.
+        assert!(!ask_is_open_in(
+            &[line("to-agent", Some(call)), line("peer-agent", Some(call))],
+            call
+        ));
+        // The person's own line carrying that id is no ask of this machine's.
+        assert!(!ask_is_open_in(&[line("peer-user", Some(call))], call));
     }
 
     #[test]

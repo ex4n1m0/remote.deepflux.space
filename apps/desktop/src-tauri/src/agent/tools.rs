@@ -670,7 +670,9 @@ pub enum TurnOrigin {
     /// ADR-019 step 3: an ask typed on another machine of this room, over a
     /// direct message to this machine's agent. Everything a Remote turn may
     /// not do, and two things more: it opens no session to another machine
-    /// (one would ride this machine's pairings) and changes no setting.
+    /// (one would ride this machine's pairings), and neither changes nor
+    /// reads this machine's settings (they carry the room word and the
+    /// device token).
     RoomAsk,
 }
 
@@ -729,7 +731,8 @@ fn remote_origin_refusal(origin: TurnOrigin, name: &str) -> Option<String> {
     if origin == TurnOrigin::RoomAsk && ROOM_ASK_FORBIDDEN_TOOLS.contains(&name) {
         return Some(format!(
             "{name} refused: an ask from this room may act on this machine only — \
-             it opens no session to another machine and changes no setting"
+             it opens no session to another machine, and neither changes nor \
+             reads this machine's settings"
         ));
     }
     if is_remote(origin) && REMOTE_FORBIDDEN_TOOLS.contains(&name) {

@@ -1295,21 +1295,22 @@ pub fn chat_send(app: AppHandle, args: ChatSendArgs) -> CmdResult<()> {
         )
     };
     // ADR-019 step 3: a machine of this room answers its agent box with no
-    // session too — a direct message over the room's chat. The line is kept
-    // in the conversation only once the room's chat took it; a machine that
-    // is not of this room keeps the old answer.
+    // session too — a direct message over the room's chat. The conversation's
+    // line is kept BEFORE the ask goes out, carrying its call id; a machine
+    // that is not of this room keeps the old answer.
     if args.agent && !with_session {
-        return match crate::agent_dm::send_ask(&app, &code, text) {
-            Ok(()) => {
-                crate::chat::record_outgoing(&app, &code, sender, text);
-                Ok(())
+        let ask = match crate::agent_dm::prepare_ask(&app, &code, text) {
+            Ok(ask) => ask,
+            Err(reason) if crate::agent_dm::is_room_machine(&app, &code) => return Err(reason),
+            Err(_) => {
+                return Err(
+                    "their assistant only answers during a session — connect to that machine first"
+                        .to_owned(),
+                );
             }
-            Err(reason) if crate::agent_dm::is_room_machine(&app, &code) => Err(reason),
-            Err(_) => Err(
-                "their assistant only answers during a session — connect to that machine first"
-                    .to_owned(),
-            ),
         };
+        crate::chat::record_outgoing_ask(&app, &code, ask.text(), ask.call());
+        return crate::agent_dm::send_ask(&app, ask);
     }
     crate::chat::record_outgoing(&app, &code, sender, text);
     if with_session {

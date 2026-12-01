@@ -25,7 +25,7 @@
 
 use std::io::Read as _;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use onlyhumans_core::net::{self, Command, NodeConfig, NodeEvent, NodeHandle};
 use onlyhumans_core::rooms::{MemberInfo, normalize_passcode};
@@ -182,12 +182,33 @@ pub(crate) enum Ctrl {
     Leave,
     /// ADR-019 step 3: a direct message to a machine's agent — `body` is
     /// what [`crate::agent_dm`] packs; the invite to that chat identity
-    /// goes out first, every time.
+    /// goes out first, every time. `ask` is Some for an ask — the machine's
+    /// device code and the ask's call id — so that its person is told in the
+    /// conversation when it never goes out; an answer carries None.
     AgentDm {
         peer: String,
         body: String,
+        ask: Option<(String, String)>,
     },
 }
+
+/// ADR-019 step 3: what waits for a direct conversation to open — and until
+/// when. An ask that could not go out in [`DM_PENDING_MAX`] is closed in its
+/// conversation ([`close_never_sent`]): never sent an hour late, when the far
+/// side refuses an ask that old anyway (nothing bounded this list before —
+/// found by review).
+struct PendingDm {
+    peer: String,
+    body: String,
+    /// An ask: the machine's device code and the ask's call id. An answer
+    /// carries None — one that never goes out is simply dropped.
+    ask: Option<(String, String)>,
+    until: Instant,
+}
+
+/// How long a direct message may wait for its conversation to open — as
+/// long as the far side takes an ask.
+const DM_PENDING_MAX: Duration = Duration::from_secs(10 * 60);
 
 /// ADR-019 step 3: the direct conversations of the CURRENT node — which
 /// conversation (by its room hex) is open with which chat identity, and
@@ -197,31 +218,67 @@ pub(crate) enum Ctrl {
 struct DmChannels {
     generation: u64,
     rooms: std::collections::HashMap<String, String>,
-    pending: Vec<(String, String)>,
+    pending: Vec<PendingDm>,
 }
 
 impl DmChannels {
-    fn sync(&mut self, generation: u64) {
+    /// A new node starts empty: what waited for the old one is handed back.
+    fn sync(&mut self, generation: u64) -> Vec<PendingDm> {
         if self.generation != generation {
-            *self = Self {
-                generation,
-                ..Default::default()
-            };
+            self.generation = generation;
+            self.rooms.clear();
+            std::mem::take(&mut self.pending)
+        } else {
+            Vec::new()
         }
     }
 
     /// The node says the conversation with `peer` is open under `room`:
     /// it is remembered, and what waited for it goes out now.
-    fn ready(&mut self, generation: u64, peer: &str, room: &str) -> Vec<(String, String)> {
-        self.sync(generation);
+    fn ready(&mut self, peer: &str, room: &str) -> Vec<(String, String)> {
         self.rooms.insert(peer.to_owned(), room.to_owned());
         let waiting = std::mem::take(&mut self.pending);
-        let (now, later): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|(to, _)| to == peer);
+        let (now, later): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|p| p.peer == peer);
         self.pending = later;
-        now.into_iter()
-            .map(|(_, body)| (room.to_owned(), body))
-            .collect()
+        now.into_iter().map(|p| (room.to_owned(), p.body)).collect()
     }
+
+    /// What waited too long for a conversation that never opened — taken
+    /// out, each once.
+    fn expired(&mut self) -> Vec<PendingDm> {
+        let now = Instant::now();
+        let (gone, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|p| p.until <= now);
+        self.pending = rest;
+        gone
+    }
+}
+
+/// ADR-019 step 3: what never goes out is closed in the conversation of the
+/// machine it was for — nobody waits for ever for it. An answer that never
+/// goes out is simply dropped (a limit of the ADR).
+fn close_never_sent(
+    app: &AppHandle,
+    gone: impl IntoIterator<Item = PendingDm>,
+    reason: &'static str,
+) {
+    for gone in gone {
+        close_ask(app, gone.ask, reason);
+    }
+}
+
+fn close_ask(app: &AppHandle, ask: Option<(String, String)>, reason: &'static str) {
+    if let Some((code, call)) = ask {
+        let app = app.clone();
+        tokio::task::spawn_blocking(move || crate::agent_dm::not_sent(&app, &code, &call, reason));
+    }
+}
+
+/// What waited for its conversation longer than [`DM_PENDING_MAX`] is closed:
+/// it never goes out that late.
+fn close_expired(app: &AppHandle, dm: &mut DmChannels) {
+    close_never_sent(app, dm.expired(), crate::agent_dm::NOT_SENT_NO_CONVERSATION);
 }
 
 /// Managed state: the control channel to the node thread (None until
@@ -619,16 +676,22 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                             }
                         }
                     }
-                    Ctrl::AgentDm { peer, body } => {
+                    Ctrl::AgentDm { peer, body, ask } => {
                         // ADR-019 step 3: a direct message to a machine's
                         // agent. The invite goes first EVERY time — it is
                         // idempotent, and a machine that restarted then
                         // holds the key before the frame arrives.
                         let Some(handle) = &node else {
                             eprintln!("[agent-dm] no chat node is running — not sent");
+                            close_ask(&app, ask, crate::agent_dm::NOT_SENT_NO_CHAT);
                             continue 'run;
                         };
-                        dm.sync(generation);
+                        close_never_sent(
+                            &app,
+                            dm.sync(generation),
+                            crate::agent_dm::NOT_SENT_CHAT_RESTARTED,
+                        );
+                        close_expired(&app, &mut dm);
                         let _ = handle
                             .cmd_tx
                             .send(Command::OpenDm { peer: peer.clone() })
@@ -640,7 +703,12 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                                     .send(Command::SendMessage { room, text: body })
                                     .await;
                             }
-                            None => dm.pending.push((peer, body)),
+                            None => dm.pending.push(PendingDm {
+                                peer,
+                                body,
+                                ask,
+                                until: Instant::now() + DM_PENDING_MAX,
+                            }),
                         }
                     }
                     Ctrl::Send { text } => {
@@ -719,6 +787,10 @@ enum HubProbe {
     /// machines are grouped by the word whatever the chat does.
     NotConfigured,
 }
+
+/// ADR-019 step 3: the node's log lines that start with this are about a
+/// direct conversation, not about the room.
+const NODE_LOG_NOT_OF_THE_ROOM: &str = "dm:";
 
 /// How long to wait before looking again at a server that has no chat hub.
 const HUB_RECHECK: Duration = Duration::from_secs(600);
@@ -858,6 +930,13 @@ fn translate(
     // conversation with a machine's agent. It never touches the room's
     // state, and the human never sees it in the room.
     let is_dm = |room: &str| snap.room_id.as_deref() != Some(room);
+    // ADR-019 step 3: a new node starts empty — what waited for the old one
+    // never goes out, and is said so where it was typed.
+    close_never_sent(
+        app,
+        dm.sync(generation),
+        crate::agent_dm::NOT_SENT_CHAT_RESTARTED,
+    );
     match ev {
         NodeEvent::RoomReady {
             room,
@@ -866,7 +945,9 @@ fn translate(
             epoch,
         } => {
             if is_dm(&room) {
-                return dm.ready(generation, &peer, &room);
+                // What waited too long is closed first: it never goes out late.
+                close_expired(app, dm);
+                return dm.ready(&peer, &room);
             }
             snap.room = Some(room);
             snap.we_are_host = we_are_host;
@@ -942,6 +1023,11 @@ fn translate(
             Vec::new()
         }
         NodeEvent::Log { message } => {
+            // ADR-019 step 3: the node's lines about a direct conversation
+            // are not the room's (they name a machine's conversation).
+            if message.starts_with(NODE_LOG_NOT_OF_THE_ROOM) {
+                return Vec::new();
+            }
             let _ = app.emit(events::HUMAN_ROOM_LOG, HumanRoomLog { message });
             Vec::new()
         }
@@ -954,6 +1040,56 @@ fn translate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-019 step 3: what waits for a direct conversation goes out when it
+    /// opens — unless it waited too long: then it is handed back once, to be
+    /// closed, and never sent late. A new node hands back all of it.
+    #[test]
+    fn a_direct_message_waits_for_its_conversation_only_so_long() {
+        let fresh = |peer: &str, body: &str| PendingDm {
+            peer: peer.to_owned(),
+            body: body.to_owned(),
+            ask: Some(("11275e319b21a48c".to_owned(), "agentdm-1-0".to_owned())),
+            until: Instant::now() + DM_PENDING_MAX,
+        };
+        let late = |peer: &str, body: &str| PendingDm {
+            until: Instant::now() - Duration::from_secs(1),
+            ..fresh(peer, body)
+        };
+        let mut dm = DmChannels::default();
+        assert!(dm.sync(7).is_empty(), "nothing waited for the node before");
+        dm.pending.push(fresh("12D3KooWpal", "the ask"));
+        dm.pending.push(fresh("12D3KooWother", "someone else's"));
+        assert!(dm.expired().is_empty(), "nothing waited too long yet");
+        // The conversation with pal opens: the ask goes out, the other
+        // machine's keeps waiting.
+        let out = dm.ready("12D3KooWpal", "abcd");
+        assert_eq!(out, vec![("abcd".to_owned(), "the ask".to_owned())]);
+        assert_eq!(dm.pending.len(), 1);
+        assert_eq!(dm.pending[0].peer, "12D3KooWother");
+        // The same conversation again: nothing is sent twice.
+        assert!(dm.ready("12D3KooWpal", "abcd").is_empty());
+        // What waited too long is handed back once — to be closed, never sent.
+        dm.pending.push(late("12D3KooWother", "an hour ago"));
+        let gone = dm.expired();
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].body, "an hour ago");
+        assert_eq!(
+            gone[0].ask.as_ref().map(|(code, _)| code.as_str()),
+            Some("11275e319b21a48c")
+        );
+        assert_eq!(dm.pending.len(), 1);
+        assert!(dm.expired().is_empty());
+        // The node is replaced: what waited for it is handed back, and the
+        // conversations it had opened are forgotten.
+        dm.pending.push(fresh("12D3KooWpal", "a second ask"));
+        assert_eq!(dm.rooms.len(), 1);
+        let dropped = dm.sync(8);
+        assert_eq!(dropped.len(), 2);
+        assert!(dm.rooms.is_empty());
+        assert!(dm.pending.is_empty());
+        assert!(dm.sync(8).is_empty(), "only once");
+    }
 
     /// ADR-019: `select!` builds every branch's future before it checks the
     /// precondition — a branch that is off must still be safe to build. (The
