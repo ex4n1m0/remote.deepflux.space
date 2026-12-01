@@ -15,6 +15,10 @@ pub struct Registration {
     pub sig_b64: String,
 }
 
+/// Pin deviation #11: the largest mailbox answer that is parsed (64 items
+/// of the hub's own bound, with room to spare).
+const MAIL_DRAIN_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 /// Who currently hosts a room: a signed, TTL-scoped pointer so joiners can
 /// find the host through the hub. First writer wins (the endpoint stores
 /// with NX), which is the room-creation election.
@@ -353,12 +357,18 @@ impl HubClient {
                 resp.text().await.unwrap_or_default()
             );
         }
+        // Pin deviation #11: the answer is bounded before it is parsed (the
+        // site is untrusted storage).
+        let bytes = resp.bytes().await?;
+        if bytes.len() > MAIL_DRAIN_MAX_BYTES {
+            anyhow::bail!("mail drain answer too large: {} bytes", bytes.len());
+        }
         #[derive(serde::Deserialize, Default)]
         struct DrainResp {
             #[serde(default)]
             items: Vec<MailItem>,
         }
-        let r: DrainResp = resp.json().await.unwrap_or_default();
+        let r: DrainResp = serde_json::from_slice(&bytes).unwrap_or_default();
         Ok(r.items)
     }
 

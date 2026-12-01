@@ -210,7 +210,7 @@ async fn a_join_the_shell_does_not_vouch_never_gets_in() {
     let allowed = Keypair::generate();
     let allowed_key = allowed.public().to_bytes();
     let gate: onlyhumans_core::rooms::JoinGate =
-        std::sync::Arc::new(move |key: &[u8; 32], _: &str| key == &allowed_key);
+        std::sync::Arc::new(move |key: &[u8; 32]| key == &allowed_key);
     let voucher_signer = |device: Keypair| -> onlyhumans_core::rooms::VoucherSigner {
         let public = device.public();
         std::sync::Arc::new(move |room, guest, nonce| {
@@ -378,13 +378,12 @@ async fn a_direct_message_reaches_only_the_two_the_shell_allows() {
     use std::sync::{Arc, Mutex};
     type Allowed = Arc<Mutex<HashSet<String>>>;
     let gate_of = |allowed: Allowed| -> onlyhumans_core::rooms::DmGate {
-        Arc::new(move |peer: &libp2p::PeerId| allowed.lock().unwrap().contains(&peer.to_string()))
+        Arc::new(move |peer: &str| allowed.lock().unwrap().contains(peer))
     };
     let account = [7u8; 32];
     let device = Keypair::generate();
     let device_key = device.public().to_bytes();
-    let gate: onlyhumans_core::rooms::JoinGate =
-        Arc::new(move |key: &[u8; 32], _: &str| key == &device_key);
+    let gate: onlyhumans_core::rooms::JoinGate = Arc::new(move |key: &[u8; 32]| key == &device_key);
 
     let (a_tx, mut a_rx) = mpsc::unbounded_channel();
     let a_allowed: Allowed = Arc::default();

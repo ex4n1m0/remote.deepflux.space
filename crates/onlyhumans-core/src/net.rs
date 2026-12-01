@@ -819,6 +819,11 @@ async fn beat_presence(hub: &HubClient, token: &str, event_tx: &mpsc::UnboundedS
 /// still unreachable the tick's mailbox handoff delivers them the same
 /// way (join-over-mailbox completes end to end).
 #[allow(clippy::too_many_arguments)]
+/// Pin deviation #11: how much of its mailbox one drain takes in.
+const MAIL_ITEMS_MAX: usize = 64;
+/// The hub's own bound on one envelope, with room to spare.
+const MAIL_ITEM_MAX_JSON: usize = 70 * 1024;
+
 async fn drain_mailbox(
     swarm: &mut Swarm<Behaviour>,
     rooms: &mut Rooms,
@@ -838,6 +843,14 @@ async fn drain_mailbox(
             return;
         }
     };
+    // Pin deviation #11: only what is addressed to this node, a bounded
+    // number of items, each bounded in size (the site is untrusted storage).
+    let me = identity.id_string();
+    let items: Vec<crate::hub::MailItem> = items
+        .into_iter()
+        .filter(|item| item.to == me && item.env_json.len() <= MAIL_ITEM_MAX_JSON)
+        .take(MAIL_ITEMS_MAX)
+        .collect();
     if items.is_empty() {
         return;
     }
@@ -865,7 +878,8 @@ async fn drain_mailbox(
         };
         tracing::info!(
             "mailbox item from {from}: {}",
-            &item.env_json[..item.env_json.len().min(60)]
+            // Pin deviation #11: never a slice inside a character.
+            item.env_json.chars().take(60).collect::<String>()
         );
         let events = rooms.handle(from, env);
         process_room_events(rooms, store, &from, &events, event_tx);
