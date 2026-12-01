@@ -42,6 +42,10 @@ from the user perspective it is only one word but under there is a lot more
 to it." — and to the proposal that followed ("The account key" below):
 "go".
 
+2026-12-01, asked (after the account key was live) whether the sign-up's
+10-character password rule should be stronger, or use a list of blocked
+passwords: "only 10 characters rule is fine".
+
 ## Decision
 
 1. **One login.** User name and password, checked by the owner's own
@@ -372,7 +376,8 @@ The owner's rule (see "The owner's words"): to the user it is one word; undernea
 
 **Limits left (said to the owner):**
 
-- A stolen machine holds a key made from the password, so a weak password could be guessed offline from it (one Argon2id a guess — the same cost as guessing an OnlyHumans word). The 10-character rule at sign-up is what stands against it.
+- A stolen machine holds a key made from the password, so a weak password could be guessed offline from it (one Argon2id a guess — the same cost as guessing an OnlyHumans word). The 10-character rule at sign-up is what stands against it. (Asked on
+2026-12-01 whether it should be more: the owner ruled that it stays.)
 - A machine on a build before the account key computes the old room id for the same word: it is in another room than updated machines, and it cannot use the chat against the new account server. (No such machine existed outside the test machines when this was built.)
 - Ten room changes in an hour: the eleventh is not taken until the window closes, and that room's chat waits with it — meanwhile the machine stays with the machines of its previous room. It can still leave (free), but then it is alone until the window closes: it cannot get into any room, not even the one it just left.
 - The list of a room's machines is read every thirty seconds, so it is that old at most: for that long after a machine was revoked or left, a member may still vouch its Join.
