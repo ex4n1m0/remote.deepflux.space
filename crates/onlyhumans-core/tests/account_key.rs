@@ -40,6 +40,27 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
     d
 }
 
+/// The next `RoomReady` that is NOT the main room's — a direct conversation's
+/// — or None when none comes within `within`. A guest is told twice that the
+/// room is ready: once when the host seats it, once by the node's own announce
+/// tick; that second one can land between two steps of a test (it did, in CI
+/// on 2026-12-01), so the main room's events are stepped over, as the app
+/// steps over them.
+async fn next_dm_ready(
+    rx: &mut mpsc::UnboundedReceiver<NodeEvent>,
+    main: &str,
+    within: Duration,
+) -> Option<NodeEvent> {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        // None when the time is up, and None when the node is gone.
+        let ev = tokio::time::timeout_at(deadline, rx.recv()).await.ok()??;
+        if matches!(&ev, NodeEvent::RoomReady { room, .. } if room != main) {
+            return Some(ev);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_base_key_of_our_own_makes_a_room_universe_of_that_key() {
     let account = [7u8; 32];
@@ -469,15 +490,21 @@ async fn a_direct_message_reaches_only_the_two_the_shell_allows() {
         })
         .await
         .unwrap();
-    let dm_hex = match next_event(&mut b_rx, "room_ready").await {
-        NodeEvent::RoomReady { room, peer, .. } => {
+    let dm_hex = match next_dm_ready(&mut b_rx, &main, Duration::from_secs(30)).await {
+        Some(NodeEvent::RoomReady { room, peer, .. }) => {
             assert_eq!(peer, a.peer_id.to_string());
-            assert_ne!(room, main, "a direct message is its own room");
             room
         }
-        other => panic!("b should get the conversation's RoomReady, got {other:?}"),
+        Some(other) => panic!("b should get the conversation's RoomReady, got {other:?}"),
+        None => panic!("b never got the conversation with a"),
     };
-    let _ = next_event(&mut a_rx, "room_ready").await;
+    match next_dm_ready(&mut a_rx, &main, Duration::from_secs(30)).await {
+        Some(NodeEvent::RoomReady { room, peer, .. }) => {
+            assert_eq!(room, dm_hex, "one conversation for the pair");
+            assert_eq!(peer, b.peer_id.to_string());
+        }
+        _ => panic!("a never got its conversation with b"),
+    }
     a.cmd_tx
         .send(Command::SendMessage {
             room: dm_hex.clone(),
@@ -524,8 +551,11 @@ async fn a_direct_message_reaches_only_the_two_the_shell_allows() {
         })
         .await
         .unwrap();
-    let c_hex = match maybe_event(&mut c_rx, "room_ready", Duration::from_secs(5)).await {
-        Some(NodeEvent::RoomReady { room, .. }) => Some(room),
+    let c_hex = match next_dm_ready(&mut c_rx, &main, Duration::from_secs(5)).await {
+        Some(NodeEvent::RoomReady { room, peer, .. }) => {
+            assert_eq!(peer, a.peer_id.to_string());
+            Some(room)
+        }
         Some(other) => panic!("c's own RoomReady, got {other:?}"),
         None => None, // c is the higher peer id: it asked a, and waits
     };
