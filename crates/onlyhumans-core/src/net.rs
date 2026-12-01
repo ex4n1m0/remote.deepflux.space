@@ -269,6 +269,11 @@ pub struct NodeConfig {
     /// ([`crate::rooms::VoucherSigner`]). Both `None` is the source's rule.
     pub join_gate: Option<crate::rooms::JoinGate>,
     pub voucher_signer: Option<crate::rooms::VoucherSigner>,
+    /// Pin deviation #11 (DeepMulti, ADR-019 step 3): with a DM gate, only
+    /// a chat identity the shell allows may talk to this node in a direct
+    /// message — invite or frame ([`crate::rooms::DmGate`]). `None` is the
+    /// source's behaviour.
+    pub dm_gate: Option<crate::rooms::DmGate>,
     /// Mailbox-only member (what the web portal is): register with NO
     /// direct addresses and deliver exclusively through the site
     /// mailbox. Hosts still hold the room record; joiners reach them by
@@ -302,6 +307,7 @@ impl Default for NodeConfig {
             room_route_headers: None,
             join_gate: None,
             voucher_signer: None,
+            dm_gate: None,
             mailbox_only: false,
             public_addr: None,
             presence_token: {
@@ -408,6 +414,8 @@ pub async fn spawn(
     );
     // Pin deviation #9: the account's word for a join, both ways.
     rooms.set_join_hooks(cfg.join_gate.clone(), cfg.voucher_signer.clone());
+    // Pin deviation #11: who may talk to us in a direct message.
+    rooms.set_dm_gate(cfg.dm_gate.clone());
     let room_hex = rooms.room_hex().to_string();
 
     // Restore the room so chats and the key survive restarts.

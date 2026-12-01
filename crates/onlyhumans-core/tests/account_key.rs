@@ -210,7 +210,7 @@ async fn a_join_the_shell_does_not_vouch_never_gets_in() {
     let allowed = Keypair::generate();
     let allowed_key = allowed.public().to_bytes();
     let gate: onlyhumans_core::rooms::JoinGate =
-        std::sync::Arc::new(move |key: &[u8; 32]| key == &allowed_key);
+        std::sync::Arc::new(move |key: &[u8; 32], _: &str| key == &allowed_key);
     let voucher_signer = |device: Keypair| -> onlyhumans_core::rooms::VoucherSigner {
         let public = device.public();
         std::sync::Arc::new(move |room, guest, nonce| {
@@ -348,4 +348,210 @@ async fn a_join_the_shell_does_not_vouch_never_gets_in() {
         NodeEvent::Message { body, .. } => assert_eq!(body, "still here"),
         other => panic!("A should receive the room's chat, got {other:?}"),
     }
+}
+
+/// A voucher signer for `device` — the same for every node of the account.
+fn vouching(device: libp2p::identity::ed25519::Keypair) -> onlyhumans_core::rooms::VoucherSigner {
+    let public = device.public();
+    std::sync::Arc::new(move |room, guest, nonce| {
+        let message = onlyhumans_core::rooms::join_voucher_message(
+            room,
+            guest,
+            &onlyhumans_core::crypto::base64_encode(nonce),
+        );
+        Some(onlyhumans_core::rooms::JoinVoucher {
+            device_pub_key_b64: onlyhumans_core::crypto::base64_encode(&public.to_bytes()),
+            sig_b64: onlyhumans_core::crypto::base64_encode(&device.sign(&message)),
+        })
+    })
+}
+
+/// Pin deviation #11 (DeepMulti, ADR-019 step 3): a direct message goes
+/// through end to end between two nodes the shell allows — invite, frame
+/// there, frame back — and a third node of the SAME room key, which the
+/// shell does not allow, gets nothing in: its invite is not taken and its
+/// message is not delivered.
+#[tokio::test]
+async fn a_direct_message_reaches_only_the_two_the_shell_allows() {
+    use libp2p::identity::ed25519::Keypair;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+    type Allowed = Arc<Mutex<HashSet<String>>>;
+    let gate_of = |allowed: Allowed| -> onlyhumans_core::rooms::DmGate {
+        Arc::new(move |peer: &libp2p::PeerId| allowed.lock().unwrap().contains(&peer.to_string()))
+    };
+    let account = [7u8; 32];
+    let device = Keypair::generate();
+    let device_key = device.public().to_bytes();
+    let gate: onlyhumans_core::rooms::JoinGate =
+        Arc::new(move |key: &[u8; 32], _: &str| key == &device_key);
+
+    let (a_tx, mut a_rx) = mpsc::unbounded_channel();
+    let a_allowed: Allowed = Arc::default();
+    let a = spawn(
+        NodeConfig {
+            data_dir: temp_dir("dm-host"),
+            offline: true,
+            assume_host: true,
+            username: Some("alice".into()),
+            passcode: Some("studio".into()),
+            gk: Some(account),
+            join_gate: Some(gate),
+            voucher_signer: Some(vouching(device.clone())),
+            dm_gate: Some(gate_of(a_allowed.clone())),
+            ..Default::default()
+        },
+        a_tx,
+    )
+    .await
+    .unwrap();
+    let a_addr = loop {
+        match next_event(&mut a_rx, "listening").await {
+            NodeEvent::Listening { addr } if addr.contains("quic") => break addr,
+            _ => continue,
+        }
+    };
+    let _ = next_event(&mut a_rx, "room_ready").await;
+
+    // Two more machines of the same room; the shell allows only `b` to talk
+    // to `a` in a direct message (it is told so after the nodes exist).
+    let (b_tx, mut b_rx) = mpsc::unbounded_channel();
+    let b_allowed: Allowed = Arc::default();
+    let b = spawn(
+        NodeConfig {
+            data_dir: temp_dir("dm-pal"),
+            offline: true,
+            room_host: Some(a.peer_id.to_string()),
+            username: Some("bob".into()),
+            passcode: Some("studio".into()),
+            gk: Some(account),
+            voucher_signer: Some(vouching(device.clone())),
+            dm_gate: Some(gate_of(b_allowed.clone())),
+            ..Default::default()
+        },
+        b_tx,
+    )
+    .await
+    .unwrap();
+    let (c_tx, mut c_rx) = mpsc::unbounded_channel();
+    let c = spawn(
+        NodeConfig {
+            data_dir: temp_dir("dm-other"),
+            offline: true,
+            room_host: Some(a.peer_id.to_string()),
+            username: Some("mallory".into()),
+            passcode: Some("studio".into()),
+            gk: Some(account),
+            voucher_signer: Some(vouching(device.clone())),
+            ..Default::default()
+        },
+        c_tx,
+    )
+    .await
+    .unwrap();
+    a_allowed.lock().unwrap().insert(b.peer_id.to_string());
+    b_allowed.lock().unwrap().insert(a.peer_id.to_string());
+    for node in [&b, &c] {
+        node.cmd_tx
+            .send(Command::Dial {
+                addr: a_addr.parse().unwrap(),
+            })
+            .await
+            .unwrap();
+    }
+    let _ = next_event(&mut b_rx, "room_ready").await;
+    let _ = next_event(&mut c_rx, "room_ready").await;
+    let main = global_room_hex(&effective_gk(&account, Some("studio")));
+
+    // a opens the conversation: b is told, under the pair's own id.
+    a.cmd_tx
+        .send(Command::OpenDm {
+            peer: b.peer_id.to_string(),
+        })
+        .await
+        .unwrap();
+    let dm_hex = match next_event(&mut b_rx, "room_ready").await {
+        NodeEvent::RoomReady { room, peer, .. } => {
+            assert_eq!(peer, a.peer_id.to_string());
+            assert_ne!(room, main, "a direct message is its own room");
+            room
+        }
+        other => panic!("b should get the conversation's RoomReady, got {other:?}"),
+    };
+    let _ = next_event(&mut a_rx, "room_ready").await;
+    a.cmd_tx
+        .send(Command::SendMessage {
+            room: dm_hex.clone(),
+            text: "private hello".into(),
+        })
+        .await
+        .unwrap();
+    match next_event(&mut b_rx, "message").await {
+        NodeEvent::Message {
+            room, sender, body, ..
+        } => {
+            assert_eq!(room, dm_hex);
+            assert_eq!(sender, a.peer_id.to_string());
+            assert_eq!(body, "private hello");
+        }
+        other => panic!("expected the direct message at b, got {other:?}"),
+    }
+    b.cmd_tx
+        .send(Command::SendMessage {
+            room: dm_hex.clone(),
+            text: "private back".into(),
+        })
+        .await
+        .unwrap();
+    match next_event(&mut a_rx, "message").await {
+        NodeEvent::Message {
+            room, sender, body, ..
+        } => {
+            assert_eq!(room, dm_hex);
+            assert_eq!(sender, b.peer_id.to_string());
+            assert_eq!(body, "private back");
+        }
+        other => panic!("expected the answer at a, got {other:?}"),
+    }
+
+    // c — the same room key, not allowed — opens "its" conversation and
+    // sends: a takes neither the invite nor the frame.
+    c.cmd_tx
+        .send(Command::OpenDm {
+            peer: a.peer_id.to_string(),
+        })
+        .await
+        .unwrap();
+    let c_hex = match next_event(&mut c_rx, "room_ready").await {
+        NodeEvent::RoomReady { room, .. } => room,
+        other => panic!("c's own RoomReady, got {other:?}"),
+    };
+    assert_ne!(c_hex, dm_hex, "each pair has its own room");
+    c.cmd_tx
+        .send(Command::SendMessage {
+            room: c_hex.clone(),
+            text: "let me in".into(),
+        })
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, a_rx.recv()).await {
+        if let NodeEvent::RoomReady { room, .. } | NodeEvent::Message { room, .. } = &ev {
+            assert_ne!(
+                *room, c_hex,
+                "a must take nothing of c's conversation: {ev:?}"
+            );
+        }
+    }
+    // c never receives a frame of a's and b's conversation either.
+    let mut leaked = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, c_rx.recv()).await {
+        if let NodeEvent::Message { room, .. } = ev
+            && room == dm_hex
+        {
+            leaked = true;
+        }
+    }
+    assert!(!leaked, "c must not receive their frames");
 }

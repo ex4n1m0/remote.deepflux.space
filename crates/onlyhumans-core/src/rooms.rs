@@ -117,7 +117,18 @@ pub fn join_voucher_message(room_id_hex: &str, guest_id: &str, guest_nonce_b64: 
 /// Pin deviation #9: the host asks whether a device (its public key)
 /// is a machine of the room. The shell knows: it derives the
 /// installation from the key and looks it up in the account's list.
-pub type JoinGate = std::sync::Arc<dyn Fn(&[u8; 32]) -> bool + Send + Sync>;
+/// Pin deviation #11: the gate is also told the chat identity the device
+/// vouched for in that Join (its guest id), so the shell can remember
+/// which installation is behind that identity — what a direct message to
+/// an agent is decided by (ADR-019, step 3).
+pub type JoinGate = std::sync::Arc<dyn Fn(&[u8; 32], &str) -> bool + Send + Sync>;
+
+/// Pin deviation #11 (DeepMulti, ADR-019 step 3): whether the chat identity
+/// `peer` may talk to this node in a DIRECT message at all. The shell
+/// decides (a machine of its room, vouched when it joined); it is asked
+/// before an invite or a frame is looked at, so anyone else is answered
+/// nothing at all.
+pub type DmGate = std::sync::Arc<dyn Fn(&PeerId) -> bool + Send + Sync>;
 
 /// Pin deviation #9: the voucher for a Join this node is about to send —
 /// (room id hex, this node's peer id, the Join's nonce).
@@ -205,6 +216,9 @@ pub struct Rooms {
     /// the source's rule.
     join_gate: Option<JoinGate>,
     voucher_signer: Option<VoucherSigner>,
+    /// Pin deviation #11: with a gate, only a chat identity the shell
+    /// allows may talk to this node in a direct message.
+    dm_gate: Option<DmGate>,
 }
 
 #[derive(Debug, Clone)]
@@ -317,6 +331,7 @@ impl Rooms {
             join_refusals: 0,
             join_gate: None,
             voucher_signer: None,
+            dm_gate: None,
         }
     }
 
@@ -326,6 +341,27 @@ impl Rooms {
     pub fn set_join_hooks(&mut self, gate: Option<JoinGate>, signer: Option<VoucherSigner>) {
         self.join_gate = gate;
         self.voucher_signer = signer;
+    }
+
+    /// Pin deviation #11: who may talk to this node in a direct message.
+    pub fn set_dm_gate(&mut self, gate: Option<DmGate>) {
+        self.dm_gate = gate;
+    }
+
+    /// Pin deviation #11: may this chat identity talk to us in a direct
+    /// message? Without a gate (the source's rule): anyone.
+    fn dm_allowed(&self, peer: &PeerId) -> bool {
+        self.dm_gate.as_ref().is_none_or(|gate| gate(peer))
+    }
+
+    /// Pin deviation #11: a direct-message frame is the conversation's
+    /// only if it came from that conversation's other party AND names
+    /// that party: the transport's peer is what counts, the frame's own
+    /// name is the sealer's claim.
+    fn dm_frame_is_from_the_party(&self, room_id_hex: &str, from: &PeerId, sender: &str) -> bool {
+        self.dms
+            .get(room_id_hex)
+            .is_some_and(|dm| dm.peer == *from && dm.peer.to_string() == sender)
     }
 
     /// Pin deviation #9: does this Join carry a voucher the gate allows?
@@ -357,7 +393,7 @@ impl Rooms {
         public_key.verify(
             &join_voucher_message(room_id_hex, guest_id, guest_nonce_b64),
             &signature,
-        ) && gate(&device_key)
+        ) && gate(&device_key, guest_id)
     }
 
     /// Record the host a Join envelope is being sent to (gates the first
@@ -826,6 +862,11 @@ impl Rooms {
                 });
             }
             Envelope::Members { frame } => {
+                // Pin deviation #11: these frames are the main room's — a
+                // direct-message peer must not reach this node's room.
+                if frame.room_id_hex != self.room_hex {
+                    return out;
+                }
                 let room_hex = frame.room_id_hex.clone();
                 match self.open_frame(&frame, crypto::kinds::MEMBERS) {
                     Ok((body, _, _)) => match serde_json::from_slice::<MembersPayload>(&body) {
@@ -845,13 +886,28 @@ impl Rooms {
             }
             Envelope::Chat { frame } => {
                 let room_hex = frame.room_id_hex.clone();
+                let is_dm = room_hex != self.room_hex;
+                // Pin deviation #11: a direct message from an identity the
+                // shell does not allow is not looked at — and not answered.
+                if is_dm && !self.dm_allowed(&from) {
+                    return out;
+                }
                 match self.open_frame(&frame, crypto::kinds::CHAT) {
-                    Ok((body, epoch, sender)) => out.push(RoomEvent::Message {
-                        room_id_hex: room_hex,
-                        sender,
-                        body,
-                        epoch,
-                    }),
+                    Ok((body, epoch, sender)) => {
+                        // Pin deviation #11: in a direct message the sender
+                        // is the transport's peer, and the frame must name
+                        // that party — not whoever sealed it.
+                        if is_dm && !self.dm_frame_is_from_the_party(&room_hex, &from, &sender) {
+                            out.push(err("dm frame not from the other party"));
+                            return out;
+                        }
+                        out.push(RoomEvent::Message {
+                            room_id_hex: room_hex,
+                            sender,
+                            body,
+                            epoch,
+                        })
+                    }
                     Err(e) => {
                         // A frame for a room we don't hold: for DMs this
                         // means the peer lost it (restart) — tell them so
@@ -877,6 +933,12 @@ impl Rooms {
                 if room_id_hex == self.room_hex {
                     return out; // never via DM mechanics
                 }
+                // Pin deviation #11: only from an identity the shell allows,
+                // and only for the two-party room of THIS node and the sender
+                // — the source took any id from any holder of the room key.
+                if !self.dm_allowed(&from) || room_id_hex != self.dm_hex(&from.to_string()) {
+                    return out;
+                }
                 let ct = match crypto::base64_decode(&key_ct_b64) {
                     Ok(c) => c,
                     Err(_) => return out,
@@ -897,8 +959,26 @@ impl Rooms {
                         return out;
                     }
                 };
-                if self.dms.contains_key(&room_id_hex) {
-                    return out; // already have (or had) this DM — keep our state
+                // Pin deviation #11: both sides may open this conversation on
+                // their own, each minting a key. The source kept whichever key
+                // it held first, so the two ended with different keys and
+                // nothing opened. One rule: the key of the LOWER peer id (as
+                // base58 text, the same order on both sides) is the
+                // conversation's. An invite from below replaces what this node
+                // holds; one from above never does.
+                if let Some(dm) = self.dms.get_mut(&room_id_hex) {
+                    if from.to_string() >= self.my_id {
+                        return out; // ours is the conversation's
+                    }
+                    dm.crypto = crypto::RoomCrypto::from_delivered(room_id, key);
+                    dm.seen_seq = 0; // a new key: frames start over
+                    out.push(RoomEvent::RoomReady {
+                        room_id_hex,
+                        host: from,
+                        role: Role::Guest,
+                        epoch: 1,
+                    });
+                    return out;
                 }
                 self.dms.insert(
                     room_id_hex.clone(),
@@ -917,6 +997,9 @@ impl Rooms {
                 });
             }
             Envelope::Rotate { frame } => {
+                if frame.room_id_hex != self.room_hex {
+                    return out; // the main room's only (pin deviation #11)
+                }
                 let room_hex = frame.room_id_hex.clone();
                 match self.open_frame(&frame, crypto::kinds::ROTATE) {
                     Ok((body, _, sender)) => {
@@ -948,6 +1031,9 @@ impl Rooms {
                 }
             }
             Envelope::Clear { frame } => {
+                if frame.room_id_hex != self.room_hex {
+                    return out; // the main room's only (pin deviation #11)
+                }
                 let room_hex = frame.room_id_hex.clone();
                 match self.open_frame(&frame, crypto::kinds::CLEAR) {
                     Ok(_) => out.push(RoomEvent::MessagesCleared {
@@ -983,8 +1069,12 @@ impl Rooms {
                 }
                 // A peer could not decrypt a DM frame (they lost the room
                 // to a restart): re-invite them with our existing key.
+                // Pin deviation #11: only to the conversation's OWN other
+                // party. The source re-sealed the key for whoever asked by
+                // name, so any member of the room could obtain the key of
+                // two other machines' private conversation.
                 if let Some(hex) = message.strip_prefix("unknown-room:")
-                    && self.dms.contains_key(hex)
+                    && self.dms.get(hex).is_some_and(|dm| dm.peer == from)
                 {
                     let dm = &self.dms[hex];
                     let ct = crypto::seal_room_key(
@@ -1503,7 +1593,7 @@ mod seal_tests {
         use libp2p::identity::ed25519::Keypair;
         let device = Keypair::generate();
         let allowed = device.public().to_bytes();
-        let gate: JoinGate = std::sync::Arc::new(move |key: &[u8; 32]| key == &allowed);
+        let gate: JoinGate = std::sync::Arc::new(move |key: &[u8; 32], _: &str| key == &allowed);
         let mut rooms = Rooms::new(gk(), "host-id".into(), "host".into());
         rooms.set_join_hooks(Some(gate), None);
         let outsider = Keypair::generate();
@@ -1652,5 +1742,299 @@ mod seal_tests {
         assert_eq!(rooms.join_refusals(), 0);
         rooms.reset();
         assert_eq!(rooms.join_refusals(), 0, "a new join starts from zero");
+    }
+}
+
+/// Pin deviation #11 (DeepMulti, ADR-019 step 3): a direct message can
+/// drive an agent, so it is hardened where the source left it open.
+#[cfg(test)]
+mod dm_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn gk() -> Key {
+        [9u8; 32]
+    }
+
+    /// Three nodes of one room key: `me`, `pal` and `other`; `me` and `pal`
+    /// hold an open direct conversation.
+    fn pair() -> (PeerId, PeerId, PeerId, Rooms, Rooms, String) {
+        let me = PeerId::random();
+        let pal = PeerId::random();
+        let other = PeerId::random();
+        let mut mine = Rooms::new(gk(), me.to_string(), "me".into());
+        let mut theirs = Rooms::new(gk(), pal.to_string(), "pal".into());
+        let (hex, invite) = theirs.open_dm(me);
+        let events = mine.handle(pal, invite);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [RoomEvent::RoomReady {
+                    host,
+                    role: Role::Guest,
+                    epoch: 1,
+                    ..
+                }] if *host == pal
+            ),
+            "the invite of an allowed pair is taken: {events:?}"
+        );
+        (me, pal, other, mine, theirs, hex)
+    }
+
+    /// The key of the conversation, as a thief who obtained it would hold it.
+    fn thief(theirs: &Rooms, hex: &str) -> crypto::RoomCrypto {
+        let dm = theirs.dm(hex).expect("the dm");
+        let room_id: RoomId = hex::decode(hex)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .unwrap();
+        crypto::RoomCrypto::from_delivered(room_id, *dm.crypto.room_key())
+    }
+
+    fn is_invite_to(peer: &PeerId, events: &[RoomEvent]) -> bool {
+        events.iter().any(|event| {
+            matches!(
+                event,
+                RoomEvent::Send {
+                    peer: to,
+                    envelope: Envelope::DmInvite { .. }
+                } if to == peer
+            )
+        })
+    }
+
+    #[test]
+    fn an_invite_is_taken_only_from_an_allowed_identity_and_only_for_this_pair() {
+        let key = gk();
+        let me = PeerId::random();
+        let pal = PeerId::random();
+        let other = PeerId::random();
+        let mut mine = Rooms::new(key, me.to_string(), "me".into());
+        let allowed_pal = pal;
+        mine.set_dm_gate(Some(Arc::new(move |peer: &PeerId| *peer == allowed_pal)));
+        let mut theirs = Rooms::new(gk(), pal.to_string(), "pal".into());
+        let mut stranger = Rooms::new(gk(), other.to_string(), "stranger".into());
+
+        // Allowed and for this pair: taken, under the pair's own id.
+        let (hex, invite) = theirs.open_dm(me);
+        assert_eq!(hex, mine.dm_hex(&pal.to_string()));
+        assert!(matches!(
+            mine.handle(pal, invite).as_slice(),
+            [RoomEvent::RoomReady { .. }]
+        ));
+
+        // An identity the shell does not allow: nothing, not even a log line.
+        let (_, invite) = stranger.open_dm(me);
+        assert!(mine.handle(other, invite).is_empty());
+
+        // Allowed, but sealed for another pair's room: refused — a room
+        // member may not open a conversation under an id of its choosing.
+        let room_id: RoomId = [7u8; 16];
+        let ct = crypto::seal_room_key(&key, &room_id, 1, &me.to_string(), &[3u8; 32]);
+        let invite = Envelope::DmInvite {
+            room_id_hex: hex::encode(room_id),
+            key_ct_b64: crypto::base64_encode(&ct),
+        };
+        assert!(mine.handle(pal, invite).is_empty());
+
+        // Without a gate (the source's rule) the pair's invite is taken as
+        // before — the pin's default behaviour is unchanged.
+        let mut plain = Rooms::new(gk(), me.to_string(), "me".into());
+        let (_, invite) = theirs.open_dm(me);
+        assert!(matches!(
+            plain.handle(pal, invite).as_slice(),
+            [RoomEvent::RoomReady { .. }]
+        ));
+    }
+
+    #[test]
+    fn both_sides_opening_on_their_own_end_with_one_key() {
+        let me = PeerId::random();
+        let pal = PeerId::random();
+        let mut mine = Rooms::new(gk(), me.to_string(), "me".into());
+        let mut theirs = Rooms::new(gk(), pal.to_string(), "pal".into());
+        // Each opens the conversation before the other's invite arrives.
+        let (my_hex, my_invite) = mine.open_dm(pal);
+        let (their_hex, their_invite) = theirs.open_dm(me);
+        assert_eq!(my_hex, their_hex, "one id for the pair");
+        assert_ne!(
+            mine.dm(&my_hex).unwrap().crypto.room_key(),
+            theirs.dm(&their_hex).unwrap().crypto.room_key(),
+            "two keys, as the source left it"
+        );
+        // Both invites are delivered, in either order.
+        mine.handle(pal, their_invite);
+        theirs.handle(me, my_invite);
+        assert_eq!(
+            mine.dm(&my_hex).unwrap().crypto.room_key(),
+            theirs.dm(&their_hex).unwrap().crypto.room_key(),
+            "one key on both sides afterwards — the lower peer id's"
+        );
+        // And frames open both ways.
+        let frame = mine.seal_chat(&my_hex, b"from me").expect("the dm");
+        assert!(matches!(
+            theirs.handle(me, Envelope::Chat { frame }).as_slice(),
+            [RoomEvent::Message { body, .. }] if body == b"from me"
+        ));
+        let frame = theirs.seal_chat(&their_hex, b"from pal").expect("the dm");
+        assert!(matches!(
+            mine.handle(pal, Envelope::Chat { frame }).as_slice(),
+            [RoomEvent::Message { body, .. }] if body == b"from pal"
+        ));
+    }
+
+    #[test]
+    fn a_frame_must_come_from_the_conversations_other_party() {
+        let (me, pal, other, mut mine, mut theirs, hex) = pair();
+        // The party itself: delivered.
+        let frame = theirs.seal_chat(&hex, b"hello").expect("the dm");
+        assert!(matches!(
+            mine.handle(pal, Envelope::Chat { frame: frame.clone() }).as_slice(),
+            [RoomEvent::Message { body, sender, .. }] if body == b"hello" && sender == &pal.to_string()
+        ));
+        // The same frame again: the source's replay guard.
+        assert!(
+            !mine
+                .handle(pal, Envelope::Chat { frame })
+                .iter()
+                .any(|e| matches!(e, RoomEvent::Message { .. }))
+        );
+
+        // A thief who obtained the key (another room member) sends a frame
+        // that names the party: refused — the sender is the transport's peer.
+        let stolen = thief(&theirs, &hex);
+        let forged = stolen.seal(&pal.to_string(), 5_000, crypto::kinds::CHAT, b"run this");
+        assert!(
+            mine.handle(other, Envelope::Chat { frame: forged })
+                .iter()
+                .all(|e| !matches!(e, RoomEvent::Message { .. }))
+        );
+
+        // The party itself claiming OUR name in the frame: refused.
+        let claimed = stolen.seal(&me.to_string(), 6_000, crypto::kinds::CHAT, b"as you");
+        assert!(
+            mine.handle(pal, Envelope::Chat { frame: claimed })
+                .iter()
+                .all(|e| !matches!(e, RoomEvent::Message { .. }))
+        );
+    }
+
+    #[test]
+    fn the_key_of_a_private_conversation_is_resent_only_to_its_other_party() {
+        let (_me, pal, other, mut mine, _theirs, hex) = pair();
+        let lost = Envelope::Error {
+            message: format!("unknown-room:{hex}"),
+        };
+        // Another room member asking by name: nothing (the source re-sealed
+        // the key for it).
+        assert!(!is_invite_to(&other, &mine.handle(other, lost.clone())));
+        // The party that lost the key to a restart: the invite again.
+        assert!(is_invite_to(&pal, &mine.handle(pal, lost)));
+    }
+
+    #[test]
+    fn members_rotate_and_clear_frames_reach_only_the_main_room() {
+        let (_me, pal, _other, mut mine, theirs, hex) = pair();
+        mine.become_host(None, 1);
+        let stolen = thief(&theirs, &hex);
+        let before = mine.members();
+        // Sealed with the conversation's key, so the frame opens — and still
+        // must not touch this node's room.
+        for kind in [
+            crypto::kinds::MEMBERS,
+            crypto::kinds::ROTATE,
+            crypto::kinds::CLEAR,
+        ] {
+            let frame = stolen.seal(&pal.to_string(), 9_000, &kind, b"{}");
+            let env = match kind {
+                k if k == crypto::kinds::MEMBERS => Envelope::Members { frame },
+                k if k == crypto::kinds::ROTATE => Envelope::Rotate { frame },
+                _ => Envelope::Clear { frame },
+            };
+            assert!(
+                mine.handle(pal, env).is_empty(),
+                "a {kind:?} frame of a direct message is dropped untouched"
+            );
+        }
+        assert_eq!(mine.members(), before);
+    }
+
+    #[test]
+    fn a_dm_gate_refuses_frames_and_gets_no_answer_to_a_probe() {
+        let (_me, pal, other, mut mine, mut theirs, hex) = pair();
+        let allowed_pal = pal;
+        mine.set_dm_gate(Some(Arc::new(move |peer: &PeerId| *peer == allowed_pal)));
+        // The thief's frame, naming the party: not looked at.
+        let forged =
+            thief(&theirs, &hex).seal(&pal.to_string(), 7_000, crypto::kinds::CHAT, b"run this");
+        assert!(
+            mine.handle(other, Envelope::Chat { frame: forged })
+                .is_empty()
+        );
+        // A probe about a room we do not hold: no "unknown-room" answer.
+        let probe = stolen_probe(&mut theirs, &"00".repeat(16));
+        assert!(
+            mine.handle(other, Envelope::Chat { frame: probe })
+                .is_empty()
+        );
+        // The party itself is still answered.
+        let frame = theirs.seal_chat(&hex, b"still here").expect("the dm");
+        assert!(matches!(
+            mine.handle(pal, Envelope::Chat { frame }).as_slice(),
+            [RoomEvent::Message { .. }]
+        ));
+    }
+
+    fn stolen_probe(theirs: &mut Rooms, hex: &str) -> Sealed {
+        theirs.open_dm(PeerId::random()); // any key will do: the frame only has to parse
+        let room_id: RoomId = hex::decode(hex)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .unwrap();
+        crypto::RoomCrypto::from_delivered(room_id, [1u8; 32]).seal(
+            "x",
+            1,
+            crypto::kinds::CHAT,
+            b"?",
+        )
+    }
+
+    #[test]
+    fn the_join_gate_is_told_the_guests_chat_identity() {
+        use libp2p::identity::ed25519::Keypair;
+        let device = Keypair::generate();
+        let allowed = device.public().to_bytes();
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let seen_in_gate = seen.clone();
+        let gate: JoinGate = Arc::new(move |key: &[u8; 32], guest: &str| {
+            seen_in_gate.lock().unwrap().push(guest.to_owned());
+            key == &allowed
+        });
+        let mut rooms = Rooms::new(gk(), "host-id".into(), "host".into());
+        rooms.set_join_hooks(Some(gate), None);
+        let from = PeerId::random();
+        let guest_id = from.to_string();
+        let nonce_b64 = crypto::base64_encode(&[3u8; 16]);
+        let join = Envelope::Join {
+            room_id_hex: rooms.room_hex.clone(),
+            guest_id: guest_id.clone(),
+            guest_nonce_b64: nonce_b64.clone(),
+            guest_proof_b64: crypto::base64_encode(&[0u8; 32]),
+            name: "guest".into(),
+            voucher: Some(JoinVoucher {
+                device_pub_key_b64: crypto::base64_encode(&device.public().to_bytes()),
+                sig_b64: crypto::base64_encode(&device.sign(&join_voucher_message(
+                    &rooms.room_hex.clone(),
+                    &guest_id,
+                    &nonce_b64,
+                ))),
+            }),
+        };
+        rooms.handle(from, join);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![guest_id],
+            "the gate was asked about that Join's chat identity"
+        );
     }
 }
