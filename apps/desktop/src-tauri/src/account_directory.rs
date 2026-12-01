@@ -260,10 +260,8 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             let id = Identity::load_or_create(&dir).unwrap();
             let installation = "pal"; // the row's own installation id
-            let mut message = b"DeepMulti-chat-own-v1|".to_vec();
-            message.extend_from_slice(installation.as_bytes());
             (
-                onlyhumans_core::crypto::base64_encode(&id.sign(&message).unwrap()),
+                crate::agent_dm::ownership_proof_of(&id, installation).unwrap(),
                 id.id_string(),
             )
         };
@@ -294,13 +292,10 @@ mod tests {
             &std::env::temp_dir().join(format!("directory-other-{}", std::process::id())),
         )
         .unwrap();
-        let mut message = b"DeepMulti-chat-own-v1|".to_vec();
-        message.extend_from_slice(b"other");
         // `other` proves ITS identity; to double the claim it would have to prove pal's — which it cannot.
         other_row.chat_peer_id = Some(stranger.id_string());
-        other_row.chat_peer_proof = Some(onlyhumans_core::crypto::base64_encode(
-            &stranger.sign(&message).unwrap(),
-        ));
+        other_row.chat_peer_proof =
+            Some(crate::agent_dm::ownership_proof_of(&stranger, "other").unwrap());
         directory.update(
             "me",
             vec![row("me", Some("ab")), pal_row.clone(), other_row.clone()],
@@ -311,6 +306,19 @@ mod tests {
                 .map(|m| m.installation_id),
             Some("other".to_owned())
         );
+        // Two machines proving ONE identity — the same proof under two rows —
+        // are nobody's (the list cannot tell which is the machine).
+        let twin = AccountMachineDto {
+            is_self: false,
+            ..pal_row.clone()
+        };
+        directory.update("me", vec![row("me", Some("ab")), pal_row.clone(), twin]);
+        assert_eq!(
+            directory.talkable_in("ab", &id),
+            None,
+            "two provers: nobody's"
+        );
+        assert_eq!(identity_of(&directory, "0000000000000001"), None);
         // A machine that proves the identity but shares no code is not talkable.
         pal_row.signaling_device_id = None;
         directory.update("me", vec![row("me", Some("ab")), pal_row]);

@@ -513,34 +513,41 @@ async fn a_direct_message_reaches_only_the_two_the_shell_allows() {
         other => panic!("expected the answer at a, got {other:?}"),
     }
 
-    // c — the same room key, not allowed — opens "its" conversation and
-    // sends: a takes neither the invite nor the frame.
+    // c — the same room key, not allowed — starts "its" conversation with a
+    // and sends. Only the lower peer id mints (pin deviation #11): when c is
+    // the lower it minted a key and is "ready"; when it is the higher it
+    // asked a for the conversation instead and is not. Either way a takes
+    // nothing of it — neither an invite, nor a request, nor a frame.
     c.cmd_tx
         .send(Command::OpenDm {
             peer: a.peer_id.to_string(),
         })
         .await
         .unwrap();
-    let c_hex = match next_event(&mut c_rx, "room_ready").await {
-        NodeEvent::RoomReady { room, .. } => room,
-        other => panic!("c's own RoomReady, got {other:?}"),
+    let c_hex = match maybe_event(&mut c_rx, "room_ready", Duration::from_secs(5)).await {
+        Some(NodeEvent::RoomReady { room, .. }) => Some(room),
+        Some(other) => panic!("c's own RoomReady, got {other:?}"),
+        None => None, // c is the higher peer id: it asked a, and waits
     };
-    assert_ne!(c_hex, dm_hex, "each pair has its own room");
-    c.cmd_tx
-        .send(Command::SendMessage {
-            room: c_hex.clone(),
-            text: "let me in".into(),
-        })
-        .await
-        .unwrap();
+    if let Some(c_hex) = &c_hex {
+        assert_ne!(*c_hex, dm_hex, "each pair has its own room");
+        c.cmd_tx
+            .send(Command::SendMessage {
+                room: c_hex.clone(),
+                text: "let me in".into(),
+            })
+            .await
+            .unwrap();
+    }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
     while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, a_rx.recv()).await {
-        if let NodeEvent::RoomReady { room, .. } | NodeEvent::Message { room, .. } = &ev {
-            assert_ne!(
-                *room, c_hex,
-                "a must take nothing of c's conversation: {ev:?}"
-            );
-        }
+        assert!(
+            !matches!(
+                &ev,
+                NodeEvent::RoomReady { room, .. } if *room != main
+            ) && !matches!(&ev, NodeEvent::Message { room, .. } if *room != main),
+            "a must take nothing of any conversation but its pair with b and the room: {ev:?}"
+        );
     }
     // c never receives a frame of a's and b's conversation either.
     let mut leaked = false;

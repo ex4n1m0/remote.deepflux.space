@@ -1267,29 +1267,52 @@ pub fn chat_send(app: AppHandle, args: ChatSendArgs) -> CmdResult<()> {
     // local assistant records the same "to-agent" for an instruction it
     // sends on the human's behalf, and "agent" for its own replies.
     let sender = if args.agent { "to-agent" } else { "user" };
-    crate::chat::record_outgoing(&app, &code, sender, text);
-    let (in_session, base_url, token, me) = {
+    // A live session WITH THAT MACHINE (either side — the session peer comes
+    // from the SessionEstablished event). Not "any session": the session's
+    // channel has no addressee, so a message for another machine would reach
+    // the machine the session is with (found by review with step 3, which put
+    // a room machine's agent box on its page while a session ran elsewhere).
+    let (with_session, base_url, token, me) = {
         let services = app.state::<AppServices>();
         let store = services.store.lock().expect("store");
-        let in_session = services
+        let with_session = services
             .engine
             .lock()
             .expect("engine slot")
             .as_ref()
             .is_some_and(|handle| {
                 let s = handle.status();
-                s.controller_state == "Connected" && s.session_id.is_some()
-                    || s.host_state == "Connected"
+                s.session_id.is_some()
+                    && s.session_peer.as_deref() == Some(code.as_str())
+                    && (s.controller_state == "Connected" || s.host_state == "Connected")
             });
         let settings = store.settings().clone();
         (
-            in_session,
+            with_session,
             settings.signaling_base_url,
             settings.device_token,
             settings.device_id,
         )
     };
-    if in_session {
+    // ADR-019 step 3: a machine of this room answers its agent box with no
+    // session too — a direct message over the room's chat. The line is kept
+    // in the conversation only once the room's chat took it; a machine that
+    // is not of this room keeps the old answer.
+    if args.agent && !with_session {
+        return match crate::agent_dm::send_ask(&app, &code, text) {
+            Ok(()) => {
+                crate::chat::record_outgoing(&app, &code, sender, text);
+                Ok(())
+            }
+            Err(reason) if crate::agent_dm::is_room_machine(&app, &code) => Err(reason),
+            Err(_) => Err(
+                "their assistant only answers during a session — connect to that machine first"
+                    .to_owned(),
+            ),
+        };
+    }
+    crate::chat::record_outgoing(&app, &code, sender, text);
+    if with_session {
         return with_engine(&app, |handle| {
             handle
                 .send(EngineCmd::ChatSend {
@@ -1304,19 +1327,6 @@ pub fn chat_send(app: AppHandle, args: ChatSendArgs) -> CmdResult<()> {
     // fan-out. The human offline "to-agent" verb stays refused: waking a
     // peer's assistant from a casual offline ask is not a behavior this
     // command should grow silently. Refuse rather than mislead.
-    if args.agent {
-        // ADR-019 step 3: a machine of this room answers out of session too —
-        // a direct message to its agent over the room's chat. A machine that
-        // is not of this room keeps the old answer.
-        return match crate::agent_dm::send_ask(&app, &code, text) {
-            Ok(()) => Ok(()),
-            Err(reason) if crate::agent_dm::is_room_machine(&app, &code) => Err(reason),
-            Err(_) => Err(
-                "their assistant only answers during a session — connect to that machine first"
-                    .to_owned(),
-            ),
-        };
-    }
     crate::chat::inbox_send(&app, &base_url, &token, &me, &code, text)
 }
 

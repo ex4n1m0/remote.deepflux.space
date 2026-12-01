@@ -8,7 +8,12 @@
 //!
 //! Humans only, never agents (D4): this is a separate USER surface. No agent
 //! tool reads or posts into rooms — the agent tool layer is untouched (slice
-//! 7 enforces the wall structurally). The room word is admission material:
+//! 7 enforces the wall structurally). ADR-019 step 3 lifts that for ONE
+//! thing, outside the room: a direct message to a machine is a talk with
+//! that machine's agent — carried by this node, handed to `agent_dm` by
+//! `translate` (an event of any room but this one never reaches the room's
+//! state), and the agent layer only hands its answer back. The room word is
+//! admission material:
 //! it lives in Rust state + the settings store ONLY, never in an IPC result
 //! or event payload (the ipc_surface walk's credential discipline).
 //!
@@ -656,6 +661,11 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                     }
                     Ctrl::Leave => {
                         teardown(&mut node, &mut forward).await;
+                        // A torn-down node's late events are dropped by
+                        // generation: this arm must move it too, or a late
+                        // event of the room would be read as a direct
+                        // message (review).
+                        generation += 1;
                         // ADR-019 step 3: this machine's chat node is gone until a new one is up.
                         crate::agent_dm::node_gone(&app);
                         hub_recheck_at = None;
@@ -870,12 +880,18 @@ fn translate(
             push_state(app, snap.clone());
             Vec::new()
         }
-        NodeEvent::MembersChanged { members, .. } => {
+        NodeEvent::MembersChanged { room, members } => {
+            if is_dm(&room) {
+                return Vec::new();
+            }
             snap.peers = members.into_iter().map(HumanMember::from).collect();
             push_state(app, snap.clone());
             Vec::new()
         }
-        NodeEvent::Rotated { new_epoch, .. } => {
+        NodeEvent::Rotated { room, new_epoch } => {
+            if is_dm(&room) {
+                return Vec::new();
+            }
             snap.epoch = new_epoch;
             push_state(app, snap.clone());
             Vec::new()
@@ -912,7 +928,10 @@ fn translate(
             );
             Vec::new()
         }
-        NodeEvent::MessagesCleared { .. } => {
+        NodeEvent::MessagesCleared { room } => {
+            if is_dm(&room) {
+                return Vec::new();
+            }
             // The node wiped history; tell the UI to drop its log.
             let _ = app.emit(
                 events::HUMAN_ROOM_LOG,

@@ -116,9 +116,11 @@ members = [
     # conversation's other party, by the transport's peer, and name it; the key
     # is re-sent only to that party; member-list, rotation and clear frames are
     # the main room's; NodeConfig.dm_gate lets the shell say which chat
-    # identity may talk to this node at all; one key when both sides opened the
-    # conversation on their own (the lower peer id's), adopted only when it
-    # differs, with the two ways back to it when a frame does not open; a
+    # identity may talk to this node at all; ONE key for a conversation — only
+    # the lower peer id mints (`Rooms::start_dm`): the higher asks it for the
+    # conversation and is ready only when the invite comes, an invite from the
+    # lower is adopted only when the key differs, and when a frame does not
+    # open the lower sends its invite again while the higher asks for it; a
     # direct frame is bounded (DM_FRAME_MAX_B64), and so is the mailbox drain
     # (items, their size, that they are addressed to this node, the answer's
     # size); the room-sealed latch is taken from the host asked only;

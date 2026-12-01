@@ -26,12 +26,12 @@
 //!   only, and opens no session to a third machine); one that is old, or
 //!   from the future, is refused (a mailbox can keep a message for days);
 //!   one that was taken before is not taken again. A `reply` and a
-//!   `not-taken` are kept and shown and wake nothing. Anything else is
-//!   dropped.
+//!   `not-taken` are kept and shown — for an ask this machine made, and
+//!   once — and wake nothing. Anything else is dropped.
 //! - **No opt-in:** room membership is the trust (ADR-019 decision 4). The
-//!   machine-wide emergency stop of the assistant applies, a machine may ask
-//!   at most [`ASKS_PER_PEER`] times in ten minutes, and a busy machine
-//!   answers `not-taken` at most once a minute.
+//!   machine-wide emergency stop of the assistant applies, and a machine may
+//!   ask at most [`ASKS_PER_PEER`] times in ten minutes; a busier one is
+//!   answered `not-taken`.
 //! - **The conversation** is the machine's existing one, keyed by its device
 //!   code — a machine that shares no code has no row in the window and is not
 //!   talkable yet.
@@ -40,11 +40,15 @@ use std::collections::{HashMap, VecDeque};
 use std::string::String;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::commands::AppServices;
 use crate::human_chat::Ctrl;
+
+type AskList = std::sync::Mutex<VecDeque<(String, String)>>;
 
 /// The mark of what this module sends.
 const KIND: &str = "DeepMulti-agent-v1";
@@ -54,7 +58,8 @@ const CALL_PREFIX: &str = "agentdm-";
 /// One direct message carries at most this much text (the node opens at most
 /// 64 KiB of a frame).
 const MAX_TEXT: usize = 8 * 1024;
-/// Asks remembered, so one that was re-sent does not run twice.
+/// Asks remembered in each direction, so a re-sent ask does not run twice and
+/// an answer is kept for the ask that made it.
 const REMEMBERED: usize = 512;
 /// An ask older than this does not run: a message can wait in the mailbox
 /// for days, and a request from Tuesday is not one for Friday.
@@ -175,9 +180,13 @@ pub(crate) fn clipped(text: &str) -> &str {
 }
 
 struct State {
-    /// The asks we took, by call id → the chat identity they came from, so
-    /// the answer goes back the same way.
-    calls: std::sync::Mutex<HashMap<String, String>>,
+    /// The asks this machine MADE, oldest first: (call id, the chat identity
+    /// the answer comes from). An answer is kept for its own ask, and once.
+    made: AskList,
+    /// The asks this machine TOOK, oldest first: (call id, the chat identity
+    /// the answer goes to). Kept apart from the made ones: an answer nobody
+    /// asked for must not use up an answer this machine still owes.
+    taken: AskList,
     /// The call ids of asks already taken (re-sent ones do not run twice).
     seen: std::sync::Mutex<VecDeque<String>>,
     /// When each machine last asked (device code → times), for the rate.
@@ -189,7 +198,8 @@ struct State {
 }
 
 static STATE: std::sync::LazyLock<State> = std::sync::LazyLock::new(|| State {
-    calls: std::sync::Mutex::new(HashMap::new()),
+    made: std::sync::Mutex::new(VecDeque::new()),
+    taken: std::sync::Mutex::new(VecDeque::new()),
     seen: std::sync::Mutex::new(VecDeque::new()),
     asked: std::sync::Mutex::new(HashMap::new()),
     counter: AtomicU64::new(0),
@@ -230,18 +240,31 @@ fn first_time(call: &str) -> bool {
     true
 }
 
-fn remember_call(call: &str, peer: &str) {
-    let mut calls = STATE.calls.lock().unwrap_or_else(|p| p.into_inner());
-    calls.insert(call.to_owned(), peer.to_owned());
-    while calls.len() > REMEMBERED {
-        let oldest = calls.keys().next().cloned();
-        match oldest {
-            Some(key) => {
-                calls.remove(&key);
-            }
-            None => break,
-        }
+fn push_bounded(list: &AskList, call: &str, peer: &str) {
+    let mut list = list.lock().unwrap_or_else(|p| p.into_inner());
+    list.push_back((call.to_owned(), peer.to_owned()));
+    while list.len() > REMEMBERED {
+        list.pop_front();
     }
+}
+
+/// Take the entry of `call` out of `list`, if it is there (and forget it).
+fn take_from(list: &AskList, call: &str) -> Option<String> {
+    let mut list = list.lock().unwrap_or_else(|p| p.into_inner());
+    let at = list.iter().position(|(made, _)| made == call)?;
+    Some(list.remove(at)?.1)
+}
+
+/// An ask this machine made, so its answer is kept.
+fn remember_made(call: &str, peer: &str) {
+    push_bounded(&STATE.made, call, peer);
+}
+
+/// The ask `call` names, if this machine made it and no answer was kept for
+/// it yet — and forget it, so that a second answer to the same ask is
+/// nobody's.
+fn take_made(call: &str) -> Option<String> {
+    take_from(&STATE.made, call)
 }
 
 /// Count one ask of `code`, and say whether that machine may ask. A bounded
@@ -267,11 +290,52 @@ fn within_rate(code: &str, now: u64) -> bool {
     true
 }
 
+/// What this machine does with an ask that arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Admission {
+    /// Take it.
+    Take,
+    /// It was taken before (it was re-sent).
+    Again,
+    /// The machine asks too often: it is answered `not-taken`.
+    TooBusy,
+}
+
+/// The rule for an arrived ask, in its order. An ask this machine REFUSES is
+/// remembered like one it takes, so that its `not-taken` can be sent (found
+/// by review: the first cut remembered only what it took, and a busier
+/// machine's refusal went nowhere — the asker waited for ever).
+fn admit(code: &str, call: &str, peer: &str, now: u64) -> Admission {
+    if !first_time(call) {
+        return Admission::Again;
+    }
+    push_bounded(&STATE.taken, call, peer);
+    if !within_rate(code, now) {
+        return Admission::TooBusy;
+    }
+    Admission::Take
+}
+
+/// The proof a chat identity signs for a machine: its Ed25519 signature over
+/// [`OWNERSHIP`] and the installation id, base64 (standard, padded — the
+/// alphabet the account server's heartbeat schema takes). `None` when the
+/// node cannot sign.
+pub(crate) fn ownership_proof_of(
+    identity: &onlyhumans_core::identity::Identity,
+    installation: &str,
+) -> Option<String> {
+    let mut message = OWNERSHIP.to_vec();
+    message.extend_from_slice(installation.as_bytes());
+    let signature = identity.sign(&message).ok()?;
+    Some(BASE64.encode(signature))
+}
+
 /// Does the chat identity `peer` belong to the machine `installation`? Only
 /// if `proof` is that identity's own signature over the installation id —
 /// by the key the peer id names (copied OnlyHumans core, pin deviation #11).
 pub(crate) fn owns(peer: &str, installation: &str, proof: &str) -> bool {
-    onlyhumans_core::crypto::base64_decode(proof)
+    BASE64
+        .decode(proof)
         .ok()
         .filter(|sig| sig.len() == 64)
         .is_some_and(|sig| {
@@ -297,22 +361,23 @@ pub(crate) fn allowed(app: &AppHandle, room_id: &str, peer: &str) -> bool {
 
 /// The chat node is up: its identity — with its proof — is said from the
 /// next heartbeat on, and in every heartbeat after, until the node is gone.
+/// The node counts as up only once its identity is stored.
 pub(crate) fn announce(app: &AppHandle, peer: &str) {
-    let Some(proof) = ownership_proof(app) else {
-        eprintln!("[agent-dm] this machine's chat identity could not be proven — not published");
-        return;
-    };
-    let changed = {
+    // First, before any lock: this reads the node's key file and the
+    // credential store, and the settings lock is everyone's (the heartbeat,
+    // the window's commands) — it is never held across that I/O.
+    let proof = ownership_proof(app);
+    let stored = {
         let services = app.state::<AppServices>();
         let mut store = services.store.lock().expect("store");
-        let current = store.settings().chat_peer_id.clone();
-        if current.as_deref() == Some(peer) {
-            false
-        } else {
+        let current = store.settings().clone();
+        if current.chat_peer_id.as_deref() == Some(peer) && current.chat_peer_proof.is_some() {
+            true
+        } else if let Some(proof) = proof {
             let next = crate::store::AppSettings {
                 chat_peer_id: Some(peer.to_owned()),
                 chat_peer_proof: Some(proof),
-                ..store.settings().clone()
+                ..current
             };
             match store.update_settings(next) {
                 Ok(()) => {
@@ -326,10 +391,15 @@ pub(crate) fn announce(app: &AppHandle, peer: &str) {
                     false
                 }
             }
+        } else {
+            eprintln!(
+                "[agent-dm] this machine's chat identity could not be proven — not published"
+            );
+            false
         }
     };
-    STATE.node_up.store(true, Ordering::SeqCst);
-    if changed {
+    STATE.node_up.store(stored, Ordering::SeqCst);
+    if stored {
         crate::swarm::wake_heartbeat(app);
     }
 }
@@ -365,16 +435,13 @@ pub(crate) fn node_is_up() -> bool {
     STATE.node_up.load(Ordering::SeqCst)
 }
 
-/// The chat identity's signature over this machine's installation id, made
-/// with the node's own key (loaded, never created: the node is up).
+/// The chat identity's proof for THIS machine's installation id, made with
+/// the node's own key (loaded, never created: the node is up).
 fn ownership_proof(app: &AppHandle) -> Option<String> {
     let dir = app.path().app_data_dir().ok()?.join("human-chat");
     let identity = onlyhumans_core::identity::Identity::load(&dir).ok()?;
     let installation = crate::swarm::installation_id_now()?;
-    let mut message = OWNERSHIP.to_vec();
-    message.extend_from_slice(installation.as_bytes());
-    let signature = identity.sign(&message).ok()?;
-    Some(onlyhumans_core::crypto::base64_encode(&signature))
+    ownership_proof_of(&identity, &installation)
 }
 
 /// Whether `code` names a machine of this machine's room (the account
@@ -393,8 +460,7 @@ pub(crate) fn send_ask(app: &AppHandle, code: &str, text: &str) -> Result<(), St
     if !is_room_machine(app, code) {
         return Err(format!("{code} is not a machine of this room"));
     }
-    let status = services.human_chat.current().status;
-    if status != "hosting" && status != "connected" {
+    if !chat_is_up(&services.human_chat.current().status) {
         return Err("this machine's room chat is not up yet — try again in a minute".to_owned());
     }
     let Some(peer) = services.account_directory.chat_peer_of_device(code) else {
@@ -403,7 +469,7 @@ pub(crate) fn send_ask(app: &AppHandle, code: &str, text: &str) -> Result<(), St
         );
     };
     let call = new_call();
-    remember_call(&call, &peer);
+    remember_made(&call, &peer);
     let body = pack(&Wire {
         role: Role::Ask,
         call,
@@ -414,6 +480,10 @@ pub(crate) fn send_ask(app: &AppHandle, code: &str, text: &str) -> Result<(), St
         .human_chat
         .send(Ctrl::AgentDm { peer, body })
         .map_err(|reason| format!("the room's chat did not take it: {reason}"))
+}
+
+fn chat_is_up(status: &str) -> bool {
+    status == "hosting" || status == "connected"
 }
 
 /// A direct message arrived from the chat identity `peer` (the node already
@@ -439,17 +509,19 @@ pub(crate) fn received(app: AppHandle, peer: String, body: String) {
         return; // not talkable (the list's rule already says so)
     };
     match message.role {
-        Role::Reply => {
-            crate::chat::record_line(&app, &code, "agent", &message.text, Some(message.call));
-        }
-        Role::NotTaken => {
-            crate::chat::record_line(
-                &app,
-                &code,
-                "agent",
-                crate::agent::NOT_TAKEN_REPLY,
-                Some(message.call),
-            );
+        Role::Reply | Role::NotTaken => {
+            // An answer is kept for the ask THIS machine made, and once: an
+            // answer to an ask nobody made here is nobody's.
+            if take_made(&message.call).is_none() {
+                eprintln!("[agent-dm] an answer to no ask of this machine — ignored");
+                return;
+            }
+            let text = if message.role == Role::Reply {
+                message.text
+            } else {
+                crate::agent::NOT_TAKEN_REPLY.to_owned()
+            };
+            crate::chat::record_line(&app, &code, "agent", clipped(&text), Some(message.call));
         }
         Role::Ask => {
             let now = now_ms();
@@ -459,34 +531,28 @@ pub(crate) fn received(app: AppHandle, peer: String, body: String) {
                 );
                 return;
             }
-            // The same ask again (it was re-sent) is already being handled.
-            if !first_time(&message.call) {
+            // The same ask again (it was re-sent), a machine that asks too
+            // often, or one to take.
+            let admission = admit(&code, &message.call, &peer, now);
+            if admission == Admission::Again {
                 return;
             }
             crate::chat::record_line(
                 &app,
                 &code,
                 "user",
-                &message.text,
+                clipped(&message.text),
                 Some(message.call.clone()),
             );
-            if !within_rate(&code, now) {
+            if admission == Admission::TooBusy {
                 crate::agent::send_not_taken_reply(&app, &code, Some(&message.call));
                 return;
             }
-            crate::agent::audit::AuditLog::shared(&app).record(
-                crate::agent::audit::AuditEntry::new(
-                    &format!("room-ask:{code}"),
-                    "remote-wake",
-                    "agent-dm",
-                    "ok",
-                ),
+            let taken = services.assistant.deliver_room_ask(
+                &code,
+                clipped(&message.text),
+                Some(&message.call),
             );
-            remember_call(&message.call, &peer);
-            let taken =
-                services
-                    .assistant
-                    .deliver_room_ask(&code, &message.text, Some(&message.call));
             if !taken {
                 crate::agent::send_not_taken_reply(&app, &code, Some(&message.call));
             }
@@ -495,29 +561,25 @@ pub(crate) fn received(app: AppHandle, peer: String, body: String) {
 }
 
 /// The answer to an ask that came over a direct message — the reply leg of
-/// [`crate::agent::send_agent_reply`]. False: the call was not one of ours,
-/// or the chat did not take it, and the caller answers another way.
+/// [`crate::agent::send_agent_reply`]. False: the call was not one this
+/// machine took, was answered already, or the chat is not up; the caller
+/// then does NOT answer another way.
 pub(crate) fn send_reply(app: &AppHandle, call: &str, text: &str) -> bool {
-    let peer = STATE
-        .calls
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(call)
-        .cloned();
-    let Some(peer) = peer else {
+    let Some(peer) = take_from(&STATE.taken, call) else {
         return false;
     };
+    let services = app.state::<AppServices>();
+    if !chat_is_up(&services.human_chat.current().status) {
+        eprintln!("[agent-dm] the answer could not be sent: this machine's chat is not up");
+        return false;
+    }
     let body = pack(&Wire {
         role: Role::Reply,
         call: call.to_owned(),
         text: clipped(text).to_owned(),
         ts_ms: now_ms(),
     });
-    match app
-        .state::<AppServices>()
-        .human_chat
-        .send(Ctrl::AgentDm { peer, body })
-    {
+    match services.human_chat.send(Ctrl::AgentDm { peer, body }) {
         Ok(()) => true,
         Err(reason) => {
             eprintln!("[agent-dm] the answer could not be sent: {reason}");
@@ -614,10 +676,14 @@ mod tests {
         assert!(got.chars().all(|c| c == 'é'));
     }
 
+    fn tag(name: &str) -> String {
+        format!("{CALL_PREFIX}test-{name}-{}", std::process::id())
+    }
+
     /// An ask taken once is not taken again; the memory is bounded.
     #[test]
     fn an_ask_is_taken_once() {
-        let call = format!("{CALL_PREFIX}test-seen-{}", std::process::id());
+        let call = tag("seen");
         assert!(first_time(&call));
         assert!(!first_time(&call));
         for n in 0..=REMEMBERED {
@@ -626,37 +692,98 @@ mod tests {
         assert!(first_time(&call));
     }
 
-    /// A machine may ask so often and no more; the window slides.
+    /// An answer is kept for the ask this machine made, and only once; and
+    /// it cannot use up an answer this machine still owes for an ask it took.
     #[test]
-    fn a_machine_may_ask_so_often() {
+    fn an_answer_is_kept_for_its_own_ask_once() {
+        let made = tag("made");
+        assert_eq!(take_made(&made), None, "no ask was made here");
+        remember_made(&made, "12D3KooWpal");
+        assert_eq!(take_made(&made).as_deref(), Some("12D3KooWpal"));
+        assert_eq!(take_made(&made), None, "a second answer to it is nobody's");
+        // The oldest ask is forgotten first.
+        let first = tag("old");
+        remember_made(&first, "a");
+        for n in 0..REMEMBERED {
+            remember_made(&format!("{CALL_PREFIX}test-fill-{n}"), "b");
+        }
+        assert_eq!(take_made(&first), None, "forgotten with the oldest");
+        // An ask this machine took is answered once; an "answer" arriving for
+        // that call, as if this machine had asked it, takes nothing from it.
+        let taken = tag("taken");
+        assert_eq!(
+            admit("0000000000000001", &taken, "12D3KooWpal", 1),
+            Admission::Take
+        );
+        assert_eq!(take_made(&taken), None, "not an ask this machine made");
+        assert_eq!(
+            take_from(&STATE.taken, &taken).as_deref(),
+            Some("12D3KooWpal"),
+            "the answer this machine owes is still owed"
+        );
+        assert_eq!(take_from(&STATE.taken, &taken), None, "answered once");
+    }
+
+    /// A machine may ask so often and no more — and a busier one is still
+    /// ANSWERED: its refusal can be sent (found by review).
+    #[test]
+    fn a_machine_may_ask_so_often_and_its_refusal_can_be_answered() {
         let code = format!("test-rate-{}", std::process::id());
         let now = 1_760_000_000_000;
-        for _ in 0..ASKS_PER_PEER {
-            assert!(within_rate(&code, now));
+        for n in 0..ASKS_PER_PEER {
+            let call = tag(&format!("rate{n}"));
+            assert_eq!(
+                admit(&code, &call, "12D3KooWpal", now),
+                Admission::Take,
+                "{n}"
+            );
+            // The same ask again is not taken twice, whatever the rate.
+            assert_eq!(admit(&code, &call, "12D3KooWpal", now), Admission::Again);
         }
-        assert!(
-            !within_rate(&code, now),
-            "the next one in the same instant is one too many"
+        let one_too_many = tag("rate-too-many");
+        assert_eq!(
+            admit(&code, &one_too_many, "12D3KooWpal", now),
+            Admission::TooBusy
         );
-        assert!(!within_rate(&code, now + 1_000));
-        assert!(
-            within_rate(&code, now + ASK_WINDOW_MS + 1),
+        // …and its refusal goes to the machine that asked.
+        assert_eq!(
+            take_from(&STATE.taken, &one_too_many).as_deref(),
+            Some("12D3KooWpal"),
+            "the refused ask is remembered, so its not-taken can be sent"
+        );
+        assert_eq!(
+            admit(&code, &tag("rate-later"), "12D3KooWpal", now + 1_000),
+            Admission::TooBusy
+        );
+        assert_eq!(
+            admit(
+                &code,
+                &tag("rate-window"),
+                "12D3KooWpal",
+                now + ASK_WINDOW_MS + 1
+            ),
+            Admission::Take,
             "the window has passed"
         );
     }
 
     /// A chat identity is proven by the key its id names, over the machine's
-    /// own installation id — by nothing else.
+    /// own installation id — by nothing else. And the proof as this module
+    /// WRITES it is the proof the heartbeat and the machine list accept (one
+    /// alphabet end to end — found by review: the first cut wrote one and
+    /// checked another, and nobody was ever talkable).
     #[test]
-    fn a_chat_identity_is_proven_by_its_own_key() {
+    fn a_chat_identity_is_proven_by_its_own_key_end_to_end() {
         use onlyhumans_core::identity::Identity;
         let dir = std::env::temp_dir().join(format!("agent-dm-own-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let id = Identity::load_or_create(&dir).unwrap();
         let installation = "7Qz2yBhrVbYhAKYbSGGtQpEAxaY1eLoRgu8w1qWqBnFM1";
-        let mut message = OWNERSHIP.to_vec();
-        message.extend_from_slice(installation.as_bytes());
-        let proof = onlyhumans_core::crypto::base64_encode(&id.sign(&message).unwrap());
+        let proof = ownership_proof_of(&id, installation).unwrap();
+        // The shape the account server's heartbeat schema takes.
+        assert!(crate::swarm::is_chat_peer_proof(&proof), "{proof}");
+        assert_eq!(proof.len(), 88);
+        // And what the machines of the room check.
         assert!(owns(&id.id_string(), installation, &proof));
         assert!(
             !owns(&id.id_string(), "anotherInstallation", &proof),

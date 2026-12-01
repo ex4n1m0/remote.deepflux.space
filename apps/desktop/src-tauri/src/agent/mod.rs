@@ -1006,9 +1006,12 @@ fn send_agent_reply(
     // same way — and by nothing else.
     if let Some(id) = fleet_call_id
         && crate::agent_dm::is_dm_call(id)
-        && crate::agent_dm::send_reply(app, id, text)
     {
-        return Ok(());
+        return if crate::agent_dm::send_reply(app, id, text) {
+            Ok(())
+        } else {
+            Err("the answer to a direct message could not be sent that way".to_owned())
+        };
     }
     // An answer to a fleet instruction is marked as a reply: no assistant
     // is ever woken by it — not even where the call is not pending (an
@@ -1687,6 +1690,28 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// ADR-019 step 3: an ask from this room is its OWN origin — never the
+    /// human's, whose turn has every power (the FIX 1 mapping, pinned).
+    #[test]
+    fn a_room_ask_is_never_a_local_turn() {
+        assert_eq!(
+            turn_origin(&AssistantInput::RoomAsk {
+                peer: "abcdef0123456789".into(),
+                body: "open the settings".into(),
+                call: "agentdm-1-0".into(),
+            }),
+            tools::TurnOrigin::RoomAsk
+        );
+        assert_ne!(
+            turn_origin(&AssistantInput::RoomAsk {
+                peer: "abcdef0123456789".into(),
+                body: "open the settings".into(),
+                call: "agentdm-1-0".into(),
+            }),
+            tools::TurnOrigin::Local
+        );
     }
 
     #[test]

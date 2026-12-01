@@ -1148,14 +1148,25 @@ async fn handle_command(
                 });
                 return;
             };
-            let (hex, invite) = rooms.open_dm(pid);
-            let _ = event_tx.send(NodeEvent::RoomReady {
-                room: hex.clone(),
-                peer: pid.to_string(),
-                we_are_host: true,
-                epoch: 1,
-            });
-            enqueue(outbox, pid, invite);
+            // Pin deviation #11: only the lower peer id mints. When this
+            // node is the higher and holds nothing, it asks the party for the
+            // conversation and NOTHING is ready here until the invite comes
+            // (no RoomReady now): what waits for it is not sent under a key
+            // the other side has dropped.
+            let (hex, envelope, ready) = rooms.start_dm(pid);
+            if ready {
+                let _ = event_tx.send(NodeEvent::RoomReady {
+                    room: hex.clone(),
+                    peer: pid.to_string(),
+                    we_are_host: true,
+                    epoch: 1,
+                });
+            } else {
+                let _ = event_tx.send(NodeEvent::Log {
+                    message: format!("dm: asked the party for the conversation ({hex})"),
+                });
+            }
+            enqueue(outbox, pid, envelope);
             flush_or_redial(swarm, hub, identity, cfg, event_tx, outbox, inflight, pid).await;
         }
         Command::ClearHistory => {

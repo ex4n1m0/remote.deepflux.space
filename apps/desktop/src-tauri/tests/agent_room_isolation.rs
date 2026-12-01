@@ -178,6 +178,10 @@ fn the_agent_layer_only_answers_a_direct_ask() {
                 "agent_dm::send_ask",
                 "agent_dm::unpack",
                 "agent_dm::announce",
+                "agent_dm::received",
+                "agent_dm::gate",
+                "agent_dm::allowed",
+                "agent_dm::node_gone",
             ] {
                 if line.contains(token) {
                     violations.push(format!("{}:{}: {token}", path.display(), lineno + 1));

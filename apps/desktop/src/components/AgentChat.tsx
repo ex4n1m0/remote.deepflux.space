@@ -44,7 +44,8 @@ export function AgentChat({
       // Not sent (its chat has not joined the room yet, this room's chat
       // is down…): said here, and the text comes back.
       setError(err instanceof Error ? err.message : String(err));
-      setDraft(text);
+      // Only if nothing newer was typed meanwhile.
+      setDraft((current) => current || text);
     }
   };
 

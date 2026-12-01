@@ -19,15 +19,17 @@ export type MachineTalk =
   | { kind: "conversation" };
 
 export function machineTalk(input: {
-  /** A row of the account's room-scoped machine list (not a pairing). */
-  fromDirectory: boolean | undefined;
+  /** The machine is in this machine's room — the account's room-scoped
+   * list — paired or not. (Paired rows used to pass as "not of the room"
+   * and lost the box: found by review.) */
+  inRoom: boolean | undefined;
   /** A live screen session with that machine, either side. */
   sessionLive: boolean;
   /** This machine's room chat is up (hosting or connected). */
   roomChatUp: boolean;
 }): MachineTalk {
   if (input.sessionLive) return { kind: "agent", over: "session" };
-  if (!input.fromDirectory) return { kind: "conversation" };
+  if (!input.inRoom) return { kind: "conversation" };
   if (input.roomChatUp) return { kind: "agent", over: "room" };
   return { kind: "waiting" };
 }

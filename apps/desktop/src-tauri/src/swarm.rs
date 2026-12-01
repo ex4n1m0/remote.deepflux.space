@@ -1214,7 +1214,7 @@ fn is_chat_peer_id(value: &str) -> bool {
 }
 
 /// Its proof: an Ed25519 signature as base64 — 88 characters ending in `==`.
-fn is_chat_peer_proof(value: &str) -> bool {
+pub(crate) fn is_chat_peer_proof(value: &str) -> bool {
     value.len() == 88
         && value.ends_with("==")
         && value

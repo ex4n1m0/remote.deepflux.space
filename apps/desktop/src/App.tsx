@@ -269,7 +269,7 @@ export default function App() {
     (humanRooms.state.status === "hosting" || humanRooms.state.status === "connected");
   const talk = selected
     ? machineTalk({
-        fromDirectory: selected.fromDirectory,
+        inRoom: selected.inRoom,
         sessionLive: sessionWithSelected,
         roomChatUp,
       })
@@ -495,9 +495,9 @@ export default function App() {
                     Control
                   </button>
                 )}
-                {/* A machine of this room needs no session for its assistant
-                  * — its box is on the page (ADR-019 step 3). */}
-                {!selected.fromDirectory ? (
+                {/* A machine of this room (paired or not) needs no session for
+                  * its assistant — its box is on the page (ADR-019 step 3). */}
+                {!selected.inRoom ? (
                   <button
                     type="button"
                     className="machine-agent"

@@ -681,9 +681,11 @@ fn is_remote(origin: TurnOrigin) -> bool {
 
 /// What an ask from this room may not do on top of [`REMOTE_FORBIDDEN_TOOLS`]:
 /// `connect` would open a session to a third machine on this machine's
-/// pairings, `settings_set` would repoint its signaling service or change
-/// its assistant (both found by the security review of step 3).
-pub const ROOM_ASK_FORBIDDEN_TOOLS: &[&str] = &["connect", "settings_set"];
+/// pairings; `settings_set` would repoint its signaling service or change
+/// its assistant; `settings_get` shows this machine's whole settings — the
+/// room word and the device token among them (all three found by the reviews
+/// of step 3: a room ask reaches them with no opt-in at all).
+pub const ROOM_ASK_FORBIDDEN_TOOLS: &[&str] = &["connect", "settings_set", "settings_get"];
 
 /// Tools a Remote-origin turn may never execute: `fleet_run` is the
 /// amplification vector (one remote instruction fans out to every paired
@@ -4193,6 +4195,7 @@ mod tests {
         // The session's ask keeps connect and settings_set (as before this).
         assert!(remote.contains(&"connect".to_owned()));
         assert!(remote.contains(&"settings_set".to_owned()));
+        assert!(remote.contains(&"settings_get".to_owned()));
         assert!(remote_origin_refusal(TurnOrigin::Remote, "connect").is_none());
         // A local turn loses nothing.
         let local = names(TurnOrigin::Local);

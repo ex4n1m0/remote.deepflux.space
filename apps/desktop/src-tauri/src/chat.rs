@@ -1220,8 +1220,26 @@ pub fn record_line(
     fleet_call_id: Option<String>,
 ) -> ChatLine {
     let now = now_ms();
+    // Two lines of one millisecond must not share an id (the window keeps
+    // lines by id): never less than the last id plus one.
+    static LAST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = {
+        let mut last = LAST_ID.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let next = last.max(now) + 1;
+            match LAST_ID.compare_exchange_weak(
+                last,
+                next,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => break next,
+                Err(seen) => last = seen,
+            }
+        }
+    };
     let line = ChatLine {
-        id: now,
+        id,
         ts_ms: now,
         sender: format!("peer-{sender}"),
         body: body.to_owned(),

@@ -187,8 +187,8 @@ const laptop: AccountMachine = {
 };
 
 describe("machineTalk — what a machine's page carries", () => {
-  const of = (fromDirectory: boolean | undefined, sessionLive: boolean, roomChatUp: boolean) =>
-    machineTalk({ fromDirectory, sessionLive, roomChatUp });
+  const of = (inRoom: boolean | undefined, sessionLive: boolean, roomChatUp: boolean) =>
+    machineTalk({ inRoom, sessionLive, roomChatUp });
 
   it("a machine of this room: the agent box over the room's chat, with no session", () => {
     expect(of(true, false, true)).toEqual({ kind: "agent", over: "room" });
@@ -202,6 +202,10 @@ describe("machineTalk — what a machine's page carries", () => {
   it("a machine of this room while this machine's room chat is not up: one line, and no human conversation", () => {
     expect(of(true, false, false)).toEqual({ kind: "waiting" });
     expect(TALK_WAITING).toBe("answers once this room's chat is up.");
+  });
+
+  it("a machine of this room that is PAIRED too (the usual case after one Control) is a machine of this room", () => {
+    expect(of(true, false, true)).toEqual({ kind: "agent", over: "room" });
   });
 
   it("any other machine: the human conversation, and the agent box only in a session", () => {
@@ -286,6 +290,22 @@ describe("a machine's page in the app (ADR-019 step 3)", () => {
     // People in a room talk in the room: no pairing-based conversation here.
     expect(humanBox()).toBeNull();
     expect(waitingLine()).toBeNull();
+  });
+
+  it("a machine of this room that is paired too (after one Control) has the box with no session", async () => {
+    vi.mocked(api.pairingsList).mockResolvedValue([
+      { code: "11275e319b21a48c", created_ms: 1, pending_ack: false, role: "controller", name: "LAPTOP" },
+    ]);
+    try {
+      await roomApp();
+      expect(agentBox()).toBeTruthy();
+      expect(humanBox()).toBeNull();
+      const actions = document.querySelector(".machine-actions") as HTMLElement;
+      expect(within(actions).queryByRole("button", { name: "Agent" })).toBeNull();
+      expect(within(actions).getByRole("button", { name: "Control" })).toBeTruthy();
+    } finally {
+      vi.mocked(api.pairingsList).mockResolvedValue([]);
+    }
   });
 
   it("typing in that box reaches chat_send with the agent flag — the direct message", async () => {

@@ -577,6 +577,29 @@ impl Rooms {
         )
     }
 
+    /// Pin deviation #11: start (or resume) the direct conversation with
+    /// `peer` for a message this node is about to send. Only the LOWER peer
+    /// id mints the conversation's key. When this node holds the
+    /// conversation, or is the lower id, its invite goes out and the
+    /// conversation is ready (the third value is `true`). When this node is
+    /// the higher id and holds nothing, it ASKS the lower for the
+    /// conversation instead — an `unknown-room` envelope, and `false`:
+    /// nothing is ready here until that invite arrives, so a frame is never
+    /// sent under a key the other side has dropped. (The first cut let both
+    /// mint and settled it afterwards; by then the higher's first frame,
+    /// after a restart, was lost — found by review.)
+    pub fn start_dm(&mut self, peer: PeerId) -> (String, Envelope, bool) {
+        let hex = self.dm_hex(&peer.to_string());
+        if !self.dms.contains_key(&hex) && peer.to_string() < self.my_id {
+            let ask = Envelope::Error {
+                message: format!("unknown-room:{hex}"),
+            };
+            return (hex, ask, false);
+        }
+        let (hex, invite) = self.open_dm(peer);
+        (hex, invite, true)
+    }
+
     /// Build the Join envelope with a fresh GK proof.
     pub fn join_envelope(&self) -> Envelope {
         let mut gnonce = [0u8; 16];
@@ -1125,24 +1148,54 @@ impl Rooms {
                 // party. The source re-sealed the key for whoever asked by
                 // name, so any member of the room could obtain the key of
                 // two other machines' private conversation.
+                // Pin deviation #11: for the conversation of THIS node and
+                // the sender, from an identity the shell allows. Held: the
+                // key goes to the conversation's own party only (the source
+                // re-sealed it for whoever asked by name). Not held, and the
+                // sender is the LOWER peer id — the only one that mints: it
+                // asks for the conversation on first contact, so mint it
+                // here and send the invite. Otherwise nothing.
                 if let Some(hex) = message.strip_prefix("unknown-room:")
-                    && self.dms.get(hex).is_some_and(|dm| dm.peer == from)
+                    && hex == self.dm_hex(&from.to_string())
+                    && self.dm_allowed(&from)
                 {
-                    let dm = &self.dms[hex];
-                    let ct = crypto::seal_room_key(
-                        &self.gk,
-                        &dm.crypto.room_id,
-                        1, // DM deliveries pin epoch 1
-                        &from.to_string(),
-                        dm.crypto.room_key(),
-                    );
-                    out.push(RoomEvent::Send {
-                        peer: from,
-                        envelope: Envelope::DmInvite {
-                            room_id_hex: hex.to_string(),
-                            key_ct_b64: crypto::base64_encode(&ct),
-                        },
-                    });
+                    let held = self
+                        .dms
+                        .get(hex)
+                        .map(|dm| (dm.peer, dm.crypto.room_id, *dm.crypto.room_key()));
+                    match held {
+                        Some((party, room_id, key)) if party == from => {
+                            let ct = crypto::seal_room_key(
+                                &self.gk,
+                                &room_id,
+                                1,
+                                &from.to_string(),
+                                &key,
+                            );
+                            out.push(RoomEvent::Send {
+                                peer: from,
+                                envelope: Envelope::DmInvite {
+                                    room_id_hex: hex.to_string(),
+                                    key_ct_b64: crypto::base64_encode(&ct),
+                                },
+                            });
+                        }
+                        Some(_) => {}
+                        None if from.to_string() >= self.my_id => {
+                            let (room_hex, invite) = self.open_dm(from);
+                            out.push(RoomEvent::Send {
+                                peer: from,
+                                envelope: invite,
+                            });
+                            out.push(RoomEvent::RoomReady {
+                                room_id_hex: room_hex,
+                                host: from,
+                                role: Role::Host,
+                                epoch: 1,
+                            });
+                        }
+                        None => {}
+                    }
                 }
                 // Our join was refused because the room rotated under a key
                 // we never held: latch it so the join retry loop stops and
@@ -1997,6 +2050,96 @@ mod dm_tests {
         mine.handle(pal, sealed);
         assert!(mine.sealed, "the host we asked can");
         let _ = me;
+    }
+
+    fn invite_of(events: Vec<RoomEvent>) -> Option<Envelope> {
+        events.into_iter().find_map(|event| match event {
+            RoomEvent::Send {
+                envelope: envelope @ Envelope::DmInvite { .. },
+                ..
+            } => Some(envelope),
+            _ => None,
+        })
+    }
+
+    /// Pin deviation #11: only the LOWER peer id mints. The higher asks for
+    /// the conversation and waits — so, after it restarted, its first frame
+    /// is not sent under a key the lower has dropped.
+    #[test]
+    fn only_the_lower_peer_id_mints_and_the_higher_asks_for_the_conversation() {
+        for the_lower_holds in [false, true] {
+            let me = PeerId::random();
+            let pal = PeerId::random();
+            let mine_is_lower = me.to_string() < pal.to_string();
+            let mut mine = Rooms::new(gk(), me.to_string(), "me".into());
+            let mut theirs = Rooms::new(gk(), pal.to_string(), "pal".into());
+            if the_lower_holds {
+                // The lower opened the conversation before; the higher holds
+                // nothing — it restarted.
+                let (lower, other) = if mine_is_lower {
+                    (&mut mine, pal)
+                } else {
+                    (&mut theirs, me)
+                };
+                let _ = lower.open_dm(other);
+            }
+            let (hex, envelope, ready) = mine.start_dm(pal);
+            assert_eq!(hex, mine.dm_hex(&pal.to_string()));
+            assert_eq!(hex, theirs.dm_hex(&me.to_string()));
+            if mine_is_lower {
+                // I am the lower: I mint, or hold what I minted — my invite
+                // goes out, and the other side takes it.
+                assert!(ready);
+                assert!(matches!(envelope, Envelope::DmInvite { .. }));
+                assert!(
+                    matches!(
+                        theirs.handle(me, envelope).as_slice(),
+                        [RoomEvent::RoomReady { .. }]
+                    ),
+                    "the lower holds: {the_lower_holds}"
+                );
+            } else {
+                // I am the higher and hold nothing: I ask the lower, and
+                // nothing is ready until its invite comes.
+                assert!(!ready, "nothing is ready until the lower's invite comes");
+                assert!(
+                    matches!(
+                        &envelope,
+                        Envelope::Error { message } if message == &format!("unknown-room:{hex}")
+                    ),
+                    "{envelope:?}"
+                );
+                // The lower mints on request (it holds nothing) or sends the
+                // key it holds: either way its invite carries its own key.
+                let invite =
+                    invite_of(theirs.handle(me, envelope)).expect("the lower sends its invite");
+                assert!(
+                    matches!(
+                        mine.handle(pal, invite).as_slice(),
+                        [RoomEvent::RoomReady { host, .. }] if *host == pal
+                    ),
+                    "the higher takes the lower's key — and is ready only now"
+                );
+            }
+            // One key on both sides — the lower's — and the first frame goes through.
+            assert_eq!(
+                mine.dm(&hex).unwrap().crypto.room_key(),
+                theirs.dm(&hex).unwrap().crypto.room_key(),
+                "one key (the lower holds: {the_lower_holds})"
+            );
+            let (_, _, ready) = mine.start_dm(pal);
+            assert!(ready);
+            let frame = mine
+                .seal_chat(&hex, b"the first frame, kept")
+                .expect("the dm");
+            assert!(
+                matches!(
+                    theirs.handle(me, Envelope::Chat { frame }).as_slice(),
+                    [RoomEvent::Message { body, .. }] if body == b"the first frame, kept"
+                ),
+                "the lower holds: {the_lower_holds}"
+            );
+        }
     }
 
     #[test]

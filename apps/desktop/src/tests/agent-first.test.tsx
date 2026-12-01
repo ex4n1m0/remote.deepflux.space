@@ -209,8 +209,8 @@ describe("MachinesRail", () => {
     onStopShare: vi.fn(),
   };
   const machines: MachineRow[] = [
-    { id: "1", name: "Mom's PC", code: "aa", online: true, active: true, trusted: true, pending: false, fromDirectory: false },
-    { id: "2", name: "Office", code: "bb", online: null, active: false, trusted: false, pending: true, fromDirectory: false },
+    { id: "1", name: "Mom's PC", code: "aa", online: true, active: true, trusted: true, pending: false, fromDirectory: false, inRoom: false },
+    { id: "2", name: "Office", code: "bb", online: null, active: false, trusted: false, pending: true, fromDirectory: false, inRoom: false },
   ];
 
   it("lists machines, marks selection, exposes one-step per-row control", () => {
@@ -414,8 +414,8 @@ describe("AssistantPanel", () => {
 
 describe("filterMachines (search)", () => {
   const rows: MachineRow[] = [
-    { id: "1", name: "Mom's PC", code: "aaaaaaaaaaaaaaaa", online: true, active: false, trusted: true, pending: false, fromDirectory: false },
-    { id: "2", name: "Lab", code: "bbbbbbbbbbbbbbbb", online: null, active: false, trusted: false, pending: true, fromDirectory: false },
+    { id: "1", name: "Mom's PC", code: "aaaaaaaaaaaaaaaa", online: true, active: false, trusted: true, pending: false, fromDirectory: false, inRoom: false },
+    { id: "2", name: "Lab", code: "bbbbbbbbbbbbbbbb", online: null, active: false, trusted: false, pending: true, fromDirectory: false, inRoom: false },
   ];
   it("matches name case-insensitively, code substrings, and clears on empty", () => {
     expect(filterMachines(rows, "mom")).toHaveLength(1);
