@@ -256,14 +256,30 @@ export interface InfoEvent {
 
 // ---- swarm enrollment (ADR-013: the tracker's device binding) ----
 
+/** The account this machine is signed into (ADR-019) — mirrors the Rust
+ * `AccountDto`: user name + display name as the tracker reported them at
+ * sign-in. */
+export type AccountInfo = { user_name: string; display_name: string };
+
 /** Swarm membership state — mirrors the Rust `SwarmState` DTO (internally
  * tagged, snake_case). Metadata only: the pairing `deviceCode` and the
  * session bearer never cross IPC (Rust state + Credential Manager). */
 export type SwarmState =
   | { status: "not_joined" }
+  /** A sign-in (or account creation + sign-in) request is in flight. */
+  | { status: "signing_in" }
   | { status: "joining"; user_code: string; expires_at_ms: number }
   | { status: "confirm_claim"; claimed_by: string; expires_at_ms: number }
-  | { status: "joined"; installation_id: string; session_expires_at_ms: number }
+  /** This computer is in ANOTHER account; `owner` is its masked user name.
+   * Signing in again with moveOther is the user's answer. */
+  | { status: "confirm_move"; owner: string }
+  | {
+      status: "joined";
+      installation_id: string;
+      session_expires_at_ms: number;
+      /** Null only for a session made by the pairing-code flow. */
+      account: AccountInfo | null;
+    }
   | { status: "needs_rejoin"; reason: string }
   | { status: "failed"; reason: string };
 
@@ -280,20 +296,34 @@ export interface HumanMember {
 
 /** Human-chat room state — mirrors the Rust `human_chat::HumanRoomState`
  * (snake_case). Metadata only: the room WORD never crosses IPC (it lives in
- * Rust state + settings); `room` is the derived room id hex. */
+ * Rust state + settings); `room` is the room id hex the chat node reports
+ * once it is ready, `room_id` the one derived from the saved word. */
 export interface HumanRoomState {
   joined: boolean;
   room: string | null;
   epoch: number;
   we_are_host: boolean;
   /** idle | connecting | searching | joining | founding | hosting |
-   * connected | sealed | failed. */
+   * connected | sealed | failed | unavailable. `failed`: the node could
+   * not start on this machine. `unavailable` (ADR-019): the account server
+   * has no chat hub — said at once, no node started, looked at again later.
+   * `deferred` (ADR-019): the account server left this room move for
+   * later (ten an hour); the chat starts by itself once it is taken. */
   status: string;
   peers: HumanMember[];
   my_peer: string | null;
   presence_linked: boolean;
   online: number;
   error: string | null;
+  /** ADR-019: a room word is saved on this machine (the word itself never
+   * crosses IPC). The gate signal: the window opens only once it is true. */
+  room_set: boolean;
+  /** ADR-019: the id of the saved word's room in this account (32 hex
+   * chars) — the word stretched with the account's key. Known once the
+   * word is saved and this machine is signed in (one slow derivation),
+   * before the chat node is up, and where the server has no chat hub.
+   * Null while no word is saved. */
+  room_id: string | null;
 }
 
 /** One decrypted room message — the `human-chat://message` payload. */

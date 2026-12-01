@@ -1239,36 +1239,70 @@ button.link {
   color: var(--muted);
 }
 
-/* ADR-013 swarm enrollment. */
+/* ── Account sign-in gate (ADR-019; the pairing-code join modal is gone) ── */
 
-/* The join modal's big pairing code — read across devices, so it is the
- * loudest thing on the card. */
-.join-code {
-  font-family: Consolas, "Cascadia Mono", monospace;
-  font-size: 34px;
-  letter-spacing: 0.3em;
-  color: var(--text);
-  background: var(--panel-2);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 12px 14px 12px 22px;
-  user-select: all;
-}
-
-.swarm-code-row {
+/* The card is the whole window until the sign-in succeeds. */
+.gate {
+  min-height: 100vh;
+  display: flex;
   align-items: center;
+  justify-content: center;
+  padding: 24px;
 }
 
-/* "This machine" card: the account-swarm membership chip sits beside the
- * host-status chip. */
-.rail-this .swarm-chip {
-  margin-left: 6px;
-  font-size: 11px;
-}
-
-/* The rail's join entry under the connection-code box. */
-.rail-join-swarm {
+.gate-card {
   width: 100%;
+  max-width: 380px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gate-card h1 {
+  font-size: 20px;
+  margin: 0;
+}
+
+.gate-card h2 {
+  font-size: 16px;
+  margin: 4px 0 0;
+}
+
+.gate-card form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gate-card label,
+.gate-card .form-error {
+  margin: 0;
+}
+
+/* The verb column: the primary action full width, the switch (create
+   account / sign in instead) as a text link under it. */
+.gate-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.gate-actions .link {
+  text-align: center;
+}
+
+/* The room gate's one line under its verb (ADR-019): centered like the
+   verb column; the column's gap sets the distance. */
+.gate-note {
+  margin: 0;
+  text-align: center;
 }
 
 /* ADR-013 D4/P3 human chat (humans-only E2E rooms). */
@@ -1325,6 +1359,19 @@ button.link {
   margin-top: 0;
 }
 
+/* Leave asks first: the question and its two answers share one line (the
+   machine page's "Forget" question, in the header). */
+.human-room-leave-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.human-room-leave-confirm .hint {
+  margin: 0;
+}
+
 .human-room-status {
   padding: 0 12px;
   margin: 6px 0 0;
@@ -1349,4 +1396,116 @@ button.link {
 
 .human-room-join-modal .row {
   margin: 12px 16px 16px;
+}
+
+/* ---- Simplicity pass (2026-11-27): icons, fewer words, roomier rows ----
+   Explanations moved onto the control they belong to (title tooltips);
+   what stays visible is the control and a label that says what it does. */
+
+/* Icons sit inline before their label and follow the label's color. */
+.icon {
+  flex: none;
+  vertical-align: -0.15em;
+}
+
+button > .icon,
+.starter > .icon {
+  margin-right: 6px;
+}
+
+/* Icon-only buttons keep a square, clickable shape. */
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 8px;
+}
+
+button > .icon:only-child {
+  margin-right: 0;
+}
+
+/* The rail scrolls as one column; the machine list takes the room that is
+   left and never collapses into its own small inner scroller. */
+.rail {
+  overflow-y: auto;
+}
+
+.rail-list {
+  flex: 1 0 auto;
+  min-height: 96px;
+  overflow: visible;
+}
+
+.rail-row {
+  padding: 9px 10px;
+}
+
+.rail-name {
+  font-weight: 600;
+}
+
+.rail-connect {
+  padding: 5px 7px;
+  display: inline-flex;
+  align-items: center;
+}
+
+.trusted-shield,
+.dir-tag {
+  display: inline-flex;
+  align-items: center;
+}
+
+/* The machine page's one status line: dot, word, code, copy. */
+.machine-head .machine-meta {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* A tool call reads as one short line; its result is on the tooltip. */
+.msg.tool-msg {
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+}
+
+.tool-name {
+  font-family: inherit;
+  color: var(--text);
+}
+
+.starter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.starter > .icon {
+  margin-right: 0;
+  color: var(--accent);
+}
+
+.agent-box-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* A code shown as a pill that copies itself when clicked. */
+.code-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px 2px 2px;
+}
+
+.code-chip .code {
+  background: transparent;
+  border: 0;
+  padding: 1px 4px;
+}
+
+/* An unknown presence shows as the hollow dot alone — no word for it. */
+.machine-meta .dot.unknown + .code-chip {
+  margin-left: 0;
 }

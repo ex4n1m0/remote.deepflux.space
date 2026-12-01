@@ -213,10 +213,20 @@ pub trait NodeObserver {
         _account_proof: Option<&protocol::signaling::AccountProof>,
     ) {
     }
-    /// ADR-009: `peer_name` is the display name learned from the wire for
-    /// this session's peer (controller side: the host's `accept.host_name`;
-    /// host side: `None` — the controller's name rides `connect_request`).
-    fn session_established(&mut self, _session_id: &str, _peer_name: Option<&str>) {}
+    /// A session established on `machine` — the role is a fact of the
+    /// state machine that raised it, so the embedder never has to infer
+    /// it (2026-11-28: the app offers pairing from the controller side
+    /// only). ADR-009: `peer_name` is the display name learned from the
+    /// wire for this session's peer (controller side: the host's
+    /// `accept.host_name`; host side: `None` — the controller's name
+    /// rides `connect_request`).
+    fn session_established(
+        &mut self,
+        _machine: MachineKind,
+        _session_id: &str,
+        _peer_name: Option<&str>,
+    ) {
+    }
     fn session_ended(&mut self, _cause: &DisconnectCause) {}
     /// Pipeline control (the runtime starts/stops real stage threads).
     fn start_streaming(&mut self) {}
@@ -497,14 +507,18 @@ impl Node {
             },
             observer,
         ) {
+            // Both proofs carry a timestamp the HOST checks against its own
+            // wall clock, so they are stamped with wall time — not with node
+            // time, which counts from this node's start and made every proof
+            // read as stale on a real machine until 2026-11-29.
             if let Some(secret) = pairing_secret_hex {
-                stamp_pairing_proof(&mut actions, secret, host_device_id, self.clock.now_ms());
+                stamp_pairing_proof(&mut actions, secret, host_device_id, self.clock.wall_ms());
             }
             if let Some(name) = requester_name {
                 stamp_requester_name(&mut actions, name);
             }
             if let Some(prover) = account_prover {
-                stamp_account_proof(&mut actions, prover, host_device_id, self.clock.now_ms());
+                stamp_account_proof(&mut actions, prover, host_device_id, self.clock.wall_ms());
             }
             self.apply(MachineKind::Controller, actions, observer);
         }
@@ -1139,7 +1153,7 @@ impl Node {
                         self.counters.hello_sent += 1;
                     }
                     let peer_name = self.accepted_host_name.take();
-                    observer.session_established(&session_id, peer_name.as_deref());
+                    observer.session_established(machine, &session_id, peer_name.as_deref());
                 }
                 Action::SessionEnded { cause } => observer.session_ended(&cause),
             }

@@ -18,14 +18,20 @@
  * P2 (ADR-013): the discovery source is the ACCOUNT directory — the
  * website account's machines (account-proof connect, consent once per
  * installation). The sealed circle directory is retired from the rail;
- * sealed machine-chat and pairings stay. */
+ * sealed machine-chat and pairings stay.
+ *
+ * ADR-019: the window opens on the account sign-in card and nothing else
+ * until the sign-in succeeds (`AccountGate`) — the machine joins the
+ * account by itself. The pairing-code join modal is gone. Behind that gate
+ * stands the room gate (`RoomGate`): the app opens only once a room word
+ * is saved on this machine, and it opens on the room's conversation. */
 import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { useEngine } from "./hooks/useEngine";
 import { useAssistant } from "./hooks/useAssistant";
 import { useChat } from "./hooks/useChat";
 import { useAccountDirectory } from "./hooks/useAccountDirectory";
-import { useSwarm, useSwarmJoinModal } from "./hooks/useSwarm";
+import { useSwarm } from "./hooks/useSwarm";
 import { useHumanRooms } from "./hooks/useHumanRooms";
 import {
   MachinesRail,
@@ -38,18 +44,21 @@ import { HumanRoomJoinModal } from "./components/HumanRoomJoinModal";
 import { ConsentDialog, TrustedConnectCard } from "./components/ConsentDialog";
 import { MenuBar } from "./components/MenuBar";
 import { ConfigDialog, type ConfigSection } from "./components/ConfigDialog";
-import { SwarmJoinModal } from "./components/SwarmJoinModal";
+import { AccountGate } from "./components/AccountGate";
+import { RoomGate } from "./components/RoomGate";
 import { AssistantPanel } from "./components/AssistantPanel";
 import { AgentChat } from "./components/AgentChat";
+import { machineTalk, TALK_WAITING } from "./components/machineTalk";
 import { Conversation } from "./components/Conversation";
 import { SessionCard } from "./components/ControllerPanel";
 import { DiagnosticsOverlay } from "./components/DiagnosticsOverlay";
-import { ErrorBanner } from "./components/Common";
+import { CopyButton, ErrorBanner } from "./components/Common";
+import { Icon } from "./components/Icon";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { useUpdate } from "./hooks/useUpdate";
 import { api, normalizeCode } from "./ipc";
 import { controllerView, disconnectCopy, engineErrorCopy, hostView } from "./state/mapping";
-import { swarmChipText, swarmJoinable } from "./state/swarm";
+import { roomGate, signInGate } from "./state/swarm";
 import mark from "./assets/mark.png";
 
 export default function App() {
@@ -62,26 +71,29 @@ export default function App() {
   // ADR-008 update flow: banner states + the user verbs. Declared with
   // the other hooks (never conditional); jsdom keeps state null.
   const update = useUpdate();
-  // ADR-013 swarm enrollment: membership state + join/cancel/leave. The
-  // join modal's open/close wiring lives in `useSwarmJoinModal` (closes
-  // on the join resolving, on any failed state — with or without ever
-  // entering "joining" — and on an invoke-level rejection).
+  // ADR-019: account membership state + the sign-in / sign-out verbs. The
+  // state decides what the window shows — signed out, the sign-in card
+  // replaces the app (the gate at the bottom of this component).
   const swarm = useSwarm();
-  const swarmJoin = useSwarmJoinModal(swarm);
-  const [dismissedSwarmError, setDismissedSwarmError] = useState<string | null>(null);
   // ADR-013 D4/P3 human chat: the humans-only E2E room surface (a separate
   // user surface from the machine list — no agent tool reads/posts rooms).
   const humanRooms = useHumanRooms();
-  const [humanRoomOpen, setHumanRoomOpen] = useState(false);
+  // ADR-019: the room is the main view. `humanRoomOpen` is the choice to
+  // show its conversation: it starts open, and every gate that closes the
+  // app puts it back (the reset below), so the app opens ON the room each
+  // time; Close and a rail pick turn it off until then.
+  const [humanRoomOpen, setHumanRoomOpen] = useState(true);
   const [humanJoinOpen, setHumanJoinOpen] = useState(false);
-  // A successful join opens the room's conversation and closes the modal.
-  const humanJoined = !!humanRooms.state?.joined;
-  useEffect(() => {
-    if (humanJoined && humanJoinOpen) {
-      setHumanJoinOpen(false);
-      setHumanRoomOpen(true);
-    }
-  }, [humanJoined, humanJoinOpen]);
+  // The modal's join. A successful one opens the room's conversation and
+  // closes the modal — the command's own promise says so, never "joined":
+  // the modal may stand over a room already joined ("Change room word…"
+  // moves the machine), and there it stays until the user submits or
+  // cancels. A rejected join leaves it open with its error.
+  const joinHumanRoom = async (word: string) => {
+    await humanRooms.join(word);
+    setHumanJoinOpen(false);
+    setHumanRoomOpen(true);
+  };
   // ADR-009: the trusted-host list (pairings) is the trust leg of the
   // machine list — pulled at mount, after consent decisions, and
   // whenever a pairing event lands (offer minted / acked / removed).
@@ -168,15 +180,6 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [update.state?.status]);
 
-  const openSwarmJoin = () => {
-    setConfigSection(null); // the join modal replaces the Config dialog
-    swarmJoin.openJoin();
-  };
-  const swarmError =
-    swarm.state?.status === "failed" && swarm.state.reason !== dismissedSwarmError
-      ? swarm.state.reason
-      : null;
-
   // Machine list + selection. This machine's own account row never
   // becomes a connectable contact — the pinned "This machine" card
   // already represents self. One row per machine: the merge is keyed by
@@ -254,12 +257,59 @@ export default function App() {
     ui.controllerState === "Connected" &&
     sessionCode !== null &&
     sessionCode === selected?.code;
+  // ADR-019 step 3: what the selected machine's page carries. A machine of
+  // this room answers its agent box with no screen session — a direct
+  // message over the room's chat — once this machine's room chat is up.
+  const sessionWithSelected = !!selected &&
+    ((ui.controllerState === "Connected" && sessionCode === selected.code) ||
+      (ui.hostState === "Connected" && ui.sessionPeer === selected.code));
+  const roomChatUp =
+    !!humanRooms.state?.joined &&
+    !!humanRooms.state.room &&
+    (humanRooms.state.status === "hosting" || humanRooms.state.status === "connected");
+  const talk = selected
+    ? machineTalk({
+        inRoom: selected.inRoom,
+        sessionLive: sessionWithSelected,
+        roomChatUp,
+      })
+    : null;
 
   const share = async () => {
     if (await ensureEngine()) {
       await engine.run(() => api.hostStart());
     }
   };
+
+  // ADR-019 gates: nothing can be used before the sign-in, and nothing
+  // before a room word is saved on this machine. Signed out, the sign-in
+  // card replaces the app; with no room word, the room card does; while a
+  // state is unknown under the bridge its card says "Checking…". The hooks
+  // above stay mounted, so their mirrors are current when the app opens.
+  const bridgePresent = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  const gate = signInGate(swarm.state, bridgePresent);
+  const roomGateState = roomGate(humanRooms.state, bridgePresent);
+  const appOpen = gate === "open" && roomGateState === "open";
+  // The gates replace the whole app: overlays that were open when they
+  // closed must not come back with the next sign-in — and the app opens on
+  // the room again.
+  useEffect(() => {
+    if (appOpen) return;
+    setConfigSection(null);
+    setAboutOpen(false);
+    setHumanJoinOpen(false);
+    setHumanRoomOpen(true);
+    setShowDiag(false);
+  }, [appOpen]);
+  if (gate !== "open") {
+    return <AccountGate state={swarm.state} onSignIn={swarm.signIn} onSignUp={swarm.signUp} />;
+  }
+  if (roomGateState !== "open") {
+    return <RoomGate state={humanRooms.state} onJoin={humanRooms.join} />;
+  }
+  // The room view needs a room: with no room state at all (no bridge —
+  // jsdom/tests, a plain browser) the machine page shows, as before.
+  const roomViewOpen = humanRoomOpen && humanRooms.state?.room_set === true;
 
   return (
     <div className="app agent-first">
@@ -300,18 +350,6 @@ export default function App() {
           onDismiss={() => uiDispatch({ type: "clear-error" })}
         />
       ) : null}
-      {swarmError ? (
-        <ErrorBanner
-          title="Couldn't join the swarm"
-          message={swarmError}
-          hint={null}
-          onDismiss={() =>
-            setDismissedSwarmError(
-              swarm.state?.status === "failed" ? swarm.state.reason : null,
-            )
-          }
-        />
-      ) : null}
       {ui.lastInfo ? <p className="info-line">{ui.lastInfo}</p> : null}
 
 
@@ -339,11 +377,8 @@ export default function App() {
           thisName={engine.identity?.device_name ?? null}
           hostState={ui.hostState}
           sharing={sharing}
-          swarmChip={swarmChipText(swarm.state)}
-          swarmJoinable={swarmJoinable(swarm.state)}
-          onJoinSwarm={openSwarmJoin}
           humanRoom={humanRooms.state}
-          humanRoomActive={humanRoomOpen}
+          humanRoomActive={roomViewOpen}
           onJoinHumanRoom={() => setHumanJoinOpen(true)}
           onOpenHumanRoom={() => setHumanRoomOpen(true)}
           onPick={(code) => {
@@ -389,6 +424,7 @@ export default function App() {
                 "fit"
               }
               viewerCreated={ui.viewer.created}
+              viewerFailed={ui.viewerFailed}
               agentSession={ui.viewerSuppressed}
               agentOrigin={ui.sessionAgent}
               onCancel={() => engine.run(() => api.cancelConnect())}
@@ -403,13 +439,16 @@ export default function App() {
           ) : null}
 
           {/* ADR-013 D4/P3: the humans-only E2E room conversation replaces
-           * the machine page while the user is viewing a room (the rail
-           * card's Open verb; picking a machine switches back). Consent and
-           * session cards above stay live — they are global interruptions. */}
-          {humanRoomOpen ? (
+           * the machine page while the user is viewing the room (ADR-019:
+           * open by default — the room is the main view; the rail card's
+           * Open verb brings it back). Picking a machine switches back.
+           * Consent and session cards above stay live — they are global
+           * interruptions. */}
+          {roomViewOpen ? (
             <HumanRoomConversation
               rooms={humanRooms}
               onClose={() => setHumanRoomOpen(false)}
+              onChangeRoom={() => setHumanJoinOpen(true)}
             />
           ) : (
             <>
@@ -419,17 +458,15 @@ export default function App() {
             <div className="machine-head">
               <div className="machine-title">
                 <h2>{selected.name}</h2>
-                <p className="muted">
+                <p className="muted machine-meta">
                   <span
                     className={`dot ${selected.online === true ? "on" : selected.online === false ? "off" : "unknown"}`}
                     aria-hidden="true"
-                  />{" "}
-                  {selected.online === true
-                    ? "online"
-                    : selected.online === false
-                      ? "offline"
-                      : "presence unknown"}{" "}
-                  · code <code className="code">{selected.code}</code>
+                  />
+                  {selected.online === true || selected.online === false ? (
+                    <span>{selected.online ? "online" : "offline"}</span>
+                  ) : null}
+                  <CopyButton value={selected.code} label="machine code" chip />
                 </p>
               </div>
               <div className="machine-actions">
@@ -440,6 +477,7 @@ export default function App() {
                     onClick={() => engine.run(() => api.viewerShow())}
                     title="Show the remote screen and control it — your mouse and keyboard go to it; closing the window keeps the chat session"
                   >
+                    <Icon name="monitor" />
                     Show screen
                   </button>
                 ) : (
@@ -453,22 +491,28 @@ export default function App() {
                         : "They'll be asked to allow it — once per machine"
                     }
                   >
+                    <Icon name="monitor" />
                     Control
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="machine-agent"
-                  disabled={connectedToSelected}
-                  onClick={() => void controlMachine(selected.code, true)}
-                  title={
-                    connectedToSelected
-                      ? "This machine's assistant is already reachable — its chat box is below"
-                      : "Connect chat-only: give this machine's assistant instructions without opening the screen"
-                  }
-                >
-                  Agent
-                </button>
+                {/* A machine of this room (paired or not) needs no session for
+                  * its assistant — its box is on the page (ADR-019 step 3). */}
+                {!selected.inRoom ? (
+                  <button
+                    type="button"
+                    className="machine-agent"
+                    disabled={connectedToSelected}
+                    onClick={() => void controlMachine(selected.code, true)}
+                    title={
+                      connectedToSelected
+                        ? "This machine's assistant is already reachable — its chat box is below"
+                        : "Give this machine's assistant a task — no screen"
+                    }
+                  >
+                    <Icon name="bot" />
+                    Agent
+                  </button>
+                ) : null}
                 {/* Only paired machines have a stored row to forget — a
                  * discovered row just reappears on the next refresh. */}
                 {!selected.fromDirectory ? (
@@ -481,29 +525,28 @@ export default function App() {
             </div>
           ) : (
             <div className="machine-head">
-              <h2>Your machines</h2>
-              <p className="muted">
-                One list for messaging and remote control: enter a
-                machine's connection code on the left (or ask the
-                assistant), then press Control. The other machine allows it
-                once with "Always allow" and it stays in this list.
-              </p>
+              <h2>Pick a machine</h2>
             </div>
           )}
 
-          {/* Agent box (session-gated, its own surface): the peer
-           * machine's assistant is reachable only while a live session
-           * with THIS machine exists — controller side (we connected to
-           * it, either verb) or host side (it connected to us; the
-           * session peer comes from the SessionEstablished event). Out of
-           * session the inbox carries no agent bit, so the backend would
-           * refuse anyway. */}
-          {!!selected &&
-          ((ui.controllerState === "Connected" && sessionCode === selected.code) ||
-            (ui.hostState === "Connected" && ui.sessionPeer === selected.code)) ? (
+          {/* Agent box (its own surface). With a live session with the
+           * machine — controller side or host side — it rides the
+           * session. A machine of THIS room answers it with no session
+           * too, over the room's chat (ADR-019 step 3); until this
+           * machine's room chat is up, one line says so. */}
+          {selected && talk?.kind === "agent" ? (
             <AgentChat name={selected.name} chat={chat} />
           ) : null}
-          <Conversation name={selected?.name ?? null} chat={chat} />
+          {selected && talk?.kind === "waiting" ? (
+            <p className="muted machine-meta" role="status">
+              {selected.name} {TALK_WAITING}
+            </p>
+          ) : null}
+          {/* The human conversation. A machine of this room has none here:
+           * people in a room talk in the room. */}
+          {talk?.kind === "conversation" ? (
+            <Conversation name={selected?.name ?? null} chat={chat} />
+          ) : null}
 
           {endCopy && ui.controllerState === "Disconnected" ? (
             <div className="banner banner-info" role="status">
@@ -531,24 +574,14 @@ export default function App() {
           assistant={assistant}
           onRevokedTrusted={() => void refreshMachines()}
           swarm={swarm.state}
-          onJoinSwarm={openSwarmJoin}
-          onLeaveSwarm={() => swarm.leave()}
-          onRekeySwarm={swarm.rekey}
+          onSignOut={swarm.signOut}
           onClose={() => setConfigSection(null)}
-        />
-      ) : null}
-
-      {swarmJoin.open ? (
-        <SwarmJoinModal
-          state={swarm.state}
-          onCancel={swarmJoin.cancel}
-          onClaimAnswer={swarm.claimAnswer}
         />
       ) : null}
 
       {humanJoinOpen ? (
         <HumanRoomJoinModal
-          onJoin={humanRooms.join}
+          onJoin={joinHumanRoom}
           onCancel={() => setHumanJoinOpen(false)}
         />
       ) : null}

@@ -146,3 +146,19 @@ or by hand), keyless and without the NSIS bundle, by the same
   failed-accept fallback, and the over-strong claims in the first draft of
   this record — are what the three "differs" bullets and boundary 3 above
   now state.
+
+## Addendum — the kit signs itself in and joins a room for the live test (2026-11-29)
+
+For the live test of the account sign-in and the room word (ADR-019) a kit
+with `DEEPFLUX_TEST_ACCOUNT` and `DEEPFLUX_TEST_PASSWORD` in its environment
+signs itself in at start, with `DEEPFLUX_TEST_MOVE=1` it confirms a move out
+of another account, and with `DEEPFLUX_TEST_ROOM` it joins that room word —
+because the test driver cannot type into the window's cards. With
+`DEEPFLUX_TEST_ROOM_FILE` a thread of the kit reads that file every second:
+its text is the room word the machine must be in, so writing another word
+moves a RUNNING machine (the road the window's "Change room word…" takes)
+and an empty file leaves the room. With `DEEPFLUX_TEST_DM_FILE` a thread of
+the kit reads that file every second: each new line, `<device code><TAB><text>`,
+is sent to that machine's assistant as if typed into its box (ADR-019 step
+3 — a talk with a machine's agent over the room's chat). Kit only
+(`cfg(deepflux_staging_kit)`): an ordinary build reads no such variable.

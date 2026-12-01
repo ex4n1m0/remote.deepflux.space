@@ -22,7 +22,8 @@ cleanup. **Never** frames, input, cursor payloads, clipboard, or file data.
   verifiers and ciphertext — never passwords, unwrapped DEKs, or roster
   plaintext.
 - Since ADR-005 (2026-10-24) a THIRD endpoint serves the sealed chat inbox:
-  **`PUT/GET /api/chat`** (ciphertext only).
+  **`PUT/GET /api/chat`** (ciphertext only; POST is taken for the send
+  too — released clients send it).
 - Since ADR-006 (2026-10-26) a FOURTH endpoint serves the family-circle
   machine directory: **`POST /api/directory`** (put/list/remove of sealed
   entries keyed by an unguessable `circle_id` hash; the service sees device
@@ -36,7 +37,7 @@ cleanup. **Never** frames, input, cursor payloads, clipboard, or file data.
 api/signal.ts        Vercel function (Node runtime): http.Server + WSS
 api/health.ts        Liveness probe (no store access)
 api/account.ts       Vercel function: account/roster API (POST /api/account)
-api/chat.ts          Vercel function: sealed chat inbox (PUT/GET /api/chat)
+api/chat.ts          Vercel function: sealed chat inbox (PUT/GET /api/chat; POST too)
 api/directory.ts     Vercel function: circle directory (POST /api/directory)
 lib/envelope.ts      zod mirror of the Rust envelope contract (THE TS types)
 lib/account-schema.ts zod mirror of the Rust account contract (accounts)

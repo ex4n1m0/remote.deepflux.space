@@ -1746,7 +1746,12 @@ impl NodeObserver for RigObserver {
         self.accept_due = Some(Instant::now() + Duration::from_millis(300));
     }
 
-    fn session_established(&mut self, session_id: &str, _peer_name: Option<&str>) {
+    fn session_established(
+        &mut self,
+        _machine: MachineKind,
+        session_id: &str,
+        _peer_name: Option<&str>,
+    ) {
         self.last_activity = Instant::now();
         self.session_slot.set(session_id);
         self.sessions_established.push(session_id.to_owned());

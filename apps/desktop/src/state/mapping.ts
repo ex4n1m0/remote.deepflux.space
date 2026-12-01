@@ -305,6 +305,9 @@ export function engineErrorCopy(event: {
       hint: null,
     };
   }
+  if (event.code === "viewer_failed") {
+    return { title: "This computer cannot show the remote screen", message: event.message, hint: null };
+  }
   if (isSignalingError(event)) {
     return {
       title: "DeepFlux lost its connection service",

@@ -1,15 +1,18 @@
-/** Swarm-enrollment component tests (ADR-013, jsdom + testing-library):
- * the join modal (userCode, countdown, dashboard link, cancel), the
- * rail's join entry + "This machine" chip, the Config → Swarm section,
- * and the hook wiring (modal close on rejection/failure, the post-listen
- * status re-fetch). Components receive state via props and report via
- * callbacks; the ipc module is mocked where a tree pulls it in. */
-import { afterEach, describe, expect, it, vi } from "vitest";
+/** Account-membership component, hook, and bridge tests (ADR-013 / ADR-019,
+ * jsdom + testing-library): the Config → Advanced section (status line,
+ * Sign out, dashboard link), the useSwarm hook (verb forwarding, the state
+ * push, the post-listen status re-fetch, the bridge-less fallback), and
+ * the account commands as they cross the Tauri bridge. The sign-in card
+ * itself, the App-level gate, and Sign out from the open app are covered
+ * by account-gate.test.tsx. (The pairing-code join modal, its hook, and
+ * the identity-reset UI went with ADR-019.) Components receive state via
+ * props and report via callbacks; the ipc module is mocked. */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
-import { SwarmJoinModal } from "../components/SwarmJoinModal";
-import { MachinesRail } from "../components/MachinesRail";
+import { listen } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
 import { SwarmSection } from "../components/ConfigDialog";
-import { useSwarm, useSwarmJoinModal, type SwarmBinding } from "../hooks/useSwarm";
+import { useSwarm } from "../hooks/useSwarm";
 import { SWARM_DASHBOARD_URL } from "../state/swarm";
 import { api } from "../ipc";
 import type { Mock } from "vitest";
@@ -18,14 +21,10 @@ import type { SwarmState } from "../types";
 vi.mock("../ipc", () => ({
   api: {
     swarmStatus: vi.fn(),
-    swarmJoin: vi.fn(async () => {}),
-    swarmCancelJoin: vi.fn(async () => {}),
-    swarmClaimAnswer: vi.fn(async () => {}),
-    swarmRekey: vi.fn(async () => "NewId1111111111111111111111111111111111"),
-    swarmLeave: vi.fn(async () => {}),
-    pairingsList: vi.fn(),
-    pairingRemove: vi.fn(async () => {}),
-    pairingRename: vi.fn(async () => {}),
+    accountLogin: vi.fn(),
+    accountSignup: vi.fn(),
+    accountLogout: vi.fn(),
+    pairingsList: vi.fn(async () => []),
   },
   EVENT: {},
   ASSISTANT_EVENT: "assistant://log",
@@ -40,273 +39,93 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async () => () => {}),
 }));
 
+// The REAL ipc module is loaded for the bridge test below (importActual);
+// its only Tauri import is `invoke`.
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(async () => undefined),
+}));
+
 const joined: SwarmState = {
   status: "joined",
   installation_id: "9ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2",
   session_expires_at_ms: Date.now() + 12 * 60 * 60 * 1000,
+  account: { user_name: "someone", display_name: "Someone" },
 };
 
 afterEach(cleanup);
 
-const binding = (state: SwarmState | null, join?: () => Promise<void>): SwarmBinding => ({
-  state,
-  join: join ?? (vi.fn(async () => {}) as unknown as () => Promise<void>),
-  cancelJoin: vi.fn(),
-  leave: vi.fn(),
-  claimAnswer: vi.fn(),
-  rekey: vi.fn(async () => "NewId"),
-});
-
-
-describe("SwarmJoinModal", () => {
-  const joining: SwarmState = {
-    status: "joining",
-    user_code: "AB2CDEFG",
-    expires_at_ms: Date.now() + 9 * 60 * 1000 + 42_000,
-  };
-
-  it("shows the big userCode, the countdown, and the dashboard verb", () => {
-    render(<SwarmJoinModal state={joining} onCancel={() => {}} onClaimAnswer={() => {}} />);
-    expect(screen.getByText("AB2CDEFG")).toBeTruthy();
-    expect(screen.getByRole("code")).toBeTruthy();
-    // Countdown rides the status line ("expires in 9:4x" over the tick).
-    expect(screen.getByText(/expires in 9:4\d/i)).toBeTruthy();
-    expect(screen.getByText(/Approve this machine on the website/i)).toBeTruthy();
-    const dash = screen.getByRole("button", { name: /Approve it on the website/i });
-    expect(dash).toBeTruthy();
+describe("SwarmSection (Config → Advanced)", () => {
+  it("joined: the status line names the account, Sign out fires, no join verb", () => {
+    const onSignOut = vi.fn();
+    render(<SwarmSection state={joined} onSignOut={onSignOut} />);
+    expect(screen.getByText("Signed in as someone")).toBeTruthy();
+    // The session renews itself, so no date is shown; Sign out says what it does.
+    expect(screen.queryByText(/Session valid until/i)).toBeNull();
+    expect(screen.getByRole("button", { name: "Sign out" }).getAttribute("title")).toContain(
+      "forgets the machines paired through it",
+    );
+    expect(screen.queryByRole("button", { name: /Link this machine to an account/i })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(onSignOut).toHaveBeenCalledTimes(1);
   });
 
-  it("opens the tracker dashboard in the default browser (MenuBar precedent)", () => {
+  it("a pairing-code session (no account) keeps the installation text and still signs out", () => {
+    render(<SwarmSection state={{ ...joined, account: null }} onSignOut={() => {}} />);
+    expect(screen.getByText(/Linked to an account as 9ZkdqFPe/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeTruthy();
+  });
+
+  it("keeps the dashboard link (MenuBar precedent: default browser)", () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
-    render(<SwarmJoinModal state={joining} onCancel={() => {}} onClaimAnswer={() => {}} />);
-    fireEvent.click(screen.getByRole("button", { name: /Approve it on the website/i }));
+    render(<SwarmSection state={joined} onSignOut={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: /Open the dashboard/i }));
     expect(open).toHaveBeenCalledWith(SWARM_DASHBOARD_URL, "_blank", "noopener");
     open.mockRestore();
   });
 
-  it("cancel fires the callback", () => {
-    const onCancel = vi.fn();
-    render(<SwarmJoinModal state={joining} onCancel={onCancel} onClaimAnswer={() => {}} />);
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(onCancel).toHaveBeenCalledTimes(1);
-  });
-
-  it("still renders (placeholder code) before the joining state lands", () => {
-    render(<SwarmJoinModal state={null} onCancel={() => {}} onClaimAnswer={() => {}} />);
-    expect(screen.getByText("…")).toBeTruthy();
-    expect(screen.getByText(/Starting…/i)).toBeTruthy();
-  });
-});
-
-describe("SwarmJoinModal claim handshake (gate (a))", () => {
-  const claim: SwarmState = {
-    status: "confirm_claim",
-    claimed_by: "i***@example.com",
-    expires_at_ms: Date.now() + 5 * 60 * 1000,
-  };
-
-  it("names the masked claimer and fires Allow/Deny", () => {
-    const onClaimAnswer = vi.fn();
-    render(<SwarmJoinModal state={claim} onCancel={() => {}} onClaimAnswer={onClaimAnswer} />);
-    expect(screen.getByText(/Claimed by account i\*\*\*@example\.com/i)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /Allow — add this machine/i }));
-    expect(onClaimAnswer).toHaveBeenCalledWith(true);
-    fireEvent.click(screen.getByRole("button", { name: "Deny" }));
-    expect(onClaimAnswer).toHaveBeenCalledWith(false);
-    // The pairing-code view is replaced (no code shown during a claim).
-    expect(screen.queryByText("AB2CDEFG")).toBeNull();
-  });
-
-  it("explain why denying is safe", () => {
-    render(<SwarmJoinModal state={claim} onCancel={() => {}} onClaimAnswer={() => {}} />);
-    expect(screen.getByText(/Denying returns the pairing code to pending/i)).toBeTruthy();
-  });
-});
-
-describe("shouldCloseJoinModal over the claim handshake", () => {
-  it("stays open through joining → confirm_claim → joining (deny); closes on resolve", async () => {
-    const { result, rerender } = renderHook((p: SwarmBinding) => useSwarmJoinModal(p), {
-      initialProps: binding({ status: "not_joined" }),
-    });
-    act(() => result.current.openJoin());
-    rerender(binding({ status: "joining", user_code: "AB2CDEFG", expires_at_ms: 1 }));
-    expect(result.current.open).toBe(true);
-    rerender(
-      binding({ status: "confirm_claim", claimed_by: "i***@example.com", expires_at_ms: 1 }),
+  it("not joined or not known yet: the status line only — nothing to sign out of", () => {
+    const { rerender } = render(
+      <SwarmSection state={{ status: "not_joined" }} onSignOut={() => {}} />,
     );
-    expect(result.current.open).toBe(true);
-    rerender(binding({ status: "joining", user_code: "AB2CDEFG", expires_at_ms: 1 }));
-    expect(result.current.open).toBe(true);
-    rerender(binding(joined));
-    await waitFor(() => expect(result.current.open).toBe(false));
-  });
-});
-
-describe("MachinesRail swarm entry + chip (ADR-013)", () => {
-  const rail = (over: Partial<Parameters<typeof MachinesRail>[0]>) =>
-    render(
-      <MachinesRail
-        machines={[]}
-        thisCode="0123456789abcdef"
-        thisName={null}
-        hostState="Online"
-        sharing={false}
-        swarmChip={null}
-        swarmJoinable={true}
-        onJoinSwarm={() => {}}
-        onPick={() => {}}
-        onConnect={() => {}}
-        onShare={() => {}}
-        onStopShare={() => {}}
-        {...over}
-      />,
-    );
-
-  it("offers Join a swarm near the connection-code box; the verb fires", () => {
-    const onJoinSwarm = vi.fn();
-    rail({ onJoinSwarm });
-    fireEvent.click(screen.getByRole("button", { name: /Join a swarm/i }));
-    expect(onJoinSwarm).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/Not linked to an account/i)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
+    rerender(<SwarmSection state={null} onSignOut={() => {}} />);
+    expect(screen.getByText(/Checking this machine's account link/i)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
   });
 
-  it("hides the join entry when it is not joinable", () => {
-    rail({ swarmJoinable: false });
-    expect(screen.queryByRole("button", { name: /Join a swarm/i })).toBeNull();
-  });
-
-  it("pins the swarm chip on the This-machine card when joined", () => {
-    rail({ swarmChip: "swarm · 9ZkdqFPe…" });
-    expect(screen.getByText("swarm · 9ZkdqFPe…")).toBeTruthy();
-    // and no chip when not joined
-    cleanup();
-    rail({ swarmChip: null });
-    expect(screen.queryByText(/swarm · /)).toBeNull();
-  });
-});
-
-describe("SwarmSection (Config → Swarm)", () => {
-  it("joined: status line names the installation, Leave + dashboard verbs", () => {
-    const onLeave = vi.fn();
-    render(
-      <SwarmSection state={joined} onJoin={() => {}} onLeave={onLeave} onRekey={vi.fn(async () => "NewId")} />,
-    );
-    expect(screen.getByText(/Joined as 9ZkdqFPe/i)).toBeTruthy();
-    expect(screen.getByText(/Session valid until/i)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /Join a swarm/i })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /Leave this swarm/i }));
-    expect(onLeave).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("button", { name: /Open the dashboard/i })).toBeTruthy();
-  });
-
-  it("not joined: the Join verb fires and there is no Leave", () => {
-    const onJoin = vi.fn();
-    render(
-      <SwarmSection state={{ status: "not_joined" }} onJoin={onJoin} onLeave={() => {}} onRekey={vi.fn(async () => "NewId")} />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: /Join a swarm/i }));
-    expect(onJoin).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole("button", { name: /Leave this swarm/i })).toBeNull();
-  });
-
-  it("needs_rejoin: the notice shows and the rejoin verb is offered", () => {
-    const onJoin = vi.fn();
+  it("needs_rejoin: the reason surfaces verbatim", () => {
     render(
       <SwarmSection
         state={{ status: "needs_rejoin", reason: "removed on the website" }}
-        onJoin={onJoin}
-        onLeave={() => {}}
-        onRekey={vi.fn(async () => "NewId")}
+        onSignOut={() => {}}
       />,
     );
     expect(screen.getByText(/removed on the website/i)).toBeTruthy();
-    expect(screen.getByText(/needs to rejoin the swarm/i)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /Join a swarm/i }));
-    expect(onJoin).toHaveBeenCalledTimes(1);
   });
 
   it("failed: the reason surfaces verbatim", () => {
     render(
       <SwarmSection
         state={{ status: "failed", reason: "swarm enroll: HTTP 502" }}
-        onJoin={() => {}}
-        onLeave={() => {}}
-        onRekey={vi.fn(async () => "NewId")}
+        onSignOut={() => {}}
       />,
     );
     expect(screen.getByText(/swarm enroll: HTTP 502/i)).toBeTruthy();
   });
-
-  it("documents that leaving is local-only (dashboard revoke is authoritative)", () => {
-    render(
-      <SwarmSection state={joined} onJoin={() => {}} onLeave={() => {}} onRekey={vi.fn(async () => "NewId")} />,
-    );
-    expect(screen.getByText(/removing the machine for good happens on the\s+dashboard/i)).toBeTruthy();
-  });
 });
 
-describe("useSwarmJoinModal", () => {
-
-  afterEach(() => {
-    vi.mocked(api.swarmJoin).mockReset();
-    vi.mocked(api.swarmJoin).mockImplementation(async () => {});
+describe("useSwarm", () => {
+  beforeEach(() => {
+    // No bridge unless a test provides one: every pull rejects, so the
+    // state stays null. The listener mock keeps its registrations across
+    // tests otherwise, and a stale one belongs to an unmounted hook.
+    vi.mocked(api.swarmStatus).mockReset().mockRejectedValue(new Error("no bridge"));
+    vi.mocked(api.accountLogin).mockReset().mockResolvedValue(undefined);
+    vi.mocked(api.accountSignup).mockReset().mockResolvedValue(undefined);
+    vi.mocked(api.accountLogout).mockReset().mockResolvedValue(undefined);
+    vi.mocked(listen).mockClear();
   });
-
-  it("closes the modal when the join invoke rejects", async () => {
-    vi.mocked(api.swarmJoin).mockImplementationOnce(() => Promise.reject(new Error("ipc down")));
-    const { result } = renderHook(() =>
-      useSwarmJoinModal(binding({ status: "not_joined" }, api.swarmJoin)),
-    );
-    act(() => result.current.openJoin());
-    expect(result.current.open).toBe(true);
-    await waitFor(() => expect(result.current.open).toBe(false));
-  });
-
-  it("closes on a terminal failure reached without ever entering joining (failed start)", async () => {
-    const { result, rerender } = renderHook((p: SwarmBinding) => useSwarmJoinModal(p), {
-      initialProps: binding({ status: "not_joined" }),
-    });
-    act(() => result.current.openJoin());
-    expect(result.current.open).toBe(true);
-    // The start POST fails: not_joined → failed, never passing joining.
-    rerender(binding({ status: "failed", reason: "swarm enroll: HTTP 500" }));
-    await waitFor(() => expect(result.current.open).toBe(false));
-  });
-
-  it("stays open while the start is in flight, closes when the join resolves", async () => {
-    const { result, rerender } = renderHook((p: SwarmBinding) => useSwarmJoinModal(p), {
-      initialProps: binding({ status: "not_joined" }),
-    });
-    act(() => result.current.openJoin());
-    expect(result.current.open).toBe(true);
-    // Start landed: joining. Still open (countdown running).
-    rerender(binding({ status: "joining", user_code: "AB2CDEFG", expires_at_ms: 1 }));
-    expect(result.current.open).toBe(true);
-    // Approved: joining → joined closes.
-    rerender(binding(joined));
-    await waitFor(() => expect(result.current.open).toBe(false));
-  });
-
-  it("cancel closes the modal and abandons the join", () => {
-    const cancelJoin = vi.fn();
-    const { result } = renderHook(() =>
-      useSwarmJoinModal({
-        state: null,
-        join: vi.fn(async () => {}),
-        cancelJoin,
-        leave: vi.fn(),
-        claimAnswer: vi.fn(),
-        rekey: vi.fn(async () => "NewId"),
-      }),
-    );
-    act(() => result.current.openJoin());
-    act(() => result.current.cancel());
-    expect(result.current.open).toBe(false);
-    expect(cancelJoin).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("useSwarm (startup-race cover)", () => {
-  afterEach(() => vi.mocked(api.swarmStatus).mockReset());
 
   it("re-fetches swarm_status once after the listener installs", async () => {
     // The Rust side emitted Joined during the dynamic-import window —
@@ -320,7 +139,6 @@ describe("useSwarm (startup-race cover)", () => {
   });
 
   it("survives a bridge-less environment without state (jsdom fallback)", async () => {
-    (api.swarmStatus as Mock).mockRejectedValueOnce(new Error("no bridge"));
     const { result } = renderHook(() => useSwarm());
     // Give the async effect its ticks; state stays null, nothing throws.
     await act(async () => {
@@ -328,31 +146,92 @@ describe("useSwarm (startup-race cover)", () => {
     });
     expect(result.current.state).toBeNull();
   });
-});
 
-describe("SwarmSection re-key (gate (d))", () => {
-  it("arms with a warning, then rekeys and reports the new installation", async () => {
-    const onRekey = vi.fn(async () => "NewIdentity11111111111111111111111111");
-    render(
-      <SwarmSection state={joined} onJoin={() => {}} onLeave={() => {}} onRekey={onRekey} />,
-    );
-    // Hidden until armed; arming shows the destructive-warning banner.
-    expect(screen.queryByRole("button", { name: /Yes, reset the identity/i })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /Reset this machine's identity/i }));
-    expect(screen.getByText(/suspected stolen/i)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /Yes, reset the identity/i }));
-    expect(onRekey).toHaveBeenCalledTimes(1);
-    await waitFor(() =>
-      expect(screen.getByText(/New device identity minted \(NewIdent/)).toBeTruthy(),
-    );
+  it("mirrors swarm://state pushes", async () => {
+    (api.swarmStatus as Mock).mockResolvedValue({ status: "not_joined" });
+    const { result } = renderHook(() => useSwarm());
+    // Wait for the listener the hook installs (after its first pull).
+    await waitFor(() => expect(listen).toHaveBeenCalledWith("swarm://state", expect.any(Function)));
+    const handler = vi.mocked(listen).mock.calls.find(([name]) => name === "swarm://state")?.[1] as (
+      event: { payload: SwarmState },
+    ) => void;
+    act(() => handler({ payload: joined }));
+    expect(result.current.state).toEqual(joined);
   });
 
-  it("arming can be walked back", () => {
-    render(
-      <SwarmSection state={joined} onJoin={() => {}} onLeave={() => {}} onRekey={vi.fn(async () => "NewId")} />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: /Reset this machine's identity/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Keep it" }));
-    expect(screen.queryByRole("button", { name: /Yes, reset the identity/i })).toBeNull();
+  it("signIn forwards to account_login — no move unless it is the answer", async () => {
+    const { result } = renderHook(() => useSwarm());
+    await act(async () => {
+      await result.current.signIn("someone", "secret");
+    });
+    expect(api.accountLogin).toHaveBeenCalledWith("someone", "secret", false);
+    await act(async () => {
+      await result.current.signIn("someone", "secret", true);
+    });
+    expect(api.accountLogin).toHaveBeenLastCalledWith("someone", "secret", true);
+    expect(api.accountSignup).not.toHaveBeenCalled();
+  });
+
+  it("signUp forwards to account_signup", async () => {
+    const { result } = renderHook(() => useSwarm());
+    await act(async () => {
+      await result.current.signUp("someone", "secret", "Someone");
+    });
+    expect(api.accountSignup).toHaveBeenCalledWith("someone", "secret", "Someone");
+    expect(api.accountLogin).not.toHaveBeenCalled();
+  });
+
+  it("an invalid-field rejection reaches the caller (the sign-in card shows it)", async () => {
+    vi.mocked(api.accountLogin).mockImplementationOnce(async () => {
+      throw "Enter a user name of 3 to 32 characters: letters, digits, . _ -";
+    });
+    const { result } = renderHook(() => useSwarm());
+    await expect(result.current.signIn("", "x")).rejects.toBe("Enter a user name of 3 to 32 characters: letters, digits, . _ -");
+  });
+
+  it("signOut forwards to account_logout and survives its rejection", async () => {
+    const { result } = renderHook(() => useSwarm());
+    act(() => result.current.signOut());
+    expect(api.accountLogout).toHaveBeenCalledTimes(1);
+    vi.mocked(api.accountLogout).mockRejectedValueOnce(new Error("ipc down"));
+    act(() => result.current.signOut());
+    // Rejected and swallowed: no unhandled rejection, nothing to show.
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(api.accountLogout).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("the account commands on the Tauri bridge", () => {
+  it("go under their Rust names, with camelCase argument keys", async () => {
+    // Tauri derives an argument's key from the Rust parameter name in
+    // camelCase (`move_other` → `moveOther`), so the keys are part of the
+    // contract with the Rust side; the command bodies are Rust's.
+    const { api: real } = await vi.importActual<typeof import("../ipc")>("../ipc");
+    await real.accountLogin("someone", "secret", true);
+    expect(invoke).toHaveBeenLastCalledWith("account_login", {
+      userName: "someone",
+      password: "secret",
+      moveOther: true,
+    });
+    await real.accountSignup("someone", "secret", "Someone");
+    expect(invoke).toHaveBeenLastCalledWith("account_signup", {
+      userName: "someone",
+      password: "secret",
+      displayName: "Someone",
+    });
+    await real.accountLogout();
+    expect(invoke).toHaveBeenLastCalledWith("account_logout");
+  });
+
+  it("sign in without a move still states the answer (false, not absent)", async () => {
+    const { api: real } = await vi.importActual<typeof import("../ipc")>("../ipc");
+    await real.accountLogin("someone", "secret", false);
+    expect(invoke).toHaveBeenLastCalledWith("account_login", {
+      userName: "someone",
+      password: "secret",
+      moveOther: false,
+    });
   });
 });

@@ -31,6 +31,8 @@ const FORBIDDEN_KEYS: &[&str] = &[
     "sdp",
     "secret",
     "session_secret",
+    // ADR-019: the account's key never crosses IPC.
+    "account_key",
     "candidate",
     "input_event",
     "payload",
@@ -137,6 +139,7 @@ fn all_events() -> Vec<EngineEvent> {
             pairing_proof_hex: None,
             requester_name: None,
             controller_device_id: "ctrl-1".into(),
+            canonical_id: true,
             session_id: "s1".into(),
             ai_session: true,
             message_id: "m1".into(),
@@ -158,6 +161,7 @@ fn all_events() -> Vec<EngineEvent> {
             session_id: "s1".into(),
             peer: Some("ctrl-1".into()),
             peer_name: Some("MOMS-PC".into()),
+            we_are_controller: false,
         },
         EngineEvent::SessionEnded {
             cause: "TransportError".into(),
@@ -180,6 +184,7 @@ fn all_events() -> Vec<EngineEvent> {
         },
         EngineEvent::PeerCaps {
             monitors: vec![monitor("\\\\.\\DISPLAY1")],
+            video: true,
         },
         EngineEvent::Diagnostics {
             snapshot: sample_diagnostics(),
@@ -396,9 +401,10 @@ fn update_state_carries_metadata_only() {
 /// key-shaped field name must fail this gate.
 #[test]
 fn swarm_state_carries_metadata_only() {
-    use remote_desktop_app_lib::swarm::SwarmState;
+    use remote_desktop_app_lib::swarm::{AccountDto, SwarmState};
     let states = vec![
         SwarmState::NotJoined,
+        SwarmState::SigningIn,
         SwarmState::Joining {
             user_code: "AB2CDEFG".into(),
             expires_at_ms: 1,
@@ -407,9 +413,23 @@ fn swarm_state_carries_metadata_only() {
             claimed_by: "i***@example.com".into(),
             expires_at_ms: 1,
         },
+        SwarmState::ConfirmMove {
+            owner: "i***@example.com".into(),
+        },
         SwarmState::Joined {
             installation_id: "9ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2".into(),
             session_expires_at_ms: 2,
+            account: None,
+        },
+        // ADR-019: signed in — the account's user name and display name are
+        // metadata; the password never has a field to appear in.
+        SwarmState::Joined {
+            installation_id: "9ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2".into(),
+            session_expires_at_ms: 3,
+            account: Some(AccountDto {
+                user_name: "someone".into(),
+                display_name: "Someone".into(),
+            }),
         },
         SwarmState::NeedsRejoin {
             reason: "session expired (24 h)".into(),
@@ -467,6 +487,8 @@ fn human_room_payloads_carry_metadata_only() {
         my_peer: Some("12D3KooWSelfSelfSelfSelfSelfSelfSelfSelfSelfSelfSelfS".into()),
         presence_linked: true,
         online: 2,
+        room_set: true,
+        room_id: Some("cd".repeat(32)),
         error: None,
     };
     let value = serde_json::to_value(&state).expect("serialize human room state");

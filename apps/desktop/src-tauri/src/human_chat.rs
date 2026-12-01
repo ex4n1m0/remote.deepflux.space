@@ -8,7 +8,12 @@
 //!
 //! Humans only, never agents (D4): this is a separate USER surface. No agent
 //! tool reads or posts into rooms — the agent tool layer is untouched (slice
-//! 7 enforces the wall structurally). The room word is admission material:
+//! 7 enforces the wall structurally). ADR-019 step 3 lifts that for ONE
+//! thing, outside the room: a direct message to a machine is a talk with
+//! that machine's agent — carried by this node, handed to `agent_dm` by
+//! `translate` (an event of any room but this one never reaches the room's
+//! state), and the agent layer only hands its answer back. The room word is
+//! admission material:
 //! it lives in Rust state + the settings store ONLY, never in an IPC result
 //! or event payload (the ipc_surface walk's credential discipline).
 //!
@@ -18,7 +23,9 @@
 //! own `NodeEvent` stream is translated into three Tauri events the UI
 //! subscribes to: state, message, log.
 
+use std::io::Read as _;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use onlyhumans_core::net::{self, Command, NodeConfig, NodeEvent, NodeHandle};
 use onlyhumans_core::rooms::{MemberInfo, normalize_passcode};
@@ -55,7 +62,9 @@ impl From<MemberInfo> for HumanMember {
 /// room id hex, `epoch` the current key epoch.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct HumanRoomState {
-    /// A node is running for a joined word (false before join / after leave).
+    /// A room word is joined: true from the join on — also while the node
+    /// is still starting, and on a server without the chat hub, where no
+    /// node runs (false before a join / after leave).
     pub joined: bool,
     /// The derived room id hex (None until the node reports RoomReady).
     pub room: Option<String>,
@@ -64,7 +73,9 @@ pub struct HumanRoomState {
     /// Whether this machine hosts the room (the only role that can rotate).
     pub we_are_host: bool,
     /// Join-flow status line: idle | connecting | searching | joining |
-    /// founding | hosting | connected | sealed | failed.
+    /// founding | hosting | connected | sealed | failed | unavailable (the
+    /// server has no chat hub — ADR-019, see [`HubProbe`]) | deferred (the
+    /// server has the room move waiting — ADR-019, [`crate::swarm`]).
     pub status: String,
     /// Room members (peer id + display name).
     pub peers: Vec<HumanMember>,
@@ -75,6 +86,16 @@ pub struct HumanRoomState {
     pub online: u64,
     /// Last fatal error (spawn failure), cleared on the next join.
     pub error: Option<String>,
+    /// ADR-019: a room WORD is saved on this machine (the word itself never
+    /// crosses IPC). The window opens only once this is true.
+    pub room_set: bool,
+    /// ADR-019: the id of the saved word's room in this account — known once
+    /// the word is set and this machine is signed in (one slow derivation),
+    /// before the chat node is up and where the server has no chat hub.
+    /// The account heartbeat derives the same id
+    /// on its own (swarm.rs) and reports it, so the machines of one account
+    /// that share a word find each other. None while no word is set.
+    pub room_id: Option<String>,
 }
 
 impl Default for HumanRoomState {
@@ -90,8 +111,36 @@ impl Default for HumanRoomState {
             presence_linked: false,
             online: 0,
             error: None,
+            room_set: false,
+            room_id: None,
         }
     }
+}
+
+/// ADR-019 (2026-11-30): the id of the room a WORD names — for the
+/// machines' grouping AND the chat, one room. The word is stretched with the
+/// ACCOUNT's key by OnlyHumans' own derivation (`effective_gk`, the account
+/// key standing in for its public global key) and hashed as OnlyHumans does
+/// (`global_room_hex`): the same word in another account is another room,
+/// and nobody outside the account can find it, even with the word. Empty for
+/// a blank word. The word itself never leaves this process. Costs one
+/// Argon2id (64 MiB): call it off the WebView thread.
+pub fn room_id_for_word(word: &str, account_key: &[u8; 32]) -> String {
+    let word = normalize_passcode(word);
+    if word.is_empty() {
+        return String::new();
+    }
+    let key = onlyhumans_core::rooms::effective_gk(account_key, Some(&word));
+    onlyhumans_core::rooms::global_room_hex(&key)
+}
+
+/// ADR-019: the saved room word, normalized; None while this machine is in
+/// no room. Rust + settings only — it never crosses IPC.
+pub fn saved_room_word(app: &AppHandle) -> Option<String> {
+    let services = app.state::<AppServices>();
+    let store = services.store.lock().expect("store");
+    let word = normalize_passcode(&store.settings().human_room_word);
+    (!word.is_empty()).then_some(word)
 }
 
 /// One decrypted room message (the `human-chat://message` payload). `mine`
@@ -122,11 +171,114 @@ pub struct HumanRoomLog {
 /// unbounded tokio channel: `send` is a sync method (no async context needed
 /// on the command side), and the volume is user-driven (a few presses), so
 /// it cannot grow without bound in practice.
-enum Ctrl {
-    Join { word: String },
-    Send { text: String },
+pub(crate) enum Ctrl {
+    Join {
+        word: String,
+    },
+    Send {
+        text: String,
+    },
     Rotate,
     Leave,
+    /// ADR-019 step 3: a direct message to a machine's agent — `body` is
+    /// what [`crate::agent_dm`] packs; the invite to that chat identity
+    /// goes out first, every time. `ask` is Some for an ask — the machine's
+    /// device code and the ask's call id — so that its person is told in the
+    /// conversation when it never goes out; an answer carries None.
+    AgentDm {
+        peer: String,
+        body: String,
+        ask: Option<(String, String)>,
+    },
+}
+
+/// ADR-019 step 3: what waits for a direct conversation to open — and until
+/// when. An ask that could not go out in [`DM_PENDING_MAX`] is closed in its
+/// conversation ([`close_never_sent`]): never sent an hour late, when the far
+/// side refuses an ask that old anyway (nothing bounded this list before —
+/// found by review).
+struct PendingDm {
+    peer: String,
+    body: String,
+    /// An ask: the machine's device code and the ask's call id. An answer
+    /// carries None — one that never goes out is simply dropped.
+    ask: Option<(String, String)>,
+    until: Instant,
+}
+
+/// How long a direct message may wait for its conversation to open — as
+/// long as the far side takes an ask.
+const DM_PENDING_MAX: Duration = Duration::from_secs(10 * 60);
+
+/// ADR-019 step 3: the direct conversations of the CURRENT node — which
+/// conversation (by its room hex) is open with which chat identity, and
+/// what waits for one to open. Tied to the node's generation: a new node
+/// starts empty.
+#[derive(Default)]
+struct DmChannels {
+    generation: u64,
+    rooms: std::collections::HashMap<String, String>,
+    pending: Vec<PendingDm>,
+}
+
+impl DmChannels {
+    /// A new node starts empty: what waited for the old one is handed back.
+    fn sync(&mut self, generation: u64) -> Vec<PendingDm> {
+        if self.generation != generation {
+            self.generation = generation;
+            self.rooms.clear();
+            std::mem::take(&mut self.pending)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The node says the conversation with `peer` is open under `room`:
+    /// it is remembered, and what waited for it goes out now.
+    fn ready(&mut self, peer: &str, room: &str) -> Vec<(String, String)> {
+        self.rooms.insert(peer.to_owned(), room.to_owned());
+        let waiting = std::mem::take(&mut self.pending);
+        let (now, later): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|p| p.peer == peer);
+        self.pending = later;
+        now.into_iter().map(|p| (room.to_owned(), p.body)).collect()
+    }
+
+    /// What waited too long for a conversation that never opened — taken
+    /// out, each once.
+    fn expired(&mut self) -> Vec<PendingDm> {
+        let now = Instant::now();
+        let (gone, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|p| p.until <= now);
+        self.pending = rest;
+        gone
+    }
+}
+
+/// ADR-019 step 3: what never goes out is closed in the conversation of the
+/// machine it was for — nobody waits for ever for it. An answer that never
+/// goes out is simply dropped (a limit of the ADR).
+fn close_never_sent(
+    app: &AppHandle,
+    gone: impl IntoIterator<Item = PendingDm>,
+    reason: &'static str,
+) {
+    for gone in gone {
+        close_ask(app, gone.ask, reason);
+    }
+}
+
+fn close_ask(app: &AppHandle, ask: Option<(String, String)>, reason: &'static str) {
+    if let Some((code, call)) = ask {
+        let app = app.clone();
+        tokio::task::spawn_blocking(move || crate::agent_dm::not_sent(&app, &code, &call, reason));
+    }
+}
+
+/// What waited for its conversation longer than [`DM_PENDING_MAX`] is closed:
+/// it never goes out that late.
+fn close_expired(app: &AppHandle, dm: &mut DmChannels) {
+    close_never_sent(app, dm.expired(), crate::agent_dm::NOT_SENT_NO_CONVERSATION);
 }
 
 /// Managed state: the control channel to the node thread (None until
@@ -148,7 +300,7 @@ impl Default for HumanChatService {
 impl HumanChatService {
     /// Send a control request to the node thread. Errors when the runtime
     /// is absent (before [`spawn`]) or the thread has exited.
-    fn send(&self, ctrl: Ctrl) -> Result<(), String> {
+    pub(crate) fn send(&self, ctrl: Ctrl) -> Result<(), String> {
         let guard = self.ctrl.lock().expect("human-chat ctrl");
         let tx = guard
             .as_ref()
@@ -169,8 +321,12 @@ impl HumanChatService {
 }
 
 /// Apply + emit a state snapshot: the mirror is updated under its lock, the
-/// emit happens outside it (the swarm.rs `apply_state` discipline).
+/// emit happens outside it (the swarm.rs `apply_state` discipline). `room_set`
+/// is read from the settings here, so it is true as soon as the word is saved
+/// — whatever the node is doing.
 fn push_state(app: &AppHandle, next: HumanRoomState) {
+    let mut next = next;
+    next.room_set = saved_room_word(app).is_some();
     app.state::<AppServices>()
         .human_chat
         .set_state(next.clone());
@@ -187,14 +343,23 @@ type CmdResult<T> = Result<T, String>;
 /// mirrors it).
 #[tauri::command]
 pub fn rooms_state(app: AppHandle) -> CmdResult<HumanRoomState> {
-    Ok(app.state::<AppServices>().human_chat.current())
+    let mut state = app.state::<AppServices>().human_chat.current();
+    state.room_set = saved_room_word(&app).is_some();
+    Ok(state)
 }
 
 /// Join (or re-join) a word room: persists the word, then hands the join to
-/// the node thread, which (re)spawns the node for that word's effective GK.
-/// Returns immediately — progress arrives as `human-chat://state` events.
+/// the node thread, which (re)spawns the node for that word's effective GK
+/// and names the room id. Returns immediately — progress arrives as
+/// `human-chat://state` events.
 #[tauri::command]
 pub fn rooms_join(app: AppHandle, word: String) -> CmdResult<()> {
+    join_word_room(&app, word)
+}
+
+/// What [`rooms_join`] does, for callers that already hold the app handle
+/// (the command; a test kit's start-up hook).
+pub(crate) fn join_word_room(app: &AppHandle, word: String) -> CmdResult<()> {
     let word = normalize_passcode(&word);
     if word.is_empty() {
         return Err("enter a room word to join".to_owned());
@@ -209,6 +374,18 @@ pub fn rooms_join(app: AppHandle, word: String) -> CmdResult<()> {
         };
         store.update_settings(next).map_err(|e| e.to_string())?;
     }
+    // The word is saved, so the gate opens now, whatever the node is doing
+    // (the account heartbeat groups the machines by it) — said before the
+    // join is handed over, so the node thread's own states come after it,
+    // and as joined + "connecting", so the window never says "not in a
+    // room" in between.
+    let mut next = app.state::<AppServices>().human_chat.current();
+    next.joined = true;
+    next.room = None;
+    next.status = "connecting".to_owned();
+    next.error = None;
+    push_state(app, next);
+    crate::swarm::room_word_changed(app);
     app.state::<AppServices>()
         .human_chat
         .send(Ctrl::Join { word })
@@ -239,6 +416,33 @@ pub fn rooms_rotate(app: AppHandle) -> CmdResult<()> {
     services.human_chat.send(Ctrl::Rotate)
 }
 
+/// ADR-019 (2026-11-30): the account ended for this machine (sign-out, a
+/// move, the tracker saying so) — the room is the account's, so its chat
+/// ends too. The node is torn down; the saved word stays, and a sign-in
+/// joins it again ([`rejoin_saved_room`]).
+pub(crate) fn suspend_room(app: &AppHandle) {
+    let _ = app.state::<AppServices>().human_chat.send(Ctrl::Leave);
+}
+
+/// ADR-019 (2026-11-30): is the chat waiting for the account server to take
+/// the room (`status: "deferred"`)? The heartbeat loop asks before it sends
+/// the join again.
+pub(crate) fn room_is_deferred(app: &AppHandle) -> bool {
+    app.state::<AppServices>().human_chat.current().status == "deferred"
+}
+
+/// ADR-019 (2026-11-30): after a sign-in, join the saved room's chat again
+/// under this account's key. Nothing to do when no word is saved (the
+/// usual order: sign in first, then type the word).
+pub(crate) fn rejoin_saved_room(app: &AppHandle) {
+    if let Some(word) = saved_room_word(app) {
+        let _ = app
+            .state::<AppServices>()
+            .human_chat
+            .send(Ctrl::Join { word });
+    }
+}
+
 /// Leave the room: tears the node down and clears the persisted word.
 #[tauri::command]
 pub fn rooms_leave(app: AppHandle) -> CmdResult<()> {
@@ -251,6 +455,10 @@ pub fn rooms_leave(app: AppHandle) -> CmdResult<()> {
         };
         store.update_settings(next).map_err(|e| e.to_string())?;
     }
+    // The gate closes now (no word is saved) — said before the node's own
+    // state — and the account heartbeat reports it at once.
+    push_state(&app, HumanRoomState::default());
+    crate::swarm::room_word_changed(&app);
     app.state::<AppServices>().human_chat.send(Ctrl::Leave)
 }
 
@@ -262,6 +470,9 @@ pub fn rooms_leave(app: AppHandle) -> CmdResult<()> {
 /// any). Idempotent-ish: called once from setup; a second call would replace
 /// the control channel (the old thread exits when its receiver drops).
 pub fn spawn(app: AppHandle) {
+    // ADR-019 step 3: a chat identity saved by an earlier run is not said
+    // until this run's chat node is up and has proven it.
+    crate::agent_dm::node_gone(&app);
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Ctrl>();
     *app.state::<AppServices>()
         .human_chat
@@ -297,6 +508,117 @@ pub fn spawn(app: AppHandle) {
             word: normalize_passcode(&saved),
         });
     }
+    // Kit only (ADR-019 live test): DEEPFLUX_TEST_ROOM makes this test
+    // machine join that room word at start — the test driver cannot type
+    // into the window.
+    #[cfg(deepflux_staging_kit)]
+    if let Ok(word) = std::env::var("DEEPFLUX_TEST_ROOM") {
+        let _ = join_word_room(&app, word);
+    }
+    // Kit only (ADR-019 live test): DEEPFLUX_TEST_ROOM_FILE names a file that
+    // is read every second — its text is the room word this machine must be
+    // in. Writing another word there moves the machine (the same road as the
+    // window's "Change room word…"), an empty one leaves the room: the live
+    // test of a room change on a RUNNING machine, which no driver can type.
+    // The first read only records the word; a missing file is "in no room".
+    // (The word itself is never printed.)
+    #[cfg(deepflux_staging_kit)]
+    if let Ok(path) = std::env::var("DEEPFLUX_TEST_ROOM_FILE") {
+        let app = app.clone();
+        std::thread::Builder::new()
+            .name("kit-room-watch".into())
+            .spawn(move || {
+                let mut last: Option<String> = None;
+                loop {
+                    let want = std::fs::read_to_string(&path)
+                        .map(|text| normalize_passcode(&text))
+                        .unwrap_or_default();
+                    if last.as_ref() != Some(&want) {
+                        let first = last.is_none();
+                        last = Some(want.clone());
+                        if !first {
+                            // The word itself never goes into a log line.
+                            eprintln!(
+                                "[kit] the room word file changed: {}",
+                                if want.is_empty() {
+                                    "the machine leaves its room"
+                                } else {
+                                    "the machine moves to another room"
+                                }
+                            );
+                            if want.is_empty() {
+                                let _ = rooms_leave(app.clone());
+                            } else {
+                                let _ = join_word_room(&app, want);
+                            }
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            })
+            .ok();
+    }
+    // Kit only (ADR-019 step 3 live test): DEEPFLUX_TEST_DM_FILE names a file
+    // read every second; each line that is NEW is one message to a machine's
+    // assistant, as if typed into its box: "<device code><TAB><text>". The
+    // test driver cannot type into the window.
+    #[cfg(deepflux_staging_kit)]
+    if let Ok(path) = std::env::var("DEEPFLUX_TEST_DM_FILE") {
+        let app = app.clone();
+        std::thread::Builder::new()
+            .name("kit-dm-watch".into())
+            .spawn(move || {
+                // What was there last time: a line is new when it sits beyond
+                // the common prefix of the file and what was read before — an
+                // appended line and a file written anew with another line both
+                // count, the same file read again does not.
+                let mut before: Vec<String> = Vec::new();
+                loop {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        let lines: Vec<String> = text
+                            .lines()
+                            .filter(|line| !line.trim().is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        let common = before
+                            .iter()
+                            .zip(lines.iter())
+                            .take_while(|(old, new)| old == new)
+                            .count();
+                        for line in &lines[common..] {
+                            let Some((code, body)) = line.split_once('\t') else {
+                                continue;
+                            };
+                            let code = code.trim().to_lowercase();
+                            let args = crate::commands::ChatSendArgs {
+                                code: code.clone(),
+                                text: body.to_owned(),
+                                agent: true,
+                            };
+                            match crate::commands::chat_send(app.clone(), args) {
+                                Ok(()) => eprintln!("[kit] a message to {code}'s assistant was taken"),
+                                Err(reason) => eprintln!(
+                                    "[kit] the message to {code}'s assistant was not taken: {reason}"
+                                ),
+                            }
+                        }
+                        before = lines;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            })
+            .ok();
+    }
+}
+
+/// The wait of the run loop's "look at the server again" branch (ADR-019):
+/// until `at`, or ready at once when there is none — the branch's own
+/// precondition keeps that case from ever being polled. `select!` builds
+/// EVERY branch's future before it looks at any precondition, so the
+/// deadline must not be unwrapped in the branch itself (that killed this
+/// thread on every start, once).
+fn recheck_sleep(at: Option<tokio::time::Instant>) -> tokio::time::Sleep {
+    tokio::time::sleep_until(at.unwrap_or_else(tokio::time::Instant::now))
 }
 
 /// The node thread's run loop: owns the current node + its event forwarder,
@@ -309,38 +631,192 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
     let mut forward: Option<JoinHandle<()>> = None;
     let mut generation: u64 = 0;
     let mut snap = HumanRoomState::default();
+    // ADR-019: when to look again at a server that has no chat hub.
+    let mut hub_recheck_at: Option<tokio::time::Instant> = None;
+    // ADR-019 step 3: the direct conversations of the current node.
+    let mut dm = DmChannels::default();
 
-    loop {
+    'run: loop {
         tokio::select! {
+            _ = recheck_sleep(hub_recheck_at), if hub_recheck_at.is_some() => {
+                // The join arm looks at the server again; it is not run
+                // when no word is saved any more.
+                hub_recheck_at = None;
+                if let Some(word) = saved_room_word(&app) {
+                    let _ = app
+                        .state::<AppServices>()
+                        .human_chat
+                        .send(Ctrl::Join { word });
+                }
+            }
             ctrl = ctrl_rx.recv() => {
                 let Some(ctrl) = ctrl else { break };
                 match ctrl {
                     Ctrl::Join { word } => {
                         teardown(&mut node, &mut forward).await;
+                        // ADR-019 step 3: this machine's chat node is gone until a new one is up.
+                        crate::agent_dm::node_gone(&app);
                         generation += 1;
+                        // ADR-019 (2026-11-30): the room is the account's — the
+                        // word is stretched with the account key of the saved
+                        // session. Without one (the word was saved before the
+                        // sign-in finished, or the account ended) there is no
+                        // room; the sign-in sends this join again.
+                        let Some(account_key) = crate::swarm::saved_account_key() else {
+                            snap = HumanRoomState {
+                                joined: false,
+                                status: "failed".to_owned(),
+                                error: Some("Sign in again to use rooms.".to_owned()),
+                                ..HumanRoomState::default()
+                            };
+                            push_state(&app, snap.clone());
+                            continue 'run;
+                        };
+                        // Said at once, before the id is derived (one
+                        // Argon2id): "not in a room" must not show in between.
                         snap = HumanRoomState {
                             joined: true,
                             status: "connecting".to_owned(),
                             ..HumanRoomState::default()
                         };
-                        match spawn_node(&app, &word, generation, &event_tx).await {
+                        push_state(&app, snap.clone());
+                        // The id follows from the word and the account key
+                        // alone — known before, and independently of, the
+                        // chat node (which needs the server's chat hub).
+                        let word_for_id = word.clone();
+                        let room_id = tokio::task::spawn_blocking(move || {
+                            room_id_for_word(&word_for_id, &account_key)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        snap.room_id = (!room_id.is_empty()).then_some(room_id);
+                        // ADR-019 (2026-11-30): the hub answers a room only to a
+                        // machine the account server has in it, and the server
+                        // takes at most ten room moves an hour. So the room is
+                        // reported first, and the node starts only once it is
+                        // taken. A server that does not say — one before the
+                        // limit, or one that could not be asked — counts as
+                        // taken (the node finds the hub again by itself). When
+                        // the move waits, the heartbeat loop's next answer that
+                        // says "taken" sends this join again (its Keep arm).
+                        let room_to_report = snap.room_id.clone().unwrap_or_default();
+                        let app_for_report = app.clone();
+                        let key_for_report = account_key;
+                        let reported = tokio::task::spawn_blocking(move || {
+                            crate::swarm::report_room(&app_for_report, &room_to_report, &key_for_report)
+                        })
+                        .await
+                        .unwrap_or(crate::swarm::RoomReport::Unknown);
+                        // The account changed under this join: no node under the
+                        // old account's key (the sign-in sends this join again).
+                        if reported == crate::swarm::RoomReport::Changed {
+                            eprintln!("[chat] the account changed under this join — no node");
+                            snap.joined = false;
+                            crate::agent_dm::node_gone(&app); // ADR-019 step 3: no chat node now
+                            snap.status = "failed".to_owned();
+                            snap.error =
+                                Some("The account changed — join the room again.".to_owned());
+                            push_state(&app, snap.clone());
+                            continue 'run;
+                        }
+                        if reported == crate::swarm::RoomReport::NotTaken {
+                            eprintln!(
+                                "[chat] the account server did not take this room yet — the chat starts when it does"
+                            );
+                            crate::agent_dm::node_gone(&app); // ADR-019 step 3: no chat node now
+                            snap.status = "deferred".to_owned();
+                            push_state(&app, snap.clone());
+                            continue 'run;
+                        }
+                        push_state(&app, snap.clone());
+                        // ADR-019: a server without the chat hub says so
+                        // here, at once — and no node is started for it (see
+                        // [`HubProbe`]).
+                        let probe = {
+                            let (base, room) = (
+                                crate::swarm::tracker_url(),
+                                snap.room_id.clone().unwrap_or_default(),
+                            );
+                            tokio::task::spawn_blocking(move || probe_hub(&base, &room)).await
+                        }
+                        .unwrap_or(HubProbe::Available);
+                        if probe == HubProbe::NotConfigured {
+                            hub_recheck_at = Some(tokio::time::Instant::now() + HUB_RECHECK);
+                            crate::agent_dm::node_gone(&app); // ADR-019 step 3: no chat node now
+                            snap.status = "unavailable".to_owned();
+                            push_state(&app, snap.clone());
+                            continue 'run;
+                        }
+                        hub_recheck_at = None;
+                        let room_for_node = snap.room_id.clone().unwrap_or_default();
+                        match spawn_node(
+                            &app,
+                            &word,
+                            &account_key,
+                            &room_for_node,
+                            generation,
+                            &event_tx,
+                        )
+                        .await
+                        {
                             Ok((handle, fwd)) => {
                                 snap.my_peer = Some(handle.peer_id.to_string());
+                                // ADR-019 step 3: the machines of the room
+                                // address this node by its identity.
+                                crate::agent_dm::announce(&app, &handle.peer_id.to_string());
                                 node = Some(handle);
                                 forward = Some(fwd);
                                 push_state(&app, snap.clone());
                             }
                             Err(reason) => {
                                 snap.joined = false;
+                                crate::agent_dm::node_gone(&app); // ADR-019 step 3: no chat node now
                                 snap.status = "failed".to_owned();
                                 snap.error = Some(reason);
                                 push_state(&app, snap.clone());
                             }
                         }
                     }
+                    Ctrl::AgentDm { peer, body, ask } => {
+                        // ADR-019 step 3: a direct message to a machine's
+                        // agent. The invite goes first EVERY time — it is
+                        // idempotent, and a machine that restarted then
+                        // holds the key before the frame arrives.
+                        let Some(handle) = &node else {
+                            eprintln!("[agent-dm] no chat node is running — not sent");
+                            close_ask(&app, ask, crate::agent_dm::NOT_SENT_NO_CHAT);
+                            continue 'run;
+                        };
+                        close_never_sent(
+                            &app,
+                            dm.sync(generation),
+                            crate::agent_dm::NOT_SENT_CHAT_RESTARTED,
+                        );
+                        close_expired(&app, &mut dm);
+                        let _ = handle
+                            .cmd_tx
+                            .send(Command::OpenDm { peer: peer.clone() })
+                            .await;
+                        match dm.rooms.get(&peer).cloned() {
+                            Some(room) => {
+                                let _ = handle
+                                    .cmd_tx
+                                    .send(Command::SendMessage { room, text: body })
+                                    .await;
+                            }
+                            None => dm.pending.push(PendingDm {
+                                peer,
+                                body,
+                                ask,
+                                until: Instant::now() + DM_PENDING_MAX,
+                            }),
+                        }
+                    }
                     Ctrl::Send { text } => {
                         if let Some(handle) = &node {
-                            let room = snap.room.clone().unwrap_or_default();
+                            // ADR-019 step 3: the ROOM's id, never whatever a
+                            // direct conversation might have left in the state.
+                            let room = snap.room_id.clone().unwrap_or_default();
                             let _ = handle
                                 .cmd_tx
                                 .send(Command::SendMessage { room, text })
@@ -354,6 +830,14 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                     }
                     Ctrl::Leave => {
                         teardown(&mut node, &mut forward).await;
+                        // A torn-down node's late events are dropped by
+                        // generation: this arm must move it too, or a late
+                        // event of the room would be read as a direct
+                        // message (review).
+                        generation += 1;
+                        // ADR-019 step 3: this machine's chat node is gone until a new one is up.
+                        crate::agent_dm::node_gone(&app);
+                        hub_recheck_at = None;
                         snap = HumanRoomState::default();
                         push_state(&app, snap.clone());
                     }
@@ -364,7 +848,16 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                 if g != generation {
                     continue; // a torn-down node's late event — drop it
                 }
-                translate(&app, &mut snap, ev);
+                // ADR-019 step 3: a direct conversation that just opened
+                // sends what waited for it.
+                for (room, text) in translate(&app, &mut snap, &mut dm, g, ev) {
+                    if let Some(handle) = &node {
+                        let _ = handle
+                            .cmd_tx
+                            .send(Command::SendMessage { room, text })
+                            .await;
+                    }
+                }
             }
         }
     }
@@ -381,13 +874,68 @@ async fn teardown(node: &mut Option<NodeHandle>, forward: &mut Option<JoinHandle
     }
 }
 
+/// ADR-019: what the account server said about its chat hub when the room
+/// was joined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HubProbe {
+    /// The hub is there — or something else answered: the chat node starts
+    /// as it always did.
+    Available,
+    /// The server answered `503 hub storage not configured`: it has no chat
+    /// hub. No node is started for it — it would retry its registration
+    /// every two seconds for the rest of the run — and the room is looked
+    /// at again later ([`HUB_RECHECK`]). The room itself stands: the
+    /// machines are grouped by the word whatever the chat does.
+    NotConfigured,
+}
+
+/// ADR-019 step 3: the node's log lines that start with this are about a
+/// direct conversation, not about the room.
+const NODE_LOG_NOT_OF_THE_ROOM: &str = "dm:";
+
+/// How long to wait before looking again at a server that has no chat hub.
+const HUB_RECHECK: Duration = Duration::from_secs(600);
+
+/// [`HubProbe`] from the server's answer to `GET /api/hub/room/{id}`.
+fn hub_probe(status: u16, body: &str) -> HubProbe {
+    if status == 503 && body.contains("hub storage not configured") {
+        HubProbe::NotConfigured
+    } else {
+        HubProbe::Available
+    }
+}
+
+/// Ask the server's chat hub about the room once. A request that does not
+/// arrive says nothing: the node starts.
+fn probe_hub(hub_base: &str, room_id: &str) -> HubProbe {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .build();
+    let url = format!("{hub_base}/api/hub/room/{room_id}");
+    let answer = agent.get(&url).call();
+    let read = |resp: ureq::Response| {
+        let mut body = String::new();
+        let _ = resp.into_reader().take(4096).read_to_string(&mut body);
+        body
+    };
+    match answer {
+        Ok(resp) => hub_probe(200, &read(resp)),
+        Err(ureq::Error::Status(status, resp)) => hub_probe(status, &read(resp)),
+        Err(_) => HubProbe::Available,
+    }
+}
+
 /// Spawn a node for `word` and a forwarder that tags its events with
 /// `generation`. The hub base is the app's tracker URL (the same
 /// `DEEPFLUX_TRACKER_URL` mechanism swarm enrollment uses); the data dir is
 /// `<app-data>/human-chat` so the identity + room store survive restarts.
+/// `room_id` is the room the node is about (the id the word and the key
+/// give): the gate answers only for a list of that very room.
 async fn spawn_node(
     app: &AppHandle,
     word: &str,
+    account_key: &[u8; 32],
+    room_id: &str,
     generation: u64,
     event_tx: &mpsc::UnboundedSender<(u64, NodeEvent)>,
 ) -> Result<(NodeHandle, JoinHandle<()>), String> {
@@ -401,11 +949,57 @@ async fn spawn_node(
         let store = services.store.lock().expect("store");
         crate::commands::display_name(store.settings())
     };
+    // ADR-019 (2026-11-30): what this node signs with — the account's device
+    // and session, read once — and who may join it.
+    let Some(credentials) = crate::swarm::NodeCredentials::node_credentials_now() else {
+        return Err("Sign in again to use rooms.".to_owned());
+    };
+    // The hub's room routes want the proof that this machine is signed in
+    // (pin deviation #8).
+    let signing = credentials.clone();
+    let room_route_headers: onlyhumans_core::hub::RoomRouteHeaders =
+        std::sync::Arc::new(move |method: &str, path: &str, body: &[u8]| {
+            signing.room_headers(method, path, body)
+        });
+    // A join is vouched by the account's device (pin deviation #9), and the
+    // host lets a joiner in only when the account's list of THIS machine's
+    // room has its installation: someone who merely knows a member's chat
+    // address learns nothing about any room. The list must BE this room's,
+    // by the account server's own word — a list read for the previous room
+    // (one still in flight, or one not yet replaced when a deferred move is
+    // taken) vouches nobody, whenever it was read.
+    let signing = credentials;
+    let voucher_signer: onlyhumans_core::rooms::VoucherSigner =
+        std::sync::Arc::new(move |room: &str, guest: &str, nonce: &[u8; 16]| {
+            Some(signing.join_voucher(room, guest, nonce))
+        });
+    let app_for_gate = app.clone();
+    let room_for_gate = room_id.to_owned();
+    let join_gate: onlyhumans_core::rooms::JoinGate =
+        std::sync::Arc::new(move |device_key: &[u8; 32]| {
+            let directory = &app_for_gate.state::<AppServices>().account_directory;
+            directory.room().as_deref() == Some(room_for_gate.as_str())
+                && directory
+                    .lookup(&modelswarm_identity::installation_id_for(device_key))
+                    .is_some()
+        });
     let cfg = NodeConfig {
         data_dir,
         hub_base: Some(crate::swarm::tracker_url()),
+        room_route_headers: Some(room_route_headers),
+        join_gate: Some(join_gate),
+        voucher_signer: Some(voucher_signer),
         username: Some(username),
         passcode: Some(word.to_owned()),
+        // ADR-019 (2026-11-30): the room is the account's — the word is
+        // stretched with the account key, not with the build's public one
+        // (pin deviation #7), so this is the same room the account
+        // heartbeat names (`room_id_for_word`).
+        gk: Some(*account_key),
+        // ADR-019 step 3: only a chat identity the account server names as a
+        // machine of this room — and that proves it is that machine's — may
+        // talk to this node in a direct message.
+        dm_gate: Some(crate::agent_dm::gate(app.clone(), room_id.to_owned())),
         ..NodeConfig::default()
     };
     let (node_tx, mut node_rx) = mpsc::unbounded_channel::<NodeEvent>();
@@ -423,37 +1017,72 @@ async fn spawn_node(
 
 /// Translate one node event into the mirrored state + the Tauri events the
 /// UI subscribes to. State-shaped events update the snapshot and push it;
-/// messages and logs ride their own channels.
-fn translate(app: &AppHandle, snap: &mut HumanRoomState, ev: NodeEvent) {
+/// messages and logs ride their own channels. ADR-019 step 3: what is not of
+/// the room is a direct conversation — handed to [`crate::agent_dm`] — and
+/// the return value is what may go out in a conversation that just opened.
+fn translate(
+    app: &AppHandle,
+    snap: &mut HumanRoomState,
+    dm: &mut DmChannels,
+    generation: u64,
+    ev: NodeEvent,
+) -> Vec<(String, String)> {
+    // ADR-019 step 3: an event of any room but THIS one is a direct
+    // conversation with a machine's agent. It never touches the room's
+    // state, and the human never sees it in the room.
+    let is_dm = |room: &str| snap.room_id.as_deref() != Some(room);
+    // ADR-019 step 3: a new node starts empty — what waited for the old one
+    // never goes out, and is said so where it was typed.
+    close_never_sent(
+        app,
+        dm.sync(generation),
+        crate::agent_dm::NOT_SENT_CHAT_RESTARTED,
+    );
     match ev {
         NodeEvent::RoomReady {
             room,
+            peer,
             we_are_host,
             epoch,
-            ..
         } => {
+            if is_dm(&room) {
+                // What waited too long is closed first: it never goes out late.
+                close_expired(app, dm);
+                return dm.ready(&peer, &room);
+            }
             snap.room = Some(room);
             snap.we_are_host = we_are_host;
             snap.epoch = epoch;
             snap.status = if we_are_host { "hosting" } else { "connected" }.to_owned();
             push_state(app, snap.clone());
+            Vec::new()
         }
         NodeEvent::JoinStatus { status } => {
             snap.status = status;
             push_state(app, snap.clone());
+            Vec::new()
         }
-        NodeEvent::MembersChanged { members, .. } => {
+        NodeEvent::MembersChanged { room, members } => {
+            if is_dm(&room) {
+                return Vec::new();
+            }
             snap.peers = members.into_iter().map(HumanMember::from).collect();
             push_state(app, snap.clone());
+            Vec::new()
         }
-        NodeEvent::Rotated { new_epoch, .. } => {
+        NodeEvent::Rotated { room, new_epoch } => {
+            if is_dm(&room) {
+                return Vec::new();
+            }
             snap.epoch = new_epoch;
             push_state(app, snap.clone());
+            Vec::new()
         }
         NodeEvent::Presence { linked, online } => {
             snap.presence_linked = linked;
             snap.online = online;
             push_state(app, snap.clone());
+            Vec::new()
         }
         NodeEvent::Message {
             room,
@@ -462,6 +1091,11 @@ fn translate(app: &AppHandle, snap: &mut HumanRoomState, ev: NodeEvent) {
             epoch,
             via_site,
         } => {
+            if is_dm(&room) {
+                let app = app.clone();
+                tokio::task::spawn_blocking(move || crate::agent_dm::received(app, sender, body));
+                return Vec::new();
+            }
             let mine = snap.my_peer.as_deref() == Some(sender.as_str());
             let _ = app.emit(
                 events::HUMAN_ROOM_MESSAGE,
@@ -474,8 +1108,12 @@ fn translate(app: &AppHandle, snap: &mut HumanRoomState, ev: NodeEvent) {
                     via_site,
                 },
             );
+            Vec::new()
         }
-        NodeEvent::MessagesCleared { .. } => {
+        NodeEvent::MessagesCleared { room } => {
+            if is_dm(&room) {
+                return Vec::new();
+            }
             // The node wiped history; tell the UI to drop its log.
             let _ = app.emit(
                 events::HUMAN_ROOM_LOG,
@@ -483,12 +1121,163 @@ fn translate(app: &AppHandle, snap: &mut HumanRoomState, ev: NodeEvent) {
                     message: "history cleared".to_owned(),
                 },
             );
+            Vec::new()
         }
         NodeEvent::Log { message } => {
+            // ADR-019 step 3: the node's lines about a direct conversation
+            // are not the room's (they name a machine's conversation).
+            if message.starts_with(NODE_LOG_NOT_OF_THE_ROOM) {
+                return Vec::new();
+            }
             let _ = app.emit(events::HUMAN_ROOM_LOG, HumanRoomLog { message });
+            Vec::new()
         }
         // Listening / ConnectionStateChanged are transport detail the room
         // UI does not surface (presence rides the MembersChanged list).
-        NodeEvent::Listening { .. } | NodeEvent::ConnectionStateChanged { .. } => {}
+        NodeEvent::Listening { .. } | NodeEvent::ConnectionStateChanged { .. } => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ADR-019 step 3: what waits for a direct conversation goes out when it
+    /// opens — unless it waited too long: then it is handed back once, to be
+    /// closed, and never sent late. A new node hands back all of it.
+    #[test]
+    fn a_direct_message_waits_for_its_conversation_only_so_long() {
+        let fresh = |peer: &str, body: &str| PendingDm {
+            peer: peer.to_owned(),
+            body: body.to_owned(),
+            ask: Some(("11275e319b21a48c".to_owned(), "agentdm-1-0".to_owned())),
+            until: Instant::now() + DM_PENDING_MAX,
+        };
+        let late = |peer: &str, body: &str| PendingDm {
+            until: Instant::now() - Duration::from_secs(1),
+            ..fresh(peer, body)
+        };
+        let mut dm = DmChannels::default();
+        assert!(dm.sync(7).is_empty(), "nothing waited for the node before");
+        dm.pending.push(fresh("12D3KooWpal", "the ask"));
+        dm.pending.push(fresh("12D3KooWother", "someone else's"));
+        assert!(dm.expired().is_empty(), "nothing waited too long yet");
+        // The conversation with pal opens: the ask goes out, the other
+        // machine's keeps waiting.
+        let out = dm.ready("12D3KooWpal", "abcd");
+        assert_eq!(out, vec![("abcd".to_owned(), "the ask".to_owned())]);
+        assert_eq!(dm.pending.len(), 1);
+        assert_eq!(dm.pending[0].peer, "12D3KooWother");
+        // The same conversation again: nothing is sent twice.
+        assert!(dm.ready("12D3KooWpal", "abcd").is_empty());
+        // What waited too long is handed back once — to be closed, never sent.
+        dm.pending.push(late("12D3KooWother", "an hour ago"));
+        let gone = dm.expired();
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].body, "an hour ago");
+        assert_eq!(
+            gone[0].ask.as_ref().map(|(code, _)| code.as_str()),
+            Some("11275e319b21a48c")
+        );
+        assert_eq!(dm.pending.len(), 1);
+        assert!(dm.expired().is_empty());
+        // The node is replaced: what waited for it is handed back, and the
+        // conversations it had opened are forgotten.
+        dm.pending.push(fresh("12D3KooWpal", "a second ask"));
+        assert_eq!(dm.rooms.len(), 1);
+        let dropped = dm.sync(8);
+        assert_eq!(dropped.len(), 2);
+        assert!(dm.rooms.is_empty());
+        assert!(dm.pending.is_empty());
+        assert!(dm.sync(8).is_empty(), "only once");
+    }
+
+    /// ADR-019: `select!` builds every branch's future before it checks the
+    /// precondition — a branch that is off must still be safe to build. (The
+    /// live run of 2026-11-29 found the recheck branch unwrapping a deadline
+    /// that was not set: the chat thread died on every start.)
+    #[test]
+    fn a_recheck_branch_without_a_deadline_is_safe_to_build() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+        rt.block_on(async {
+            let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+            tx.send(()).expect("the other branch's event");
+            let at: Option<tokio::time::Instant> = None;
+            tokio::select! {
+                _ = recheck_sleep(at), if at.is_some() => panic!("a disabled branch fired"),
+                _ = rx.recv() => {}
+            }
+        });
+    }
+
+    /// ADR-019: only the server's own "hub storage not configured" (503)
+    /// means it has no chat hub; anything else — the hub answering, another
+    /// error, a server without the route — starts the node as always.
+    #[test]
+    fn only_the_servers_own_refusal_says_it_has_no_chat_hub() {
+        assert_eq!(
+            hub_probe(503, r#"{"error":"hub storage not configured"}"#),
+            HubProbe::NotConfigured
+        );
+        for (status, body) in [
+            (200, r#"{"hostPeerId":"12D3"}"#),
+            (404, r#"{"error":"no such room"}"#),
+            (503, r#"{"error":"upstash: timeout"}"#),
+            (500, "internal"),
+            (404, "<html>Not Found</html>"),
+        ] {
+            assert_eq!(
+                hub_probe(status, body),
+                HubProbe::Available,
+                "{status} {body}"
+            );
+        }
+    }
+
+    /// ADR-019 (2026-11-30): the room id is the word stretched with the
+    /// ACCOUNT key, the way OnlyHumans derives a room — pinned here, because
+    /// the account heartbeat sends this id to the tracker and every machine
+    /// of an account must land in the same room on every build and version. A
+    /// change of the pinned value would split every room.
+    #[test]
+    fn the_room_id_is_the_word_stretched_with_the_account_key() {
+        let key = [7u8; 32];
+        let studio = room_id_for_word("Studio", &key);
+        assert_eq!(
+            studio, "ab135ba19597312735f1914e16810a3c",
+            "must never change between versions"
+        );
+        assert_eq!(studio.len(), 32);
+        assert!(
+            studio
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        // It IS OnlyHumans' derivation with our key in place of its public
+        // one — the chat node, given the same key and word (pin deviation
+        // #7), opens this very room.
+        assert_eq!(
+            studio,
+            onlyhumans_core::rooms::global_room_hex(&onlyhumans_core::rooms::effective_gk(
+                &key,
+                Some("studio"),
+            ))
+        );
+        // Another account, another room; the word alone computes nothing.
+        assert_ne!(room_id_for_word("Studio", &[8u8; 32]), studio);
+        assert_ne!(
+            studio,
+            onlyhumans_core::rooms::global_room_hex(&onlyhumans_core::rooms::effective_gk(
+                &onlyhumans_core::global_key(),
+                Some("studio"),
+            ))
+        );
+        // Case and surrounding space do not matter; another word is another room.
+        assert_eq!(room_id_for_word("  studio ", &key), studio);
+        assert_ne!(room_id_for_word("garage", &key), studio);
+        assert_eq!(room_id_for_word("   ", &key), "");
     }
 }

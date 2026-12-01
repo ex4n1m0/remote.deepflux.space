@@ -70,6 +70,12 @@ pub struct AppServices {
     /// fetched manifest (input for the download step).
     pub update: crate::updater::UpdateEngine,
     pub update_manifest: Mutex<Option<crate::updater::UpdateManifest>>,
+    /// Trusted machines whose sealed LAN beacons are being heard right now
+    /// (`presence::Presence`): who is on without a session or an account.
+    pub presence: crate::presence::Presence,
+    /// Whether the machine of the live session sends a picture (`None`
+    /// before its capabilities arrived). False when it shares without video.
+    pub peer_video: Mutex<Option<bool>>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -111,6 +117,10 @@ pub(crate) fn start_engine(app: &AppHandle) -> CmdResult<EngineStatusDto> {
                     status.host_state != "Idle",
                 );
                 *guard = None; // drop the zombie handle
+                // Its sessions died with it: no machine stays "in session"
+                // here (ADR-017 — it would never be reported gone).
+                services.presence.sessions_ended();
+                forget_peer_video(app);
                 Some(replay)
             }
             None => None,
@@ -215,6 +225,15 @@ pub(crate) fn start_engine(app: &AppHandle) -> CmdResult<EngineStatusDto> {
     Ok(status)
 }
 
+/// Nothing is known about whether the session's machine sends a picture —
+/// at session start, at session end, and when the engine is replaced.
+fn forget_peer_video(app: &AppHandle) {
+    *app.state::<AppServices>()
+        .peer_video
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
 /// Map one engine event onto a Tauri event. Returns false when the engine
 /// event channel closed (forwarder exits).
 fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
@@ -230,24 +249,47 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             // ADR-006 B3: a host consent prompt that fell back to Online
             // without an accept or an explicit reject was a TIMEOUT — cool
             // the controller down so an unanswered prompt cannot be
-            // re-spammed.
-            if machine == "Host" && state == "Online" {
+            // re-spammed. The engine names the role with
+            // `MachineKind::name()` (lowercase); comparing against "Host"
+            // never matched, so the cooldown never fired until 2026-11-27.
+            if machine == node_runtime::MachineKind::Host.name() && state == "Online" {
                 let now = crate::chat::now_ms();
                 let services = app.state::<AppServices>();
                 let mut trust = services.trust.lock().expect("trust state");
-                trust.sweep(now);
-                // ADR-013 P2 (security review finding 1): the prompt's
-                // account claim dies WITH the prompt — a later accept for a
-                // different machine (e.g. a paired auto-accept) must never
-                // arm a remembered account intent the user never answered.
-                trust.prompt_account = None;
-                if let Some((controller, accepted, rejected)) = trust.prompt.take()
-                    && !accepted
-                    && !rejected
-                    && !trust.blocked(&controller, now)
-                {
-                    trust.block(&controller, now + crate::chat::TIMEOUT_COOLDOWN_MS);
-                }
+                trust.note_host_back_online(now);
+            }
+            // A host back at rest (no session): whoever last asked to
+            // control it was reported online at the request, and a request
+            // that was declined, timed out or cancelled never reported
+            // anything else — say what presence knows about it now.
+            if machine == node_runtime::MachineKind::Host.name()
+                && matches!(state.as_str(), "Online" | "Idle" | "Disconnected")
+                && let Some(asker) = app.state::<AppServices>().presence.take_consent()
+            {
+                let online = app
+                    .state::<AppServices>()
+                    .presence
+                    .is_online(&asker, crate::chat::now_ms());
+                emit(
+                    events::PEER,
+                    Some(serde_json::json!({ "device_id": asker, "online": online })),
+                );
+            }
+            // ADR-006: a connect that never established owes nothing any
+            // more. The controller back at rest after it (Disconnected —
+            // where a refused, timed-out, cancelled or ended connect lands)
+            // drops its owed pairing offer; an established one already
+            // consumed it. Left behind, the flag could pass for the next
+            // session's — the machine it named, now controlling us
+            // (security review 2026-11-28). Not Idle: a connect queued
+            // while the role cannot register is still owed when the
+            // watchdog drops the role to Idle and re-drives it.
+            if machine == node_runtime::MachineKind::Controller.name() && state == "Disconnected" {
+                app.state::<AppServices>()
+                    .trust
+                    .lock()
+                    .expect("trust state")
+                    .owed_pair_offer = None;
             }
             emit(
                 events::STATE,
@@ -258,6 +300,7 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
         }
         EngineEvent::ConsentRequested {
             controller_device_id,
+            canonical_id,
             session_id,
             ai_session,
             pairing_proof_hex,
@@ -265,6 +308,18 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             message_id,
             account_proof,
         } => {
+            // Not an honest machine (security review, 2026-11-29): ids are
+            // minted lower-case and every connect path normalizes what a
+            // person types. The signaling service takes a code in any case,
+            // so an alias spelling could otherwise speak as a trusted
+            // machine's id once normalized here. Refused, no prompt.
+            if !canonical_id {
+                eprintln!(
+                    "[consent] refused: a machine code spelled other than as minted ({controller_device_id:?})"
+                );
+                let _ = with_engine(app, |handle| handle.send(EngineCmd::ConsentReject));
+                return true;
+            }
             // ADR-006: silent auto-accept requires a VALID pairing proof.
             // The bare device id proves nothing — ids are claimable through
             // the presence-tombstone window minutes after a machine goes
@@ -278,7 +333,7 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             };
             let pairing = crate::chat::pairing_for(app, &controller_device_id);
             let paired = pairing.is_some();
-            let verified = pairing
+            let proof_ok_pairing = pairing
                 .as_ref()
                 .map(|p| {
                     node_runtime::pairing_proof::verify_pairing_proof(
@@ -292,13 +347,23 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                     )
                 })
                 .unwrap_or(false);
+            // The same diagnostic for a request that carries no account
+            // proof at all (was it never attached, or stripped on the way?).
+            if account_proof.is_none() {
+                eprintln!(
+                    "[consent] {controller_device_id}: no account proof on the request \
+                     (pairing proof ok: {proof_ok_pairing}, paired: {paired})"
+                );
+            }
             // ADR-013 P2: account-scope proof — the Ed25519 signature must
             // verify (self-certifying installation id, domain-bound,
             // fresh) AND the installation must be a machine of OUR account
-            // (the directory poller's snapshot). Signature-valid-but-
-            // unknown installations get NO upgrade — they fall through to
-            // the ordinary unpaired prompt path.
-            let account = account_proof.as_ref().and_then(|proof| {
+            // (the directory poller's snapshot) asking with the code the
+            // directory lists for it (security review, S2: an account
+            // machine vouches only for ITSELF). Signature-valid-but-unknown
+            // installations get NO upgrade — they fall through to the
+            // ordinary unpaired prompt path.
+            let proven_installation = account_proof.as_ref().and_then(|proof| {
                 let signature_ok = node_runtime::account_proof::verify_account_proof(
                     Some(proof),
                     &controller_device_id,
@@ -307,32 +372,96 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                     &message_id,
                     crate::chat::now_ms(),
                 );
-                if !signature_ok {
-                    return None;
-                }
-                app.state::<AppServices>()
+                let listed = app
+                    .state::<AppServices>()
                     .account_directory
-                    .lookup(&proof.installation_id)
-                    .map(|label| {
-                        serde_json::json!({
-                            "installation_id": proof.installation_id,
-                            "label": label,
-                        })
-                    })
+                    .member_asks_as(&proof.installation_id, &controller_device_id);
+                // One line per request that claims the account: which of the
+                // two checks failed is otherwise invisible on a real machine.
+                eprintln!(
+                    "[consent] {controller_device_id}: account proof from {} — signature \
+                     {signature_ok}, a listed machine of this account asking as this code \
+                     {listed}",
+                    &proof.installation_id[..proof.installation_id.len().min(12)]
+                );
+                (signature_ok && listed).then(|| proof.installation_id.clone())
             });
-            let mut proof_ok = false;
-            if !verified
-                && let Some(account_claim) = account.as_ref()
-                && let Some(installation_id) = account_claim
-                    .get("installation_id")
-                    .and_then(|v| v.as_str())
-                && crate::chat::has_account_intent(app, installation_id)
+            // A verified reconnect that also proves a current membership
+            // marks the row (security review, S3): a pairing made before
+            // the account, or with a machine that shares off (it lists no
+            // code, so the poll cannot mark it), becomes one that ends with
+            // the membership.
+            if proof_ok_pairing
+                && let (Some(row), Some(installation)) =
+                    (pairing.as_ref(), proven_installation.as_deref())
+                && row.account_installation.as_deref() != Some(installation)
             {
-                // Consent-once honored: a remembered account machine
-                // connects silently (like a proven pairing). The accept's
-                // remember choice also completes the pairing ceremony, so
-                // later connects ride the stronger pairing proof.
+                crate::chat::mark_pairing_account(app, &controller_device_id, installation);
+            }
+            // ADR-019 (security review, B1): a pairing made with a machine
+            // of the account vouches only while that machine is IN the
+            // account — a removed machine keeps its copy of the secret, and
+            // the proof would otherwise outlive the membership. Such a
+            // request falls through to the account check and then the
+            // prompt, like a stranger's.
+            let verified = proof_ok_pairing
+                && pairing.as_ref().is_some_and(|p| {
+                    crate::chat::pairing_still_trusted(app, p, &controller_device_id)
+                });
+            // The account path (security review, S2): only when no pairing
+            // row exists for this code, or the row is this very
+            // installation's own — never over a row another installation
+            // made or a human made before the account.
+            let account = if crate::chat::account_path_allowed(
+                pairing.as_ref(),
+                proven_installation.as_deref(),
+            ) {
+                proven_installation.as_deref().and_then(|installation| {
+                    app.state::<AppServices>()
+                        .account_directory
+                        .lookup(installation)
+                        .map(|label| {
+                            serde_json::json!({
+                                "installation_id": installation,
+                                "label": label,
+                            })
+                        })
+                })
+            } else {
+                None
+            };
+            let mut proof_ok = false;
+            // ADR-019 (2026-11-29): a machine of this account is trusted
+            // with NO prompt. The proof was verified above and the
+            // installation is in our own directory snapshot, so the
+            // account itself vouches for it — the owner's rule is "machines
+            // in my account may connect". Until this change the first
+            // connect still prompted ("consent once", keyed to the
+            // installation id); that consent-once list is no longer read.
+            if !verified && account.is_some() {
+                // The accept's remember choice completes the pairing
+                // ceremony, so later connects ride the stronger pairing
+                // proof and the sealed inbox reaches this machine.
                 proof_ok = crate::chat::auto_accept_account(app);
+                if proof_ok {
+                    let installation = account
+                        .as_ref()
+                        .and_then(|a| a.get("installation_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?")
+                        .to_owned();
+                    eprintln!(
+                        "[consent] {controller_device_id}: accepted without a prompt — a \
+                         machine of this account ({installation})"
+                    );
+                    // Remembered for the offer: the pairing is marked as
+                    // account-made, so it ends with the membership (B1).
+                    app.state::<AppServices>()
+                        .trust
+                        .lock()
+                        .expect("trust state")
+                        .accepted_account = Some((controller_device_id.clone(), installation));
+                }
             }
             if verified {
                 // RD-023 (user decision 2, 2026-10-24) + ADR-006 proof:
@@ -396,6 +525,9 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                     return true;
                 }
                 trust.prompt = Some((controller_device_id.clone(), false, false));
+                // When it went up: the timeout cooldown (ADR-006 B3) must
+                // tell an expired prompt from one the requester cancelled.
+                trust.prompt_shown_ms = now;
                 // The account prompt's Always/Decline keys on the PROVEN
                 // installation id, not the (rotatable) signaling id.
                 trust.prompt_account = account
@@ -442,7 +574,7 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             // controller's PairOffer arrives only after the session
             // establishes, so RECORD the decision now and apply it when the
             // offer lands (see PairOfferReceived below).
-            let prompt_account = {
+            let claim_and_account = {
                 let services = app.state::<AppServices>();
                 let mut trust = services.trust.lock().expect("trust state");
                 if let Some((_, accepted, _)) = trust.prompt.as_mut() {
@@ -458,11 +590,24 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                     .prompt
                     .as_ref()
                     .is_some_and(|(c, _, _)| c == &controller_device_id);
-                trust
+                // ADR-019 (security review): an accept the HOST made on
+                // account trust — nobody clicked — must not arm a standing
+                // "Always allow": the in-session decision above completes
+                // this pairing, and a leftover intent would let a later
+                // "Allow once" (even for an impostor of the code, or for
+                // the machine after it left the account) record a pairing
+                // that outlives the membership.
+                let accepted_as_account = trust
+                    .accepted_account
+                    .as_ref()
+                    .is_some_and(|(c, _)| c == &controller_device_id);
+                let claim = trust
                     .prompt_account
                     .take()
-                    .filter(|_| claim_is_for_this_prompt)
+                    .filter(|_| claim_is_for_this_prompt);
+                (claim, accepted_as_account)
             };
+            let (prompt_account, accepted_as_account) = claim_and_account;
             // ADR-006 amendment (2026-10-28): "Always allow" is durable at
             // click time. The in-memory decision above dies with the
             // session — if the controller's PairOffer is lost to a short
@@ -472,7 +617,7 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             // again" bug). "Allow once" neither arms nor revokes: a
             // standing Always survives it; only Decline or removing the
             // machine in Trusted machines revokes.
-            if remember {
+            if remember && !accepted_as_account {
                 crate::chat::remember_intent(app, &controller_device_id);
             }
             // ADR-013 P2: "Always allow" on an ACCOUNT prompt additionally
@@ -486,24 +631,44 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             session_id,
             peer,
             peer_name,
+            we_are_controller,
         } => {
+            // A new session: whether its machine sends a picture is not
+            // known until its capabilities arrive.
+            forget_peer_video(app);
             // RD-023 + ADR-006 amendment (2026-10-28): offer pairing only
             // when THIS machine is the controller of the session. The owed
-            // flag was set by our own connect command for this peer; a
-            // host-side establish (we're being controlled) has none — the
-            // host must never mint/offer pairings toward its controller
-            // (spurious offers cross-wired the two sides' secrets and
-            // could strand both at endless prompts).
+            // flag was set by our own connect for this peer (the window's,
+            // the assistant's `connect` tool, or the `--mcp` bridge — all
+            // through `chat::owe_pair_offer`); a host-side establish (we're
+            // being controlled) offers nothing — the host must never
+            // mint/offer pairings toward its controller (spurious offers
+            // cross-wired the two sides' secrets and could strand both at
+            // endless prompts).
+            // The role is the node's word (`we_are_controller`), not the
+            // flag's: until 2026-11-28 the flag alone stood for it, and a
+            // connect that never established left its flag behind for the
+            // next session — the machine it named, now controlling us
+            // (security review 2026-11-28). A flag for another peer is
+            // left in place: that peer's own connect may still be in
+            // flight.
             let controller_session = {
                 let services = app.state::<AppServices>();
                 let mut trust = services.trust.lock().expect("trust state");
-                trust
-                    .owed_pair_offer
-                    .take()
-                    .is_some_and(|owed| Some(owed) == peer)
+                let applies = crate::chat::owed_offer_applies(
+                    trust.owed_pair_offer.as_deref(),
+                    peer.as_deref(),
+                    we_are_controller,
+                );
+                applies && trust.owed_pair_offer.take().is_some()
             };
             if controller_session && let Some(peer) = peer.as_deref() {
                 crate::chat::offer_pairing_if_new(app, peer);
+            }
+            // ADR-017: a live session vouches for the peer until it ends —
+            // its beacons falling silent meanwhile must not show it gone.
+            if let Some(peer) = peer.as_deref() {
+                app.state::<AppServices>().presence.session_started(peer);
             }
             // ADR-009: the controller caches the host's display name
             // (accept.host_name) onto its pairing row — the trusted-host
@@ -532,7 +697,9 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                 trust.decision = None;
                 trust.prompt = None;
                 trust.prompt_account = None;
+                trust.accepted_account = None;
             }
+            forget_peer_video(app);
             emit(
                 events::SESSION_ENDED,
                 Some(
@@ -540,22 +707,58 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                 ),
             )
         }
-        EngineEvent::PeerOnline { device_id } => emit(
-            events::PEER,
-            Some(serde_json::json!({ "device_id": device_id, "online": true })),
-        ),
-        EngineEvent::PeerOffline { device_id } => emit(
-            events::PEER,
-            Some(serde_json::json!({ "device_id": device_id, "online": false })),
-        ),
+        EngineEvent::PeerOnline { device_id } => {
+            // The session's own presence, from the request on (ADR-017
+            // remembers who asked, until the host is back at rest).
+            app.state::<AppServices>()
+                .presence
+                .consent_requested(&device_id);
+            emit(
+                events::PEER,
+                Some(serde_json::json!({ "device_id": device_id, "online": true })),
+            )
+        }
+        EngineEvent::PeerOffline { device_id } => {
+            // The session ended, but the machine may still be right there:
+            // while its beacons arrive (`presence.rs`) it stays online in
+            // the list — only a machine gone silent shows offline.
+            let services = app.state::<AppServices>();
+            services.presence.session_ended(&device_id);
+            let online = services.presence.is_online(
+                &crate::store::normalize_machine_code(&device_id),
+                crate::chat::now_ms(),
+            );
+            emit(
+                events::PEER,
+                Some(serde_json::json!({ "device_id": device_id, "online": online })),
+            )
+        }
         EngineEvent::HostCaps { monitors } => emit(
             events::CAPS,
             Some(serde_json::json!({ "origin": "host", "monitors": monitors })),
         ),
-        EngineEvent::PeerCaps { monitors } => emit(
-            events::CAPS,
-            Some(serde_json::json!({ "origin": "peer", "monitors": monitors })),
-        ),
+        EngineEvent::PeerCaps { monitors, video } => {
+            // Whether the other machine sends a picture at all — it may share
+            // without video. Kept for the screenshot tools, which say so
+            // instead of "no live session" when no frame ever arrives. Only
+            // a session this machine CONTROLS says that: when this machine is
+            // the host, the "peer" is the controller, which sends no picture.
+            let services = app.state::<AppServices>();
+            let we_control = services
+                .engine
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .is_some_and(|handle| handle.status().controller_state == "Connected");
+            *services
+                .peer_video
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = we_control.then_some(video);
+            emit(
+                events::CAPS,
+                Some(serde_json::json!({ "origin": "peer", "monitors": monitors, "video": video })),
+            )
+        }
         EngineEvent::Diagnostics { snapshot } => emit(
             events::DIAGNOSTICS,
             Some(serde_json::json!({ "snapshot": snapshot })),
@@ -612,18 +815,24 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
             // ADR-006: apply the owner's "Always allow" when the offer
             // lands — this session's click (trust.decision) or a standing
             // intent from an earlier click whose offer was lost (2026-10-28
-            // amendment; both are explicit human choices for this device
-            // id). Anything else → drop un-acked (the controller's pending
-            // offer expires client-side; nothing is stored).
-            let (click_remembered, peer_name) = {
+            // amendment). Since ADR-019 an account machine's silently
+            // accepted session lands here too (trust.accepted_account names
+            // the installation, and the row is marked account-made).
+            // Anything else → drop un-acked (the controller's pending offer
+            // expires client-side; nothing is stored).
+            let (click_remembered, peer_name, account) = {
                 let services = app.state::<AppServices>();
                 let mut trust = services.trust.lock().expect("trust state");
-                match trust
+                let decision = trust
                     .decision
-                    .take_if(|(controller, _, _)| controller == &controller_device_id)
-                {
-                    Some((_, remember, name)) => (remember, name),
-                    None => (false, None),
+                    .take_if(|(controller, _, _)| controller == &controller_device_id);
+                let account = trust
+                    .accepted_account
+                    .take_if(|(controller, _)| controller == &controller_device_id)
+                    .map(|(_, installation)| installation);
+                match decision {
+                    Some((_, remember, name)) => (remember, name, account),
+                    None => (false, None, account),
                 }
             };
             let remember =
@@ -632,8 +841,13 @@ fn forward_event(app: &AppHandle, event: EngineEvent) -> bool {
                 // Human-backed: a stale secret (controller reinstall, lost
                 // ack) is replaced instead of refused, so one Always-click
                 // re-pairs instead of prompting forever.
-                let live =
-                    crate::chat::record_pairing(app, &controller_device_id, &secret_hex, true);
+                let live = crate::chat::record_pairing(
+                    app,
+                    &controller_device_id,
+                    &secret_hex,
+                    true,
+                    account.as_deref(),
+                );
                 // ADR-009: label the host-role row with the controller's
                 // machine display name from the consent prompt.
                 if live && let Some(name) = peer_name.as_deref() {
@@ -743,6 +957,9 @@ pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> CmdResult<SettingsD
     let services = app.state::<AppServices>();
     let mut store = services.store.lock().expect("store");
     let next = AppSettings {
+        // ADR-019 step 3: not the window's to set — carried over.
+        chat_peer_id: store.settings().chat_peer_id.clone(),
+        chat_peer_proof: store.settings().chat_peer_proof.clone(),
         device_id: store.settings().device_id.clone(),
         device_name: patch.device_name,
         // URL/token changes apply on next engine start (the signaling
@@ -904,30 +1121,18 @@ pub fn connect(app: AppHandle, args: ConnectArgs) -> CmdResult<()> {
     // just claim the (claimable) device id.
     let pairing_secret =
         crate::chat::pairing_for(&app, &code).map(|p| crate::chat::PairingSecret(p.secret_hex));
-    // ADR-013 P2: a live swarm membership signs the connect_request with
-    // the account proof — a host of the SAME account that knows this
-    // installation in its directory trusts it (prompt once, then
-    // silently). No membership = the field stays absent, as on pre-P2
-    // controllers; a pairing proof still wins where one exists.
-    let account_prover = {
-        let services = app.state::<AppServices>();
-        match services.swarm.current() {
-            crate::swarm::SwarmState::Joined { .. } => {
-                crate::swarm::SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore)
-                    .ok()
-                    .map(|identity| std::sync::Arc::new(identity.account_prover()))
-            }
-            _ => None,
-        }
-    };
+    // ADR-013 P2 / ADR-019: a signed-in machine's connect carries the
+    // account proof — a host of the same account that knows this
+    // installation in its directory accepts it with no prompt. No sign-in
+    // = the field stays absent, as on pre-P2 controllers; a pairing proof
+    // still wins where one exists. Every connect path uses the same
+    // helper (the window here, the assistant's tool, the bridge).
+    let account_prover = crate::swarm::account_prover(&app);
     // ADR-006 amendment (2026-10-28): this connect owes the session an
     // outbound pairing offer — consumed at establishment to send it from
-    // the CONTROLLER side only (see SessionEstablished).
-    {
-        let services = app.state::<AppServices>();
-        services.trust.lock().expect("trust state").owed_pair_offer =
-            Some(crate::store::normalize_machine_code(&code));
-    }
+    // the CONTROLLER side only (see SessionEstablished). The assistant's
+    // `connect` tool and the `--mcp` bridge owe it through the same call.
+    crate::chat::owe_pair_offer(&app, &code);
     with_engine(&app, |handle| {
         handle.send(EngineCmd::Connect {
             code,
@@ -1056,7 +1261,7 @@ pub fn list_monitors(app: AppHandle) -> CmdResult<serde_json::Value> {
 
 // -- machine chat + pairing (ADR-005, RD-022/RD-023) -----------------------
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ChatSendArgs {
     pub code: String,
     pub text: String,
@@ -1078,33 +1283,66 @@ pub fn chat_send(app: AppHandle, args: ChatSendArgs) -> CmdResult<()> {
     if text.is_empty() {
         return Err("empty message".to_owned());
     }
+    // Addressed to the peer's assistant: text that looks like a machine's
+    // own refusal would be shown there without waking one (2026-11-29).
+    if args.agent && crate::chat::imitates_a_refusal(text) {
+        return Err(format!(
+            "chat_send refused: {}",
+            crate::chat::REFUSAL_LOOKALIKE
+        ));
+    }
     // Local perspective: the human typed it, addressed to the peer's
     // assistant ("to-agent" renders as "you → their assistant"). The
-    // local assistant authoring a message records "agent" on its own path.
+    // local assistant records the same "to-agent" for an instruction it
+    // sends on the human's behalf, and "agent" for its own replies.
     let sender = if args.agent { "to-agent" } else { "user" };
-    crate::chat::record_outgoing(&app, &code, sender, text);
-    let (in_session, base_url, token, me) = {
+    // A live session WITH THAT MACHINE (either side — the session peer comes
+    // from the SessionEstablished event). Not "any session": the session's
+    // channel has no addressee, so a message for another machine would reach
+    // the machine the session is with (found by review with step 3, which put
+    // a room machine's agent box on its page while a session ran elsewhere).
+    let (with_session, base_url, token, me) = {
         let services = app.state::<AppServices>();
         let store = services.store.lock().expect("store");
-        let in_session = services
+        let with_session = services
             .engine
             .lock()
             .expect("engine slot")
             .as_ref()
             .is_some_and(|handle| {
                 let s = handle.status();
-                s.controller_state == "Connected" && s.session_id.is_some()
-                    || s.host_state == "Connected"
+                s.session_id.is_some()
+                    && s.session_peer.as_deref() == Some(code.as_str())
+                    && (s.controller_state == "Connected" || s.host_state == "Connected")
             });
         let settings = store.settings().clone();
         (
-            in_session,
+            with_session,
             settings.signaling_base_url,
             settings.device_token,
             settings.device_id,
         )
     };
-    if in_session {
+    // ADR-019 step 3: a machine of this room answers its agent box with no
+    // session too — a direct message over the room's chat. The conversation's
+    // line is kept BEFORE the ask goes out, carrying its call id; a machine
+    // that is not of this room keeps the old answer.
+    if args.agent && !with_session {
+        let ask = match crate::agent_dm::prepare_ask(&app, &code, text) {
+            Ok(ask) => ask,
+            Err(reason) if crate::agent_dm::is_room_machine(&app, &code) => return Err(reason),
+            Err(_) => {
+                return Err(
+                    "their assistant only answers during a session — connect to that machine first"
+                        .to_owned(),
+                );
+            }
+        };
+        crate::chat::record_outgoing_ask(&app, &code, ask.text(), ask.call());
+        return crate::agent_dm::send_ask(&app, ask);
+    }
+    crate::chat::record_outgoing(&app, &code, sender, text);
+    if with_session {
         return with_engine(&app, |handle| {
             handle
                 .send(EngineCmd::ChatSend {
@@ -1119,12 +1357,6 @@ pub fn chat_send(app: AppHandle, args: ChatSendArgs) -> CmdResult<()> {
     // fan-out. The human offline "to-agent" verb stays refused: waking a
     // peer's assistant from a casual offline ask is not a behavior this
     // command should grow silently. Refuse rather than mislead.
-    if args.agent {
-        return Err(
-            "their assistant only answers during a session — connect to that machine first"
-                .to_owned(),
-        );
-    }
     crate::chat::inbox_send(&app, &base_url, &token, &me, &code, text)
 }
 
