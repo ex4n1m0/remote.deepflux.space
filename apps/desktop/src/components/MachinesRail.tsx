@@ -36,6 +36,10 @@ export interface MachineRow {
   pending: boolean;
   /** ADR-010: surfaced by the discovery list (not paired yet). */
   fromDirectory: boolean;
+  /** ADR-019 step 3: the machine is in THIS machine's room — it is in the
+   * account's room-scoped list, paired or not. Its agent answers its box
+   * with no screen session (a direct message over the room's chat). */
+  inRoom: boolean;
 }
 
 /** The trusted-host list as rail rows: name cached from the wire (or the
@@ -56,6 +60,7 @@ export function machinesFromPairings(
     trusted: !p.pending_ack,
     pending: p.pending_ack,
     fromDirectory: false,
+    inRoom: false,
   }));
 }
 
@@ -92,6 +97,9 @@ export function unifiedMachines(
         existing.name = m.label; // placeholder name — the account's label is real
       }
       existing.online = existing.online === true || online;
+      // ADR-019 step 3: paired AND of this room — the usual case after one
+      // Control (the accept completes the pairing).
+      existing.inRoom = true;
       continue;
     }
     const row: MachineRow = {
@@ -103,6 +111,7 @@ export function unifiedMachines(
       trusted: false,
       pending: false,
       fromDirectory: true,
+      inRoom: true,
     };
     byCode.set(device, row);
     rows.push(row);

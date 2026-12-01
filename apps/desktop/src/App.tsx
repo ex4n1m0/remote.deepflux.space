@@ -48,6 +48,7 @@ import { AccountGate } from "./components/AccountGate";
 import { RoomGate } from "./components/RoomGate";
 import { AssistantPanel } from "./components/AssistantPanel";
 import { AgentChat } from "./components/AgentChat";
+import { machineTalk, TALK_WAITING } from "./components/machineTalk";
 import { Conversation } from "./components/Conversation";
 import { SessionCard } from "./components/ControllerPanel";
 import { DiagnosticsOverlay } from "./components/DiagnosticsOverlay";
@@ -256,6 +257,23 @@ export default function App() {
     ui.controllerState === "Connected" &&
     sessionCode !== null &&
     sessionCode === selected?.code;
+  // ADR-019 step 3: what the selected machine's page carries. A machine of
+  // this room answers its agent box with no screen session — a direct
+  // message over the room's chat — once this machine's room chat is up.
+  const sessionWithSelected = !!selected &&
+    ((ui.controllerState === "Connected" && sessionCode === selected.code) ||
+      (ui.hostState === "Connected" && ui.sessionPeer === selected.code));
+  const roomChatUp =
+    !!humanRooms.state?.joined &&
+    !!humanRooms.state.room &&
+    (humanRooms.state.status === "hosting" || humanRooms.state.status === "connected");
+  const talk = selected
+    ? machineTalk({
+        inRoom: selected.inRoom,
+        sessionLive: sessionWithSelected,
+        roomChatUp,
+      })
+    : null;
 
   const share = async () => {
     if (await ensureEngine()) {
@@ -477,20 +495,24 @@ export default function App() {
                     Control
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="machine-agent"
-                  disabled={connectedToSelected}
-                  onClick={() => void controlMachine(selected.code, true)}
-                  title={
-                    connectedToSelected
-                      ? "This machine's assistant is already reachable — its chat box is below"
-                      : "Give this machine's assistant a task — no screen"
-                  }
-                >
-                  <Icon name="bot" />
-                  Agent
-                </button>
+                {/* A machine of this room (paired or not) needs no session for
+                  * its assistant — its box is on the page (ADR-019 step 3). */}
+                {!selected.inRoom ? (
+                  <button
+                    type="button"
+                    className="machine-agent"
+                    disabled={connectedToSelected}
+                    onClick={() => void controlMachine(selected.code, true)}
+                    title={
+                      connectedToSelected
+                        ? "This machine's assistant is already reachable — its chat box is below"
+                        : "Give this machine's assistant a task — no screen"
+                    }
+                  >
+                    <Icon name="bot" />
+                    Agent
+                  </button>
+                ) : null}
                 {/* Only paired machines have a stored row to forget — a
                  * discovered row just reappears on the next refresh. */}
                 {!selected.fromDirectory ? (
@@ -507,19 +529,24 @@ export default function App() {
             </div>
           )}
 
-          {/* Agent box (session-gated, its own surface): the peer
-           * machine's assistant is reachable only while a live session
-           * with THIS machine exists — controller side (we connected to
-           * it, either verb) or host side (it connected to us; the
-           * session peer comes from the SessionEstablished event). Out of
-           * session the inbox carries no agent bit, so the backend would
-           * refuse anyway. */}
-          {!!selected &&
-          ((ui.controllerState === "Connected" && sessionCode === selected.code) ||
-            (ui.hostState === "Connected" && ui.sessionPeer === selected.code)) ? (
+          {/* Agent box (its own surface). With a live session with the
+           * machine — controller side or host side — it rides the
+           * session. A machine of THIS room answers it with no session
+           * too, over the room's chat (ADR-019 step 3); until this
+           * machine's room chat is up, one line says so. */}
+          {selected && talk?.kind === "agent" ? (
             <AgentChat name={selected.name} chat={chat} />
           ) : null}
-          <Conversation name={selected?.name ?? null} chat={chat} />
+          {selected && talk?.kind === "waiting" ? (
+            <p className="muted machine-meta" role="status">
+              {selected.name} {TALK_WAITING}
+            </p>
+          ) : null}
+          {/* The human conversation. A machine of this room has none here:
+           * people in a room talk in the room. */}
+          {talk?.kind === "conversation" ? (
+            <Conversation name={selected?.name ?? null} chat={chat} />
+          ) : null}
 
           {endCopy && ui.controllerState === "Disconnected" ? (
             <div className="banner banner-info" role="status">

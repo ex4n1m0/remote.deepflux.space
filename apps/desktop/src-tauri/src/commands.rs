@@ -928,6 +928,9 @@ pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> CmdResult<SettingsD
     let services = app.state::<AppServices>();
     let mut store = services.store.lock().expect("store");
     let next = AppSettings {
+        // ADR-019 step 3: not the window's to set — carried over.
+        chat_peer_id: store.settings().chat_peer_id.clone(),
+        chat_peer_proof: store.settings().chat_peer_proof.clone(),
         device_id: store.settings().device_id.clone(),
         device_name: patch.device_name,
         // URL/token changes apply on next engine start (the signaling
@@ -1264,29 +1267,53 @@ pub fn chat_send(app: AppHandle, args: ChatSendArgs) -> CmdResult<()> {
     // local assistant records the same "to-agent" for an instruction it
     // sends on the human's behalf, and "agent" for its own replies.
     let sender = if args.agent { "to-agent" } else { "user" };
-    crate::chat::record_outgoing(&app, &code, sender, text);
-    let (in_session, base_url, token, me) = {
+    // A live session WITH THAT MACHINE (either side — the session peer comes
+    // from the SessionEstablished event). Not "any session": the session's
+    // channel has no addressee, so a message for another machine would reach
+    // the machine the session is with (found by review with step 3, which put
+    // a room machine's agent box on its page while a session ran elsewhere).
+    let (with_session, base_url, token, me) = {
         let services = app.state::<AppServices>();
         let store = services.store.lock().expect("store");
-        let in_session = services
+        let with_session = services
             .engine
             .lock()
             .expect("engine slot")
             .as_ref()
             .is_some_and(|handle| {
                 let s = handle.status();
-                s.controller_state == "Connected" && s.session_id.is_some()
-                    || s.host_state == "Connected"
+                s.session_id.is_some()
+                    && s.session_peer.as_deref() == Some(code.as_str())
+                    && (s.controller_state == "Connected" || s.host_state == "Connected")
             });
         let settings = store.settings().clone();
         (
-            in_session,
+            with_session,
             settings.signaling_base_url,
             settings.device_token,
             settings.device_id,
         )
     };
-    if in_session {
+    // ADR-019 step 3: a machine of this room answers its agent box with no
+    // session too — a direct message over the room's chat. The conversation's
+    // line is kept BEFORE the ask goes out, carrying its call id; a machine
+    // that is not of this room keeps the old answer.
+    if args.agent && !with_session {
+        let ask = match crate::agent_dm::prepare_ask(&app, &code, text) {
+            Ok(ask) => ask,
+            Err(reason) if crate::agent_dm::is_room_machine(&app, &code) => return Err(reason),
+            Err(_) => {
+                return Err(
+                    "their assistant only answers during a session — connect to that machine first"
+                        .to_owned(),
+                );
+            }
+        };
+        crate::chat::record_outgoing_ask(&app, &code, ask.text(), ask.call());
+        return crate::agent_dm::send_ask(&app, ask);
+    }
+    crate::chat::record_outgoing(&app, &code, sender, text);
+    if with_session {
         return with_engine(&app, |handle| {
             handle
                 .send(EngineCmd::ChatSend {
@@ -1301,12 +1328,6 @@ pub fn chat_send(app: AppHandle, args: ChatSendArgs) -> CmdResult<()> {
     // fan-out. The human offline "to-agent" verb stays refused: waking a
     // peer's assistant from a casual offline ask is not a behavior this
     // command should grow silently. Refuse rather than mislead.
-    if args.agent {
-        return Err(
-            "their assistant only answers during a session — connect to that machine first"
-                .to_owned(),
-        );
-    }
     crate::chat::inbox_send(&app, &base_url, &token, &me, &code, text)
 }
 

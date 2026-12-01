@@ -1,7 +1,10 @@
 /** Agent chat box: YOUR line to the peer machine's assistant, and its
- * replies — in its own box, separate from the human Conversation. It
- * exists only while a live session with that machine is ongoing (the
- * offline inbox carries no agent bit, so the backend would refuse).
+ * replies — in its own box, separate from the human Conversation. It is
+ * on a machine's page while a live session with that machine is ongoing,
+ * and — for a machine of this room — whenever this machine's room chat
+ * is up: the message then travels as a direct message between the two
+ * chat nodes (ADR-019 step 3). A message that could not be sent says so
+ * under the box, and the text comes back.
  * Give the assistant instructions; it executes them ON that machine and
  * answers here. Attach the visual ("Show the screen" on the session
  * card) to watch what it does; closing that window returns here. */
@@ -21,6 +24,7 @@ export function AgentChat({
   chat: ChatBinding;
 }) {
   const [draft, setDraft] = useState("");
+  const [error, setError] = useState<string | null>(null);
   const logRef = useRef<HTMLDivElement | null>(null);
 
   const lines = chat.lines.filter((line) => AGENT_SENDERS.has(line.sender));
@@ -33,7 +37,16 @@ export function AgentChat({
     const text = draft.trim();
     if (!text || chat.sending) return;
     setDraft("");
-    await chat.send(text, true);
+    setError(null);
+    try {
+      await chat.send(text, true);
+    } catch (err) {
+      // Not sent (its chat has not joined the room yet, this room's chat
+      // is down…): said here, and the text comes back.
+      setError(err instanceof Error ? err.message : String(err));
+      // Only if nothing newer was typed meanwhile.
+      setDraft((current) => current || text);
+    }
   };
 
   return (
@@ -86,6 +99,11 @@ export function AgentChat({
           Send
         </button>
       </div>
+      {error ? (
+        <p className="hint form-error" role="alert">
+          {error}
+        </p>
+      ) : null}
     </div>
   );
 }

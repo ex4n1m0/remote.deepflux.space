@@ -1202,15 +1202,51 @@ impl core::fmt::Debug for StartReply {
     }
 }
 
+/// A chat identity as the account server takes it (its heartbeat schema):
+/// a libp2p Ed25519 peer id — `12D3KooW` and 44 base58 characters (no 0,
+/// O, I, l).
+fn is_chat_peer_id(value: &str) -> bool {
+    value.len() == 52
+        && value.starts_with("12D3KooW")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'))
+}
+
+/// Its proof: an Ed25519 signature as base64 — 88 characters ending in `==`.
+pub(crate) fn is_chat_peer_proof(value: &str) -> bool {
+    value.len() == 88
+        && value.ends_with("==")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+#[derive(Clone)]
 struct TrackerClient {
     base: String,
     agent: ureq::Agent,
+    /// ADR-019 step 3: this machine's chat identity and its proof, said in
+    /// each heartbeat while the chat node is up.
+    chat_identity: Option<(String, String)>,
 }
 
 impl TrackerClient {
+    /// Say this chat identity, with its proof, in every heartbeat.
+    fn with_chat_identity(mut self, peer: Option<String>, proof: Option<String>) -> Self {
+        self.chat_identity = match (peer, proof) {
+            (Some(peer), Some(proof)) if is_chat_peer_id(&peer) && is_chat_peer_proof(&proof) => {
+                Some((peer, proof))
+            }
+            _ => None,
+        };
+        self
+    }
+
     fn new() -> Self {
         Self {
             base: tracker_url().trim_end_matches('/').to_owned(),
+            chat_identity: None,
             // Same schannel connector + timeout + UA as
             // `node_runtime::http::https_agent` (the workspace TLS rule),
             // built here because enrollment must also pin `redirects(0)`:
@@ -1490,6 +1526,14 @@ impl TrackerClient {
             RoomField::NoRoom => fields["roomId"] = serde_json::Value::Null,
             RoomField::Unreported => {}
         }
+        // ADR-019 step 3: the identity of this machine's chat node, with its
+        // proof, so the machines of the room can talk to this machine's
+        // agent. Said in EVERY heartbeat while the node is up: one that does
+        // not say it clears it on the account server.
+        if let Some((peer, proof)) = &self.chat_identity {
+            fields["chatPeerId"] = json!(peer);
+            fields["chatPeerProof"] = json!(proof);
+        }
         let body =
             canonical_json(&fields).ok_or_else(|| "swarm heartbeat: canonical body".to_owned())?;
         let auth = msp1_authorization(&identity.identity, "POST", &path, &body)?;
@@ -1614,6 +1658,17 @@ impl TrackerClient {
                 .get("roomId")
                 .and_then(|v| v.as_str())
                 .map(str::to_owned);
+            // ADR-019 step 3: the machine's chat identity and its proof,
+            // when both look like what they are.
+            let (chat_peer_id, chat_peer_proof) = match (
+                row.get("chatPeerId").and_then(|v| v.as_str()),
+                row.get("chatPeerProof").and_then(|v| v.as_str()),
+            ) {
+                (Some(peer), Some(proof)) if is_chat_peer_id(peer) && is_chat_peer_proof(proof) => {
+                    (Some(peer.to_owned()), Some(proof.to_owned()))
+                }
+                _ => (None, None),
+            };
             machines.push(crate::account_directory::AccountMachineDto {
                 installation_id,
                 label,
@@ -1621,6 +1676,8 @@ impl TrackerClient {
                 signaling_device_id,
                 is_self: false,
                 room_id,
+                chat_peer_id,
+                chat_peer_proof,
             });
         }
         Ok(machines)
@@ -2508,6 +2565,11 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
             // ADR-019 (2026-11-30): said once while the tracker leaves a room
             // move for later.
             let mut room_move_deferred = false;
+            // ADR-019 step 3: the chat identity said last, and the tick at
+            // which the tracker last refused the field (a tracker from before
+            // it refuses the WHOLE heartbeat — its schema is strict).
+            let mut chat_cache: Option<Option<(String, String)>> = None;
+            let mut chat_refused_at: Option<u32> = None;
             // ADR-019: saving or clearing the room word (human_chat) sends
             // here; the tick then reports the room at once.
             let (room_wake_tx, room_wake_rx) = std::sync::mpsc::channel::<()>();
@@ -2526,7 +2588,7 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                     let _ = room_wake_rx.recv_timeout(DIRECTORY_POLL_PERIOD);
                 }
                 tick = tick.wrapping_add(1);
-                let (session_token, session_expires, contact, from_sign_in, account_key) = {
+                let (session_token, session_expires, contact, from_sign_in, account_key, chat) = {
                     let services = app.state::<crate::commands::AppServices>();
                     if services.swarm.cycle.load(Ordering::SeqCst) != cycle {
                         return;
@@ -2567,12 +2629,24 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                                 .account_key
                                 .as_deref()
                                 .and_then(parse_hex32);
+                            // ADR-019 step 3: the chat identity is said only while the
+                            // chat node is up.
+                            let chat = match (
+                                settings.chat_peer_id.clone(),
+                                settings.chat_peer_proof.clone(),
+                            ) {
+                                (Some(peer), Some(proof)) if crate::agent_dm::node_is_up() => {
+                                    Some((peer, proof))
+                                }
+                                _ => None,
+                            };
                             (
                                 session.token,
                                 session_expires_at_ms,
                                 (signaling, name),
                                 from_sign_in,
                                 account_key,
+                                chat,
                             )
                         }
                         _ => return, // superseded by a newer cycle's state
@@ -2631,17 +2705,43 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                 // directory read of its tick, so that read never follows a
                 // room the tracker has not heard yet: a machine that just
                 // typed its word sees its room on the same tick.
-                if tick.is_multiple_of(2) || room_changed {
+                // ADR-019 step 3: the chat identity goes out as soon as it is
+                // known (or gone), and then with every heartbeat; a tracker
+                // that refused it gets it again after a while ([`ROOM_RETRY_TICKS`]).
+                let chat_changed = chat_cache.as_ref() != Some(&chat);
+                chat_cache = Some(chat.clone());
+                let say_chat = chat.is_some()
+                    && !chat_refused_at.is_some_and(|at| tick.wrapping_sub(at) < ROOM_RETRY_TICKS);
+                if tick.is_multiple_of(2) || room_changed || chat_changed {
                     let (signaling, name) = &contact;
-                    let mut reply = client
-                        .heartbeat_reply(
-                            &identity,
-                            &session_token,
-                            signaling.as_deref(),
-                            name,
-                            room_field,
-                        )
-                        .ok();
+                    let beat = |with_chat: bool| {
+                        let client = if with_chat {
+                            client
+                                .clone()
+                                .with_chat_identity(chat.as_ref().map(|c| c.0.clone()), chat.as_ref().map(|c| c.1.clone()))
+                        } else {
+                            client.clone()
+                        };
+                        client
+                            .heartbeat_reply(
+                                &identity,
+                                &session_token,
+                                signaling.as_deref(),
+                                name,
+                                room_field,
+                            )
+                            .ok()
+                    };
+                    let mut reply = beat(say_chat);
+                    if say_chat && reply.as_ref().is_some_and(|reply| reply.room_refused) {
+                        // Maybe only the chat identity was refused (a tracker
+                        // from before it): once more without it.
+                        let again = beat(false);
+                        if again.as_ref().is_some_and(|again| !again.room_refused) {
+                            chat_refused_at = Some(tick);
+                            reply = again;
+                        }
+                    }
                     if !matches!(room_field, RoomField::Unreported)
                         && reply.as_ref().is_some_and(|reply| reply.room_refused)
                     {
@@ -2865,10 +2965,27 @@ pub(crate) fn room_word_changed(app: &AppHandle) {
     app.state::<crate::commands::AppServices>()
         .account_directory
         .clear();
+    wake_heartbeat(app);
+}
+
+/// Wake the heartbeat loop for a tick at once — and nothing else changes
+/// (the room word's own wake, which also drops the machine list, is
+/// [`room_word_changed`]). ADR-019 step 3: used when this machine's chat
+/// identity becomes known, or its chat node goes, so it is said — or no
+/// longer said — at once.
+pub(crate) fn wake_heartbeat(app: &AppHandle) {
     let services = app.state::<crate::commands::AppServices>();
     if let Some(wake) = services.swarm.room_wake.lock().expect("room wake").as_ref() {
         let _ = wake.send(());
     }
+}
+
+/// This installation's id — what its chat identity proves it belongs to
+/// (ADR-019 step 3).
+pub(crate) fn installation_id_now() -> Option<String> {
+    SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore)
+        .ok()
+        .map(|identity| identity.installation_id())
 }
 
 /// A Joined machine whose credstore session is gone cannot heartbeat:
@@ -3607,6 +3724,89 @@ mod tests {
                 "The account server answered HTTP 500 to the sign-up.".to_owned()
             )
         );
+    }
+
+    /// ADR-019 step 3: the heartbeat says this machine's chat identity, with
+    /// its proof, while its chat node is up — and nothing about it otherwise.
+    #[test]
+    fn the_heartbeat_says_the_chat_identity_with_its_proof() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: std::sync::Arc<Mutex<Vec<CapturedRequest>>> = Default::default();
+        let sink = captured.clone();
+        std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let request = serve_exchange(
+                    stream,
+                    Some(&http_response(
+                        "200 OK",
+                        r#"{"seenAt":"2026-11-29T10:00:00.000Z"}"#,
+                    )),
+                );
+                sink.lock().unwrap_or_else(|p| p.into_inner()).push(request);
+            }
+        });
+        unsafe { std::env::set_var("DEEPFLUX_TRACKER_URL", format!("http://{addr}")) };
+        let identity = SwarmIdentity::load_or_create(&InMemorySessionStore::default()).unwrap();
+        let token = "t".repeat(64);
+        let peer = format!("12D3KooW{}", "a".repeat(44));
+        let proof = format!("{}==", "A".repeat(86));
+        let beat = |client: &TrackerClient| {
+            client
+                .heartbeat_reply(&identity, &token, None, "Test Rig", RoomField::NoRoom)
+                .unwrap()
+                .status
+        };
+        assert_eq!(
+            beat(&TrackerClient::new().with_chat_identity(Some(peer.clone()), Some(proof.clone()))),
+            200
+        );
+        // One without its proof says nothing about the identity.
+        assert_eq!(
+            beat(&TrackerClient::new().with_chat_identity(Some(peer.clone()), None)),
+            200
+        );
+        // Neither that is not one.
+        assert_eq!(
+            beat(
+                &TrackerClient::new()
+                    .with_chat_identity(Some("not one".to_owned()), Some(proof.clone()))
+            ),
+            200
+        );
+        unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
+        let requests = recorded(&captured, 3);
+        assert!(
+            requests[0]
+                .body
+                .contains(&format!(r#""chatPeerId":"{peer}""#))
+                && requests[0]
+                    .body
+                    .contains(&format!(r#""chatPeerProof":"{proof}""#)),
+            "{}",
+            requests[0].body
+        );
+        for n in [1, 2] {
+            assert!(
+                !requests[n].body.contains("chatPeer"),
+                "{}",
+                requests[n].body
+            );
+        }
+        assert!(is_chat_peer_id(&peer));
+        for bad in [
+            "",
+            "12D3KooW0",
+            "has space",
+            "12D3KooWaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", // one short
+        ] {
+            assert!(!is_chat_peer_id(bad), "{bad:?}");
+        }
+        assert!(!is_chat_peer_proof("short"));
     }
 
     /// ADR-019: the heartbeat names this machine's room by its id, or says

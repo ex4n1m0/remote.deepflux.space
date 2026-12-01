@@ -269,6 +269,11 @@ pub struct NodeConfig {
     /// ([`crate::rooms::VoucherSigner`]). Both `None` is the source's rule.
     pub join_gate: Option<crate::rooms::JoinGate>,
     pub voucher_signer: Option<crate::rooms::VoucherSigner>,
+    /// Pin deviation #11 (DeepMulti, ADR-019 step 3): with a DM gate, only
+    /// a chat identity the shell allows may talk to this node in a direct
+    /// message — invite or frame ([`crate::rooms::DmGate`]). `None` is the
+    /// source's behaviour.
+    pub dm_gate: Option<crate::rooms::DmGate>,
     /// Mailbox-only member (what the web portal is): register with NO
     /// direct addresses and deliver exclusively through the site
     /// mailbox. Hosts still hold the room record; joiners reach them by
@@ -302,6 +307,7 @@ impl Default for NodeConfig {
             room_route_headers: None,
             join_gate: None,
             voucher_signer: None,
+            dm_gate: None,
             mailbox_only: false,
             public_addr: None,
             presence_token: {
@@ -408,6 +414,8 @@ pub async fn spawn(
     );
     // Pin deviation #9: the account's word for a join, both ways.
     rooms.set_join_hooks(cfg.join_gate.clone(), cfg.voucher_signer.clone());
+    // Pin deviation #11: who may talk to us in a direct message.
+    rooms.set_dm_gate(cfg.dm_gate.clone());
     let room_hex = rooms.room_hex().to_string();
 
     // Restore the room so chats and the key survive restarts.
@@ -810,6 +818,11 @@ async fn beat_presence(hub: &HubClient, token: &str, event_tx: &mpsc::UnboundedS
 /// direct request. Outgoing replies land in the outbox; if the peer is
 /// still unreachable the tick's mailbox handoff delivers them the same
 /// way (join-over-mailbox completes end to end).
+/// Pin deviation #11: how much of its mailbox one drain takes in.
+const MAIL_ITEMS_MAX: usize = 64;
+/// The hub's own bound on one envelope, with room to spare.
+const MAIL_ITEM_MAX_JSON: usize = 70 * 1024;
+
 #[allow(clippy::too_many_arguments)]
 async fn drain_mailbox(
     swarm: &mut Swarm<Behaviour>,
@@ -830,6 +843,14 @@ async fn drain_mailbox(
             return;
         }
     };
+    // Pin deviation #11: only what is addressed to this node, a bounded
+    // number of items, each bounded in size (the site is untrusted storage).
+    let me = identity.id_string();
+    let items: Vec<crate::hub::MailItem> = items
+        .into_iter()
+        .filter(|item| item.to == me && item.env_json.len() <= MAIL_ITEM_MAX_JSON)
+        .take(MAIL_ITEMS_MAX)
+        .collect();
     if items.is_empty() {
         return;
     }
@@ -857,7 +878,8 @@ async fn drain_mailbox(
         };
         tracing::info!(
             "mailbox item from {from}: {}",
-            &item.env_json[..item.env_json.len().min(60)]
+            // Pin deviation #11: never a slice inside a character.
+            item.env_json.chars().take(60).collect::<String>()
         );
         let events = rooms.handle(from, env);
         process_room_events(rooms, store, &from, &events, event_tx);
@@ -1126,14 +1148,25 @@ async fn handle_command(
                 });
                 return;
             };
-            let (hex, invite) = rooms.open_dm(pid);
-            let _ = event_tx.send(NodeEvent::RoomReady {
-                room: hex.clone(),
-                peer: pid.to_string(),
-                we_are_host: true,
-                epoch: 1,
-            });
-            enqueue(outbox, pid, invite);
+            // Pin deviation #11: only the lower peer id mints. When this
+            // node is the higher and holds nothing, it asks the party for the
+            // conversation and NOTHING is ready here until the invite comes
+            // (no RoomReady now): what waits for it is not sent under a key
+            // the other side has dropped.
+            let (hex, envelope, ready) = rooms.start_dm(pid);
+            if ready {
+                let _ = event_tx.send(NodeEvent::RoomReady {
+                    room: hex.clone(),
+                    peer: pid.to_string(),
+                    we_are_host: true,
+                    epoch: 1,
+                });
+            } else {
+                let _ = event_tx.send(NodeEvent::Log {
+                    message: format!("dm: asked the party for the conversation ({hex})"),
+                });
+            }
+            enqueue(outbox, pid, envelope);
             flush_or_redial(swarm, hub, identity, cfg, event_tx, outbox, inflight, pid).await;
         }
         Command::ClearHistory => {
