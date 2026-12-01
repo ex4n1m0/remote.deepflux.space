@@ -12,8 +12,10 @@ export interface ChatBinding {
   lines: ChatLine[];
   sending: boolean;
   /** Send a line to this machine. `toAgent` addresses the peer's
-   * assistant (the AgentChat box) — allowed only while a session
-   * with that machine is live (the backend refuses otherwise). */
+   * assistant (the AgentChat box): over a live session with that machine,
+   * or — for a machine of this room — as a direct message over the room's
+   * chat (ADR-019 step 3). For any other machine out of a session the
+   * backend refuses, and the reason is thrown. */
   send: (text: string, toAgent?: boolean) => Promise<void>;
   refresh: () => Promise<void>;
 }

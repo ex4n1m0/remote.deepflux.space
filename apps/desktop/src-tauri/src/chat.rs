@@ -1206,6 +1206,35 @@ fn is_reply_to_our_fleet_call(app: &AppHandle, fleet_call_id: Option<&str>) -> b
 }
 
 /// Outgoing line (this machine's user or agent) → store.
+/// ADR-019 step 3: one line of a direct-message talk with a machine's
+/// agent that ARRIVED — stored under `peer` (the machine's device code) and
+/// shown at once. No wake logic lives here: the direct-message module
+/// decides what wakes the assistant. `sender` is the wire's word for the far
+/// side ("user" or "agent"); it is stored as `peer-<sender>`, as every
+/// incoming line is.
+pub fn record_line(
+    app: &AppHandle,
+    peer: &str,
+    sender: &str,
+    body: &str,
+    fleet_call_id: Option<String>,
+) -> ChatLine {
+    let now = now_ms();
+    let line = ChatLine {
+        id: now,
+        ts_ms: now,
+        sender: format!("peer-{sender}"),
+        body: body.to_owned(),
+        fleet_call_id,
+    };
+    append_history(app, peer, line.clone());
+    let _ = app.emit(
+        "engine://chat",
+        json!({ "peer": peer.trim().to_lowercase(), "id": line.id, "ts_ms": line.ts_ms, "sender": sender, "body": body }),
+    );
+    line
+}
+
 pub fn record_outgoing(app: &AppHandle, peer: &str, sender: &str, body: &str) -> ChatLine {
     let line = ChatLine {
         id: now_ms(),

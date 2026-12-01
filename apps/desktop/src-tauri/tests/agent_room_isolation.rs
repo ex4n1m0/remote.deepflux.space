@@ -154,3 +154,73 @@ fn mcp_tool_names_never_target_rooms() {
          method names: {violations:?}"
     );
 }
+
+/// ADR-019 step 3 — what the agent layer may do with a direct message to an
+/// agent: hand back the ANSWER to an ask it was given, nothing else. It never
+/// carries one itself, and never talks to the chat node.
+#[test]
+fn the_agent_layer_only_answers_a_direct_ask() {
+    let mut violations = Vec::new();
+    for path in agent_layer_files() {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for (lineno, line) in text.lines().enumerate() {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue; // a comment may explain
+            }
+            for token in [
+                "Ctrl::",
+                "Command::OpenDm",
+                "Command::SendMessage",
+                "agent_dm::pack",
+                "agent_dm::send_ask",
+                "agent_dm::unpack",
+                "agent_dm::announce",
+            ] {
+                if line.contains(token) {
+                    violations.push(format!("{}:{}: {token}", path.display(), lineno + 1));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "the agent layer carries no direct message and drives no chat node; only \
+         its answer goes through `agent_dm::send_reply`; found:\n{violations:#?}"
+    );
+}
+
+/// ADR-019 step 3 — the direct-message module talks to no room: it sends the
+/// chat node nothing but a direct message (`Ctrl::AgentDm`), and never a
+/// room's control or event.
+#[test]
+fn the_direct_message_module_never_touches_the_room() {
+    let path = manifest_src().join("agent_dm.rs");
+    let text = std::fs::read_to_string(&path).expect("agent_dm.rs");
+    let mut violations = Vec::new();
+    for (lineno, line) in text.lines().enumerate() {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        for token in [
+            "Ctrl::Send",
+            "Ctrl::Join",
+            "Ctrl::Rotate",
+            "Ctrl::Leave",
+            "Command::",
+            "HUMAN_ROOM",
+            "rooms_join",
+            "rooms_send",
+        ] {
+            if line.contains(token) {
+                violations.push(format!("{}:{}: {token}", path.display(), lineno + 1));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "a direct message to an agent is never carried into or out of a room; found:\n{violations:#?}"
+    );
+}

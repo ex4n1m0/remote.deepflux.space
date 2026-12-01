@@ -5,6 +5,7 @@
 
 pub mod account_directory;
 pub mod agent;
+pub mod agent_dm;
 pub mod chat;
 pub mod commands;
 pub mod credstore;

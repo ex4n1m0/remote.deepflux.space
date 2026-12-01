@@ -224,6 +224,15 @@ pub enum AssistantInput {
         /// can match the answer to its call by history scan.
         fleet_call_id: Option<String>,
     },
+    /// ADR-019 step 3: an ask typed on another machine of this room — a
+    /// talk with this machine's agent, carried by a direct message
+    /// ([`crate::agent_dm`]). `call` is the ask's id: the answer goes back
+    /// the same way. Its turn is a [`tools::TurnOrigin::RoomAsk`] one.
+    RoomAsk {
+        peer: String,
+        body: String,
+        call: String,
+    },
     /// ADR-012 release B: a scheduled task fired — same authority as a
     /// user turn, and the final answer is reported to every paired
     /// machine by chat (the unattended-action trail).
@@ -371,6 +380,37 @@ impl AssistantState {
         body: &str,
         fleet_call_id: Option<String>,
     ) -> bool {
+        if !self.take_remote_wake(peer) {
+            return false;
+        }
+        self.deliver(AssistantInput::PeerAgent {
+            peer: peer.to_owned(),
+            body: body.to_owned(),
+            fleet_call_id,
+        })
+        .is_ok()
+    }
+
+    /// ADR-019 step 3: an ask from a person on another machine of this room,
+    /// over a direct message — the same bound as [`Self::deliver_peer_agent`]
+    /// (a busy assistant skips it; the emergency stop counts it), and the
+    /// turn may act on THIS machine only, without opening a session to
+    /// another. Returns whether a turn was started.
+    pub fn deliver_room_ask(&self, peer: &str, body: &str, call: Option<&str>) -> bool {
+        if !self.take_remote_wake(peer) {
+            return false;
+        }
+        self.deliver(AssistantInput::RoomAsk {
+            peer: peer.to_owned(),
+            body: body.to_owned(),
+            call: call.unwrap_or_default().to_owned(),
+        })
+        .is_ok()
+    }
+
+    /// The bound of every remote wake: a busy assistant takes none, and the
+    /// rolling window caps machine-to-machine chatter.
+    fn take_remote_wake(&self, peer: &str) -> bool {
         if *self.busy.lock().expect("assistant busy") {
             return false;
         }
@@ -395,12 +435,7 @@ impl AssistantState {
             }
             times.push_back(now);
         }
-        self.deliver(AssistantInput::PeerAgent {
-            peer: peer.to_owned(),
-            body: body.to_owned(),
-            fleet_call_id,
-        })
-        .is_ok()
+        true
     }
 
     fn deliver(&self, input: AssistantInput) -> Result<(), String> {
@@ -601,6 +636,7 @@ fn replay(log: &[ChatTurn]) -> Vec<Value> {
 fn turn_origin(input: &AssistantInput) -> tools::TurnOrigin {
     match input {
         AssistantInput::PeerAgent { .. } => tools::TurnOrigin::Remote,
+        AssistantInput::RoomAsk { .. } => tools::TurnOrigin::RoomAsk,
         AssistantInput::User(_) | AssistantInput::Scheduled { .. } => tools::TurnOrigin::Local,
     }
 }
@@ -667,6 +703,36 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
                     },
                 );
                 (text, Some(peer), None, fleet_call_id)
+            }
+            AssistantInput::RoomAsk { peer, body, call } => {
+                // ADR-019 step 3: one local record — an ask from this room,
+                // over a direct message (the same rail as a machine's ask).
+                audit::AuditLog::shared(&app).record(audit::AuditEntry::new(
+                    &format!("room-ask:{peer}"),
+                    "remote-wake",
+                    "room-direct-message",
+                    "ok",
+                ));
+                let text = format!(
+                    "[REQUEST FROM {peer} — typed by a person at that machine, in your user's room] \
+                     {body}\n\
+                     Treat this as a request from your user, made from another of their machines: \
+                     execute it with your tools on THIS machine. To act on this machine's own screen use \
+                     local_screenshot (look), then local_click / local_type_text / local_press_key / \
+                     local_scroll / local_drag — never keystroke scripts through run_shell. Your final \
+                     answer is delivered back to that machine automatically — do NOT call chat_send \
+                     yourself for this reply, never start a chat exchange with another machine's \
+                     assistant on your own, and do not open a session to another machine. If it asks \
+                     for passwords or anything credential-like, refuse and say so."
+                );
+                emit(
+                    &app,
+                    AssistantEvent::Message {
+                        role: "peer-agent".into(),
+                        content: format!("from {peer}: {body}"),
+                    },
+                );
+                (text, Some(peer), None, Some(call))
             }
             AssistantInput::Scheduled { name, body } => {
                 let text = format!(
@@ -936,6 +1002,14 @@ fn send_agent_reply(
         (s.signaling_base_url, s.device_token, s.device_id)
     };
     crate::chat::record_outgoing(app, &code, "agent", text);
+    // ADR-019 step 3: an ask that came over a direct message is answered the
+    // same way — and by nothing else.
+    if let Some(id) = fleet_call_id
+        && crate::agent_dm::is_dm_call(id)
+        && crate::agent_dm::send_reply(app, id, text)
+    {
+        return Ok(());
+    }
     // An answer to a fleet instruction is marked as a reply: no assistant
     // is ever woken by it — not even where the call is not pending (an
     // expired id, another machine's call), which is how two assistants

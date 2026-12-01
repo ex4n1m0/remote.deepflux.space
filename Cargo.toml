@@ -109,6 +109,22 @@ members = [
     # again from one 5 s tick to the next, at most 12 times (JOIN_RESEND_SOON),
     # because the shell that vouches a Join reads its list of the room only
     # every thirty seconds; the source's 120 s cadence is unchanged otherwise.
+    # (11) Direct messages (rooms.rs + net.rs + hub.rs + identity.rs, ADR-019
+    # step 3, 2026-12-01) — a direct message can now drive an agent, so it is
+    # hardened where the source left it open: an invite is taken only for the
+    # two-party room of this node and the sender; a frame must come from the
+    # conversation's other party, by the transport's peer, and name it; the key
+    # is re-sent only to that party; member-list, rotation and clear frames are
+    # the main room's; NodeConfig.dm_gate lets the shell say which chat
+    # identity may talk to this node at all; one key when both sides opened the
+    # conversation on their own (the lower peer id's), adopted only when it
+    # differs, with the two ways back to it when a frame does not open; a
+    # direct frame is bounded (DM_FRAME_MAX_B64), and so is the mailbox drain
+    # (items, their size, that they are addressed to this node, the answer's
+    # size); the room-sealed latch is taken from the host asked only;
+    # Identity::load / public_key_of / proves for a shell that checks which
+    # machine owns a chat identity. With no gate set, who may send is the
+    # source's rule.
     # build.rs writes its per-clone secret to crates/secrets/ (gitignored).
     "crates/onlyhumans-core",
 ]

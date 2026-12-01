@@ -928,6 +928,9 @@ pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> CmdResult<SettingsD
     let services = app.state::<AppServices>();
     let mut store = services.store.lock().expect("store");
     let next = AppSettings {
+        // ADR-019 step 3: not the window's to set — carried over.
+        chat_peer_id: store.settings().chat_peer_id.clone(),
+        chat_peer_proof: store.settings().chat_peer_proof.clone(),
         device_id: store.settings().device_id.clone(),
         device_name: patch.device_name,
         // URL/token changes apply on next engine start (the signaling
@@ -1302,10 +1305,17 @@ pub fn chat_send(app: AppHandle, args: ChatSendArgs) -> CmdResult<()> {
     // peer's assistant from a casual offline ask is not a behavior this
     // command should grow silently. Refuse rather than mislead.
     if args.agent {
-        return Err(
-            "their assistant only answers during a session — connect to that machine first"
-                .to_owned(),
-        );
+        // ADR-019 step 3: a machine of this room answers out of session too —
+        // a direct message to its agent over the room's chat. A machine that
+        // is not of this room keeps the old answer.
+        return match crate::agent_dm::send_ask(&app, &code, text) {
+            Ok(()) => Ok(()),
+            Err(reason) if crate::agent_dm::is_room_machine(&app, &code) => Err(reason),
+            Err(_) => Err(
+                "their assistant only answers during a session — connect to that machine first"
+                    .to_owned(),
+            ),
+        };
     }
     crate::chat::inbox_send(&app, &base_url, &token, &me, &code, text)
 }

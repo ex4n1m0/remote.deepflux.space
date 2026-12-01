@@ -667,7 +667,23 @@ pub fn tool_specs() -> Vec<Value> {
 pub enum TurnOrigin {
     Local,
     Remote,
+    /// ADR-019 step 3: an ask typed on another machine of this room, over a
+    /// direct message to this machine's agent. Everything a Remote turn may
+    /// not do, and two things more: it opens no session to another machine
+    /// (one would ride this machine's pairings) and changes no setting.
+    RoomAsk,
 }
+
+/// Whether a turn was started from another machine (either kind).
+fn is_remote(origin: TurnOrigin) -> bool {
+    matches!(origin, TurnOrigin::Remote | TurnOrigin::RoomAsk)
+}
+
+/// What an ask from this room may not do on top of [`REMOTE_FORBIDDEN_TOOLS`]:
+/// `connect` would open a session to a third machine on this machine's
+/// pairings, `settings_set` would repoint its signaling service or change
+/// its assistant (both found by the security review of step 3).
+pub const ROOM_ASK_FORBIDDEN_TOOLS: &[&str] = &["connect", "settings_set"];
 
 /// Tools a Remote-origin turn may never execute: `fleet_run` is the
 /// amplification vector (one remote instruction fans out to every paired
@@ -693,6 +709,13 @@ pub fn tool_specs_for(origin: TurnOrigin) -> Vec<Value> {
                 !REMOTE_FORBIDDEN_TOOLS.contains(&name)
             })
             .collect(),
+        TurnOrigin::RoomAsk => specs
+            .into_iter()
+            .filter(|s| {
+                let name = s["function"]["name"].as_str().unwrap_or("");
+                !REMOTE_FORBIDDEN_TOOLS.contains(&name) && !ROOM_ASK_FORBIDDEN_TOOLS.contains(&name)
+            })
+            .collect(),
     }
 }
 
@@ -701,7 +724,13 @@ pub fn tool_specs_for(origin: TurnOrigin) -> Vec<Value> {
 /// Remote-origin turn is refused BEFORE any side effect. Pure core of the
 /// execute() boundary check — None means the call proceeds normally.
 fn remote_origin_refusal(origin: TurnOrigin, name: &str) -> Option<String> {
-    if origin == TurnOrigin::Remote && REMOTE_FORBIDDEN_TOOLS.contains(&name) {
+    if origin == TurnOrigin::RoomAsk && ROOM_ASK_FORBIDDEN_TOOLS.contains(&name) {
+        return Some(format!(
+            "{name} refused: an ask from this room may act on this machine only — \
+             it opens no session to another machine and changes no setting"
+        ));
+    }
+    if is_remote(origin) && REMOTE_FORBIDDEN_TOOLS.contains(&name) {
         return Some(format!(
             "{name} refused: a remotely-woken turn may act on this machine only — \
              it cannot instruct or reach other machines (fleet_run, ssh_run) or create \
@@ -715,7 +744,7 @@ fn remote_origin_refusal(origin: TurnOrigin, name: &str) -> Option<String> {
 /// vector for a remotely-woken turn (connect -> chat_send(to_agent) -> recurse),
 /// so refuse it on Remote origin. Plain human-visible chat_send stays available.
 fn remote_agent_chat_refusal(origin: TurnOrigin, to_agent: bool) -> Option<String> {
-    if origin == TurnOrigin::Remote && to_agent {
+    if is_remote(origin) && to_agent {
         return Some(
             "chat_send with to_agent=true refused: a remotely-woken turn may act on \
              this machine only — it cannot instruct another machine's assistant"
@@ -896,7 +925,9 @@ pub fn execute(
             };
             match origin {
                 TurnOrigin::Local => crate::chat::owe_pair_offer(app, &code),
-                TurnOrigin::Remote => crate::chat::drop_owed_offer(app, &code),
+                TurnOrigin::Remote | TurnOrigin::RoomAsk => {
+                    crate::chat::drop_owed_offer(app, &code)
+                }
             }
             match crate::commands::start_engine(app).and_then(|_| {
                 with_engine(app, |handle| {
@@ -4128,6 +4159,45 @@ mod tests {
         assert!(remote_origin_refusal(TurnOrigin::Remote, "run_shell").is_none());
         assert!(remote_origin_refusal(TurnOrigin::Remote, "status").is_none());
         assert!(remote_origin_refusal(TurnOrigin::Remote, "unknown_tool").is_none());
+    }
+
+    /// ADR-019 step 3: an ask from this room gets neither the amplification
+    /// tools nor a way to a third machine or to this machine's settings.
+    #[test]
+    fn a_room_ask_acts_on_this_machine_only() {
+        let names = |origin| {
+            tool_specs_for(origin)
+                .iter()
+                .map(|s| s["function"]["name"].as_str().unwrap_or("").to_owned())
+                .collect::<Vec<_>>()
+        };
+        let room_ask = names(TurnOrigin::RoomAsk);
+        let remote = names(TurnOrigin::Remote);
+        for tool in REMOTE_FORBIDDEN_TOOLS
+            .iter()
+            .copied()
+            .chain(ROOM_ASK_FORBIDDEN_TOOLS.iter().copied())
+        {
+            assert!(
+                !room_ask.contains(&tool.to_owned()),
+                "{tool} is not advertised"
+            );
+            assert!(
+                remote_origin_refusal(TurnOrigin::RoomAsk, tool).is_some(),
+                "{tool} is refused"
+            );
+        }
+        // What a Remote turn has beyond those, a room ask has too.
+        assert!(room_ask.contains(&"run_shell".to_owned()));
+        assert!(room_ask.contains(&"local_screenshot".to_owned()));
+        // The session's ask keeps connect and settings_set (as before this).
+        assert!(remote.contains(&"connect".to_owned()));
+        assert!(remote.contains(&"settings_set".to_owned()));
+        assert!(remote_origin_refusal(TurnOrigin::Remote, "connect").is_none());
+        // A local turn loses nothing.
+        let local = names(TurnOrigin::Local);
+        assert!(local.contains(&"connect".to_owned()) && local.contains(&"fleet_run".to_owned()));
+        assert!(remote_agent_chat_refusal(TurnOrigin::RoomAsk, true).is_some());
     }
 
     #[test]
