@@ -818,12 +818,12 @@ async fn beat_presence(hub: &HubClient, token: &str, event_tx: &mpsc::UnboundedS
 /// direct request. Outgoing replies land in the outbox; if the peer is
 /// still unreachable the tick's mailbox handoff delivers them the same
 /// way (join-over-mailbox completes end to end).
-#[allow(clippy::too_many_arguments)]
 /// Pin deviation #11: how much of its mailbox one drain takes in.
 const MAIL_ITEMS_MAX: usize = 64;
 /// The hub's own bound on one envelope, with room to spare.
 const MAIL_ITEM_MAX_JSON: usize = 70 * 1024;
 
+#[allow(clippy::too_many_arguments)]
 async fn drain_mailbox(
     swarm: &mut Swarm<Behaviour>,
     rooms: &mut Rooms,

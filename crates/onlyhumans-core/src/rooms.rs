@@ -2097,7 +2097,7 @@ mod dm_tests {
             crypto::kinds::ROTATE,
             crypto::kinds::CLEAR,
         ] {
-            let frame = stolen.seal(&pal.to_string(), 9_000, &kind, b"{}");
+            let frame = stolen.seal(&pal.to_string(), 9_000, kind, b"{}");
             let env = match kind {
                 k if k == crypto::kinds::MEMBERS => Envelope::Members { frame },
                 k if k == crypto::kinds::ROTATE => Envelope::Rotate { frame },
