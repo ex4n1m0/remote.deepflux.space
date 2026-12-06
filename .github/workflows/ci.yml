@@ -40,3 +40,4 @@ jobs:
           pnpm --dir services/signaling install --frozen-lockfile
           pnpm --dir services/signaling test
           pnpm --dir services/signaling run test:contract:headless
+          pnpm --dir services/signaling run test:contract:bundle

@@ -22,13 +22,23 @@ interface PipelineResult {
   error?: string;
 }
 
+/**
+ * Upper bound on one REST round trip. On Vercel the platform's
+ * `maxDuration` (10 s on most surfaces) was the only bound; a long-lived
+ * process needs its own. A timed-out call throws like any other transport
+ * failure, so callers keep their existing 503/500 paths.
+ */
+const PIPELINE_TIMEOUT_MS = 10_000;
+
 export class UpstashRestStore implements Store {
   private readonly url: string;
   private readonly token: string;
+  private readonly timeoutMs: number;
 
-  constructor(url: string, token: string) {
+  constructor(url: string, token: string, timeoutMs: number = PIPELINE_TIMEOUT_MS) {
     this.url = url.replace(/\/+$/, '');
     this.token = token;
+    this.timeoutMs = timeoutMs;
   }
 
   static fromEnv(): UpstashRestStore {
@@ -61,6 +71,7 @@ export class UpstashRestStore implements Store {
       // objects, which real Upstash rejects with
       // "ERR failed to parse pipeline command".
       body: JSON.stringify(commands),
+      signal: AbortSignal.timeout(this.timeoutMs),
     });
     if (!res.ok) {
       throw new Error(`store pipeline http ${res.status}`);

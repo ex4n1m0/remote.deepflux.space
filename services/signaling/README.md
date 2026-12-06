@@ -1,4 +1,4 @@
-# services/signaling — Vercel control plane (M3, RD-009/RD-010)
+# services/signaling — control plane (M3, RD-009/RD-010)
 
 Signaling/control-plane ONLY (AGENTS.md invariant 2): device presence,
 connect_request/accept/reject routing, SDP/ICE mailbox with trickle
@@ -10,9 +10,10 @@ cleanup. **Never** frames, input, cursor payloads, clipboard, or file data.
   pinned by golden fixtures (below). v0 is rejected with a typed `error`
   envelope (`code: 400`).
 - All state lives in an **external ephemeral store** (Upstash Redis REST in
-  production; the bundled emulator locally). Function instances hold only
-  sockets and timers — nothing authoritative, so restarts, reconnects, and
-  cross-instance routing are correct by construction.
+  production; the bundled emulator locally). Service instances (functions on
+  Vercel, the single VM process) hold only sockets and timers — nothing
+  authoritative, so restarts, reconnects, and cross-instance routing are
+  correct by construction.
 - Transports on ONE endpoint (`/api/signal`): **WebSocket primary**
   (resumable, per-connection mailbox polling) + **HTTP polling fallback**
   (`send`/`poll`/`ack` POST ops) that also serves `vercel dev` locally.
@@ -60,11 +61,17 @@ lib/log.ts           redaction-safe logging (no envelopes, no tokens, no SDP,
 tools/upstash-emulator.mjs  local store (out-of-process, real TTLs)
 tools/dev-server.mjs standalone runner of every server (signal/account/chat/
                      directory, one port each; --only for single surfaces)
+tools/standalone-server.mjs PRODUCTION runner: every surface on one port
+                     (the VM bundle's entry; see "VM deployment")
 tests/contract.test.ts       contract matrix, signaling (spawns everything)
 tests/account.test.ts        contract matrix, account API (spawns emulator +
                              standalone account server)
 tests/directory.test.ts      contract matrix, circle directory (ADR-006)
+tests/standalone.test.ts     the production runner against the real service
+tests/one-port.ts    CONTRACT_TARGET: runs the matrices through that runner
 scripts/validate-wires.mjs   fixtures <-> zod mirror validation (all surfaces)
+scripts/bundle-standalone.mjs  dist/standalone.cjs: the self-contained VM bundle
+deploy/              signaling.service, Caddyfile.site, deploy-vm.sh (VM)
 fixtures/            golden (Rust-exported) + reject wire fixtures; the
                      account goldens live under fixtures/account/
 ```
@@ -93,11 +100,18 @@ UPSTASH_REDIS_REST_URL=http://127.0.0.1:38001 UPSTASH_REDIS_REST_TOKEN=local-t \
 #       Only one of the two? --only signal | --only account.
 
 # 3. Checks:
-pnpm test                     # typecheck + wire validation + unit + account tests
+pnpm test                     # typecheck + wire validation + unit + account + directory + standalone tests
 pnpm test:contract            # full signaling matrix (emulator + 2x vercel dev + 2x standalone)
 pnpm test:contract:headless   # same matrix, no Vercel toolchain/auth (also in scripts/test.sh)
+pnpm test:contract:bundle     # EVERY suite through the production runner and its built bundle
 pnpm test:account             # account API matrix (emulator + standalone account server)
 ```
+
+`CONTRACT_TARGET=runner|bundle` (what `test:contract:bundle` sets) starts
+the standalone instances of all four suites through
+`tools/standalone-server.mjs` — from source, or as `dist/standalone.cjs` —
+instead of `tools/dev-server.mjs`, so the whole matrix is proved against
+what the VM ships (`tests/one-port.ts`).
 
 Notes:
 - `pnpm dev:vercel` uses the project-local Vercel CLI (`vercel@60`, pinned
@@ -187,12 +201,123 @@ plus the account knobs: `SIGNALING_TTL_ACCOUNT_SESSION_SECONDS` (2592000),
 `SIGNALING_RL_LOGIN_PER_USER_15M` (20), `SIGNALING_RL_LOGIN_PER_IP_15M` (60),
 `SIGNALING_RL_ROSTER_PUT_PER_MIN` (60), `SIGNALING_RL_PRESENCE_PER_MIN` (60).
 
-## Deployment — LIVE (deployed 2026-10-01)
+## Deployment
 
-**Production: https://signaling.deepflux.space** (project `remote-signaling`,
-team `timedivision`, region hkg1). Everything was deployed and verified by
-the agent session; the original "user runs this once" runbook below is kept
-for history/reprovisioning.
+**Production: https://signaling.deepflux.space.** It is still served by the
+Vercel project `remote-signaling` (team `timedivision`, region hkg1). Its
+replacement — the same `lib/` code as one Node process on the `msp-relay`
+VM — is deployed and verified there and takes over the hostname once its
+DNS record is flipped, which needs a person's confirmation ("DNS and
+cut-over" below). Same wire contract, same Upstash store; only the host
+changes (why: `docs/reports/hosting-cost-2026-12-06.md`). The desktop
+default signaling URL is unchanged.
+
+### VM deployment (in place; cut-over pending)
+
+One systemd unit on the GCP VM (`us-west1-b`, e2-micro, `136.67.243.194`)
+runs the same servers the Vercel functions export on ONE loopback port;
+Caddy terminates TLS in front of it.
+
+| Piece     | On the VM |
+|-----------|-----------|
+| Unit      | `signaling.service` ← `deploy/signaling.service` (user `signaling`, read-only filesystem, `MemoryMax=384M`, `CPUQuota=100%`, `TasksMax=64`) |
+| Process   | `/opt/signaling/node/bin/node /opt/signaling/standalone.cjs` — a private Node 22; the system Node 20 belongs to another service |
+| Bundle    | `dist/standalone.cjs`, built by `pnpm build:standalone` — self-contained (ws, zod) |
+| Listener  | `127.0.0.1:38016` — every `/api/*` surface, routed by whole path segments (`tools/standalone-server.mjs`) |
+| TLS/proxy | Caddy site block ← `deploy/Caddyfile.site` (Let's Encrypt by Caddy; WebSocket passes through) |
+| Secrets   | `/etc/signaling/signaling.env` (root, 0600): `KV_REST_API_URL`, `KV_REST_API_TOKEN`, `SIGNALING_TTL_DIRECTORY_SECONDS` |
+
+```bash
+cd services/signaling
+deploy/deploy-vm.sh                                        # prove, build, upload, verify, restart, probe
+SSH_KEY=~/.ssh/id_ed25519 deploy/deploy-vm.sh user@host    # other identity / target
+ssh <vm> sudo journalctl -u signaling -f                   # service logs (no longer in the Vercel dashboard)
+```
+
+`deploy-vm.sh`, in order: runs `pnpm test:contract:bundle` — the whole
+matrix through the built bundle (the build refuses a tree that drifted from
+`pnpm-lock.yaml`, because the bundle embeds `node_modules`: `pnpm install
+--frozen-lockfile` first) — uploads into a private directory on the VM,
+verifies the SHA-256 there, keeps the running bundle as
+`standalone.cjs.prev`, installs, restarts and probes: liveness **and** a
+store round-trip (401, not 503). If the new bundle fails either probe, the
+previous one is put back.
+
+- Only `/api/signal` (and paths under it) accepts a WebSocket upgrade; an
+  upgrade anywhere else is refused with an empty 404. Ordinary requests to
+  unknown paths get the typed 404 (`{ok:false,error:"not_found"}`). Runner
+  tests: `pnpm test:standalone`; the full matrix through the runner and the
+  bundle: `pnpm test:contract:bundle`.
+- The account and directory per-IP rate limits read the LAST
+  `x-forwarded-for` hop — the one Caddy sets from the client address itself
+  (incoming values are ignored unless they come from a configured trusted
+  proxy, so it cannot be forged).
+- Vercel's `maxDuration` no longer applies. The service's own bounds replace
+  it: a WebSocket is still closed at `SIGNALING_MAX_CONNECTION_SECONDS`
+  (default 290) with a bye frame, and every store round trip gives up after
+  10 s instead of hanging. A restart drops live WebSockets; clients
+  reconnect and resume.
+- The service keeps idle upstream connections for 125 s, longer than
+  Caddy's 2-minute pool, on purpose: the proxy has to be the side that
+  drops an idle connection, or it sends on a socket the service is closing
+  (a 502 for the next non-idempotent request).
+- Rollback to Vercel: point the record back
+  (`vercel dns update <record id> --value 216.150.16.1` — the CLI asks for
+  an interactive confirmation; effective within 60 s), re-attach the
+  hostname (`vercel domains add signaling.deepflux.space remote-signaling`),
+  then remove the Caddy block and reload Caddy. A bad VM build: check out
+  the previous commit and run `deploy-vm.sh` again.
+
+#### One-time provisioning (done 2026-12-06; kept for reprovisioning)
+
+```bash
+# on the VM, as root
+mkdir -p /opt/signaling /etc/signaling && chmod 750 /etc/signaling
+tar -xJf node-v22.<x>-linux-x64.tar.xz -C /opt/signaling --no-same-owner   # verify SHASUMS256.txt first
+mv /opt/signaling/node-v22.<x>-linux-x64 /opt/signaling/node
+useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin signaling
+install -o root -g root -m 0600 signaling.env /etc/signaling/signaling.env   # the three keys above
+install -o root -g root -m 0644 signaling.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable signaling
+# from the dev machine: installs the first bundle and starts the unit
+services/signaling/deploy/deploy-vm.sh
+curl -fsS http://127.0.0.1:38016/api/health
+cat Caddyfile.site >> /etc/caddy/Caddyfile     # only once the hostname resolves to the VM (below)
+caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && systemctl reload caddy
+```
+
+The env file comes from the Vercel project without printing anything:
+`vercel env pull <tmpfile> --environment production`, keep the three keys,
+delete the file. A 401 from
+`curl -H 'Authorization: Bearer x' 'http://127.0.0.1:38016/api/chat?device=0123456789abcdef'`
+means the store answered (credentials good); 503 `store_unavailable` means it
+did not.
+
+#### DNS and cut-over (how it is done)
+
+`deepflux.space` is on Vercel DNS. `signaling` resolved through the zone's
+`*` ALIAS wildcard (TTL 1800 s), so a cold switch would leave resolvers —
+and Let's Encrypt — on the old address for up to 30 minutes with no
+certificate on the VM:
+
+1. `vercel dns add deepflux.space signaling A 216.150.16.1` — an explicit
+   record (TTL 60 s) to a Vercel edge address, i.e. the same destination as
+   the wildcard. Wait 30 minutes for the long-TTL answers to age out.
+2. `vercel dns update <record id> --value 136.67.243.194`. The CLI only
+   does this in an interactive terminal ("to confirm overwriting the DNS
+   record"): it is a person's confirmation to give.
+3. About a minute later, append the Caddy site block and reload. The block
+   goes in *after* the flip: Let's Encrypt validates over HTTP-01, so an
+   earlier attempt fails and counts against its rate limit (five failed
+   validations per hostname per hour).
+4. With the VM serving the hostname, remove it from the Vercel project, so
+   the old deployment no longer claims it.
+
+Status on 2026-12-06: step 1 is done (record `rec_81d50dde3c4c218af4e0013e`,
+TTL 60 s, still a Vercel address); steps 2–4 are pending the owner's
+confirmation.
+
+### Vercel functions (production until the cut-over)
 
 Deployed-and-verified state (2026-10-01):
 
@@ -205,14 +330,14 @@ Deployed-and-verified state (2026-10-01):
   `KV_REST_API_URL` / `KV_REST_API_TOKEN` env names, which
   `UpstashRestStore.fromEnv` accepts alongside `UPSTASH_REDIS_REST_*`.
 
-### How to redeploy
+### How to redeploy (Vercel; the rollback path once the VM serves the hostname)
 
 ```bash
 cd services/signaling
 pnpm deploy:prod     # = pnpm build:api && vercel deploy --prod -S timedivision
 ```
 
-### Production-only facts (each cost a failed deploy to learn)
+### Vercel-only facts (each cost a failed deploy to learn)
 
 1. **The functions ship as esbuild bundles** (`pnpm build:api` ->
    `api/*.js`, gitignored, sources excluded from uploads via

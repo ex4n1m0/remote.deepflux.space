@@ -21,6 +21,8 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 
+import { surfaceArgs } from './one-port.ts';
+
 const ROOT = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
 const EMU = 38061;
 const DIR_A = 'http://127.0.0.1:38060';
@@ -137,23 +139,15 @@ before(async () => {
     UPSTASH_REDIS_REST_URL: STORE.url,
     UPSTASH_REDIS_REST_TOKEN: STORE.token,
   };
+  spawnNode(surfaceArgs('', 'directory', '38060'), storeEnv, 'dir-a');
+  spawnNode(surfaceArgs('', 'directory', '38062'), storeEnv, 'dir-b');
   spawnNode(
-    ['--import', 'tsx', 'tools/dev-server.mjs', '--only', 'directory', '--directory-port', '38060'],
-    storeEnv,
-    'dir-a',
-  );
-  spawnNode(
-    ['--import', 'tsx', 'tools/dev-server.mjs', '--only', 'directory', '--directory-port', '38062'],
-    storeEnv,
-    'dir-b',
-  );
-  spawnNode(
-    ['--import', 'tsx', 'tools/dev-server.mjs', '--only', 'directory', '--directory-port', '38064'],
+    surfaceArgs('', 'directory', '38064'),
     { ...storeEnv, SIGNALING_DIRECTORY_MAX_MEMBERS: '2' },
     'dir-full',
   );
   spawnNode(
-    ['--import', 'tsx', 'tools/dev-server.mjs', '--only', 'directory', '--directory-port', '38066'],
+    surfaceArgs('', 'directory', '38066'),
     {
       UPSTASH_REDIS_REST_URL: STORE_RL.url,
       UPSTASH_REDIS_REST_TOKEN: STORE_RL.token,

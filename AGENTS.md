@@ -9,9 +9,10 @@ disagree, `PLAN.md`'s deltas (D1–D7) win.
 ## Architecture summary
 
 One Windows 10/11 application with two runtime roles (Host / Controller).
-Tauri 2 + React/TypeScript shell (M4) around a Rust native engine. Vercel is
-the signaling/control plane only; after SDP/ICE exchange everything flows
-over a direct WebRTC peer connection (STUN, TURN disabled in MVP). H.264 GPU
+Tauri 2 + React/TypeScript shell (M4) around a Rust native engine. The
+signaling service is the control plane only; after SDP/ICE exchange
+everything flows over a direct WebRTC peer connection (STUN, TURN disabled
+in MVP). H.264 GPU
 pipeline, native rendering, `SendInput` injection. No relay, one controlled
 machine per session. Identity is the machine's display name
 (`device_name` setting, hostname fallback) — no accounts, no login
@@ -35,7 +36,7 @@ Module map (source-plan layout, verbatim):
 | Path                     | Role                                        | Milestone |
 |--------------------------|---------------------------------------------|-----------|
 | `apps/desktop/`          | Tauri + React shell; typed commands only    | M4 (D1)   |
-| `services/signaling/`    | Vercel control plane (JSON schema = `protocol`) | M3 (D5) |
+| `services/signaling/`    | Signaling control plane (JSON schema = `protocol`) | M3 (D5) |
 | `crates/protocol/`       | Versioned wire messages + capability negotiation | M0 ✓  |
 | `crates/session/`        | Host/controller state machines (pure, deterministic) | M0 ✓ |
 | `crates/transport-webrtc/`| `Transport` trait + webrtc-rs implementation (ADR-002) | M2 |
@@ -72,7 +73,7 @@ Key docs: `docs/adr/ADR-001-architecture.md`,
    stdio MCP client, at agent rates (≤ 2 fps), opt-in per session — never
    through Tauri IPC, never on the real-time video path. ADR-004 §4 is the
    gate; code claiming this exception must cite it.
-2. Vercel is control plane only: IDs, presence, SDP/ICE envelopes,
+2. The control plane is signaling only: IDs, presence, SDP/ICE envelopes,
    sealed chat envelopes (ADR-005, AES-256-GCM under the pairing
    secret), and sealed circle-directory entries (ADR-010: AES-256-GCM
    under the circle key — the server stores ciphertext only). Never

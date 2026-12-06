@@ -1,0 +1,10 @@
+# Site block for /etc/caddy/Caddyfile on the msp-relay VM. Added next to the
+# staging-tracker block; reload with `sudo systemctl reload caddy`. Caddy
+# obtains and renews the Let's Encrypt certificate for the name by itself and
+# proxies WebSocket upgrades without extra configuration. It sets
+# X-Forwarded-For from the client address itself (incoming values are ignored
+# unless they come from a configured trusted proxy, so it cannot be forged),
+# which is the hop the per-IP rate limits read.
+signaling.deepflux.space {
+    reverse_proxy 127.0.0.1:38016
+}

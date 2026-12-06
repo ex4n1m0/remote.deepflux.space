@@ -2,5 +2,7 @@
 .env*
 # Built API bundles (scripts/bundle-api.mjs output; sources are the truth)
 api/*.js
+# Built VM bundle (scripts/bundle-standalone.mjs output)
+dist/
 
 .env*

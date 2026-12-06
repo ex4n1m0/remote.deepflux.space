@@ -1,0 +1,35 @@
+# Remote signaling control plane on the msp-relay VM (GCP e2-micro).
+# Installed at /etc/systemd/system/signaling.service.
+#
+# One process serves every surface on one loopback port
+# (tools/standalone-server.mjs -> dist/standalone.cjs); Caddy terminates TLS
+# in front of it (deploy/Caddyfile.site). The store credentials live only in
+# the env file, root-readable.
+[Unit]
+Description=Remote signaling control plane (services/signaling, standalone)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=signaling
+Group=signaling
+EnvironmentFile=/etc/signaling/signaling.env
+# The bind is fixed on the command line: it is loopback or nothing. (An
+# EnvironmentFile key would silently override Environment= lines here, and
+# the runner reads SIGNALING_HOST / SIGNALING_PORT from the environment.)
+ExecStart=/opt/signaling/node/bin/node /opt/signaling/standalone.cjs --host 127.0.0.1 --port 38016
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+# A 1 GB VM shared with two other services: a runaway stays inside this unit
+# (systemd restarts it if a cap is hit) instead of starving the neighbours.
+MemoryMax=384M
+CPUQuota=100%
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

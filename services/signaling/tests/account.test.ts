@@ -23,6 +23,7 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { decoySaltHex } from '../lib/account-service.ts';
+import { surfaceArgs } from './one-port.ts';
 
 const ROOT = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
 const EMU = 38021;
@@ -160,7 +161,7 @@ before(async () => {
   }, 8000, 'emulator');
 
   spawnNode(
-    ['--import', 'tsx', `${ROOT}tools/dev-server.mjs`, '--only', 'account', '--account-port', '38020'],
+    surfaceArgs(ROOT, 'account', '38020'),
     { ...storeEnv, SIGNALING_RL_LOGIN_PER_USER_15M: '5' },
     'account',
   );

@@ -16,6 +16,9 @@
  * cases: mailbox-era crossing (F37), ack purge (F38a), token-takeover
  * refusal (F38b/F39), oversize-body typed 413 (F42c), WS header-only auth
  * (F42b), and dedupe crash-window repair (F45).
+ *
+ * `CONTRACT_TARGET=runner|bundle` starts the standalone instances through
+ * the production runner instead of dev-server (tests/one-port.ts).
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { test, before, after } from 'node:test';
@@ -24,6 +27,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import WebSocket from 'ws';
+
+import { ONE_PORT, standaloneArgs } from './one-port.ts';
 
 const HEADLESS = process.env.CONTRACT_NO_VERCEL === '1';
 const ROOT = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
@@ -308,19 +313,11 @@ before(async () => {
     waitReady(VDEV_A, 20_000),
     waitReady(VDEV_B, 20_000),
   ];
-  spawnNode(
-    ['--import', 'tsx', `${ROOT}tools/dev-server.mjs`, '--port', '38013'],
-    normal,
-    'standalone',
-  );
-  spawnNode(['--import', 'tsx', `${ROOT}tools/dev-server.mjs`, '--port', '38014'], short, 'short');
+  spawnNode(standaloneArgs(ROOT, '38013'), normal, 'standalone');
+  spawnNode(standaloneArgs(ROOT, '38014'), short, 'short');
   if (HEADLESS) {
     // Cross-instance spans two independent standalone processes.
-    spawnNode(
-      ['--import', 'tsx', `${ROOT}tools/dev-server.mjs`, '--port', '38015'],
-      normal,
-      'standalone2',
-    );
+    spawnNode(standaloneArgs(ROOT, '38015'), normal, 'standalone2');
   } else {
     // Two INDEPENDENT vercel dev servers -> cross-instance through the
     // Vercel pipeline (project-local CLI when installed, else the global
@@ -833,8 +830,8 @@ test('send-path rate limits: per-sender window + connect_request per pair (ADR-0
 // interpretation; the authoritative agent bit lives inside ct_hex (Rust
 // side: protocol::chat::ChatPayload). v1 shapes keep working both ways.
 
-const CHAT_STANDALONE = 'http://127.0.0.1:40013'; // STANDALONE + 2000
-const CHAT_STANDALONE2 = 'http://127.0.0.1:40015'; // STANDALONE2 + 2000
+const CHAT_STANDALONE = ONE_PORT ? STANDALONE : 'http://127.0.0.1:40013'; // STANDALONE + 2000
+const CHAT_STANDALONE2 = ONE_PORT ? STANDALONE2 : 'http://127.0.0.1:40015'; // STANDALONE2 + 2000
 const CHAT_DEV_A = 'a1a1a1a1a1a1a1a1';
 const CHAT_DEV_B = 'b2b2b2b2b2b2b2b2';
 const CHAT_DEV_C = 'c3c3c3c3c3c3c3c3';
@@ -985,6 +982,31 @@ test('chat inbox: POST is taken for the send like PUT (released clients send POS
     signal: AbortSignal.timeout(8000),
   });
   assert.equal(patch.status, 405);
+});
+
+test('chat inbox: an oversize body is a typed 413 and the server keeps serving (F42c)', async () => {
+  await register(STANDALONE, CHAT_DEV_A);
+  await register(STANDALONE, CHAT_DEV_B);
+  // Found in the 2026-12-06 review of the VM move: this handler answered
+  // 413 on every chunk past the cap and again at `end`; the second
+  // writeHead throws — one failed request inside a Vercel invocation, a
+  // dead process once every surface shares one.
+  const r = await fetch(`${CHAT_STANDALONE}/api/chat`, {
+    method: 'PUT',
+    headers: hdr(CHAT_DEV_A),
+    body: JSON.stringify({
+      to: CHAT_DEV_B,
+      envelope: sealedEnvelope(CHAT_DEV_A, { ct_hex: 'ab'.repeat(600 * 1024) }), // ~1.2 MiB
+    }),
+    signal: AbortSignal.timeout(8000),
+  }).catch((e: Error) => {
+    assert.fail(`connection reset instead of a typed 413: ${e.message}`);
+  });
+  assert.equal(r.status, 413);
+  assert.equal(((await r.json()) as Record<string, unknown>).error, 'too_large');
+  // The server is still up: a normal send still works.
+  const put = await chatPut(CHAT_STANDALONE, CHAT_DEV_A, CHAT_DEV_B, sealedEnvelope(CHAT_DEV_A));
+  assert.equal(put.status, 200);
 });
 
 test('no secrets or SDP material in service logs', async () => {
