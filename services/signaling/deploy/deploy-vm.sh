@@ -7,17 +7,21 @@
 # (Node 22, the env file, the unit, the Caddy site) is in README.md,
 # "VM deployment".
 #
-#   services/signaling/deploy/deploy-vm.sh [user@host]
+#   services/signaling/deploy/deploy-vm.sh user@host
 #
-# SSH_HOST (default igorc@136.67.243.194) overrides the target and SSH_KEY
-# (identity file, optional) the key; both must already work for the VM
-# (authorized key, host key in known_hosts). Nothing here touches DNS: a
-# redeploy restarts one process on loopback behind Caddy. To roll back,
-# check out the previous commit and run this again.
+# SSH_HOST=user@host may replace the argument, and SSH_KEY (identity file,
+# optional) names the key; both must already work for the VM (authorized
+# key, host key in known_hosts). Nothing here touches DNS: a redeploy
+# restarts one process on loopback behind Caddy. To roll back, check out
+# the previous commit and run this again.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-SSH_HOST="${1:-${SSH_HOST:-igorc@136.67.243.194}}"
+SSH_HOST="${1:-${SSH_HOST:-}}"
+if [ -z "$SSH_HOST" ]; then
+  echo "usage: deploy-vm.sh user@host    (or: SSH_HOST=user@host deploy-vm.sh)" >&2
+  exit 2
+fi
 SSH=(ssh -o BatchMode=yes -o IdentitiesOnly=yes)
 SCP=(scp -o BatchMode=yes -o IdentitiesOnly=yes)
 if [ -n "${SSH_KEY:-}" ]; then SSH+=(-i "$SSH_KEY"); SCP+=(-i "$SSH_KEY"); fi

@@ -229,9 +229,9 @@ Caddy terminates TLS in front of it.
 
 ```bash
 cd services/signaling
-deploy/deploy-vm.sh                                        # prove, build, upload, verify, restart, probe
-SSH_KEY=~/.ssh/id_ed25519 deploy/deploy-vm.sh user@host    # other identity / target
-ssh <vm> sudo journalctl -u signaling -f                   # service logs (no longer in the Vercel dashboard)
+deploy/deploy-vm.sh user@vm                                 # prove, build, upload, verify, restart, probe
+SSH_KEY=~/.ssh/id_ed25519 SSH_HOST=user@vm deploy/deploy-vm.sh   # or by variable, with another identity
+ssh <vm> sudo journalctl -u signaling -f                    # service logs (no longer in the Vercel dashboard)
 ```
 
 `deploy-vm.sh`, in order: runs `pnpm test:contract:bundle` — the whole
@@ -280,7 +280,7 @@ install -o root -g root -m 0600 signaling.env /etc/signaling/signaling.env   # t
 install -o root -g root -m 0644 signaling.service /etc/systemd/system/
 systemctl daemon-reload && systemctl enable signaling
 # from the dev machine: installs the first bundle and starts the unit
-services/signaling/deploy/deploy-vm.sh
+services/signaling/deploy/deploy-vm.sh user@vm
 curl -fsS http://127.0.0.1:38016/api/health
 cat Caddyfile.site >> /etc/caddy/Caddyfile     # only once the hostname resolves to the VM (below)
 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && systemctl reload caddy

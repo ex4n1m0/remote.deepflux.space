@@ -12,8 +12,8 @@ those ADRs are left as written.
 ## 0. Summary
 
 - **Where the money went.** One project, `remote-signaling`, was 83 % of the
-  team's metered usage ($21.65 of $25.94 in the cycle to date): Observability
-  Plus events $11.09, Fluid memory $8.13, Fluid CPU $2.01. The cause is a
+  team's metered usage in the cycle to date: Observability Plus events about
+  half of it, Fluid memory over a third, Fluid CPU the rest. The cause is a
   client that polls `/api/chat` every ~2.5 s around the clock, which keeps a
   2 GB Fluid instance provisioned. Upstash bills the same polling separately,
   as pay-as-you-go Redis commands.
@@ -36,27 +36,20 @@ those ADRs are left as written.
 
 ## 1. Where the money went
 
-Invoice history, including 23 % tax (Neon and Upstash are separate
-subscriptions, billed by them rather than by Vercel):
-
-| Month | Vercel | Neon | Upstash |
-|-------|--------|------|---------|
-| Aug   | $37.80 | $29.90 | — |
-| Sep   | $28.89 | $29.31 | — |
-| Oct   | $56.80 | $30.92 | $9.95 |
-| Nov   | $32.99 | — | $40.15 |
+This report keeps proportions, not amounts: the invoices are in the owner's
+billing history on each platform (Neon and Upstash are separate
+subscriptions, billed by them rather than by Vercel).
 
 Cycle 18 Nov – 18 Dec 2026, read on 2026-12-06 (18 days in): metered usage
-$25.94 against the $20 included with the Pro seat.
+was above the $20 included with the Pro seat, and one project accounted for
+nearly all of it.
 
-| Project | Amount | Made of |
-|---------|--------|---------|
-| `remote-signaling` | $21.65 (83 %) | Observability Plus events $11.09; Fluid memory $8.13 (2 GB allocated, 225 MB average); Fluid CPU $2.01 |
-| `deep-flux` | $3.31 | mostly builds |
-| `tracker` | $0.55 | |
-| others | ≈ $0 | |
+| Project | Share of metered usage | Made of |
+|---------|------------------------|---------|
+| `remote-signaling` | 83 % | Observability Plus events ≈ 51 % of it; Fluid memory ≈ 38 % (2 GB allocated, 225 MB average); Fluid CPU ≈ 9 % |
+| everything else | 17 % | mostly build minutes on one other project |
 
-The previous cycle was build-dominated (Build CPU $19.42).
+The previous cycle was build-dominated.
 
 **Cause.** Of 18,000 function invocations in a 12-hour window, 17,000 were
 `GET /api/chat` from user agent `remote-desktop-chat` (every ~2.2–5 s); the
@@ -67,10 +60,11 @@ memory by the hour at the 2 GB or 4 GB tier only — so "lower the memory to
 leave the platform. The client is the Remote Desktop app on one of the
 owner's other devices.
 
-**Upstash.** `cryptoexplorer-redis` and `remote-signaling-redis` are on Pay
-As You Go at $0.20 per 100K commands (November: $32.64 before tax). A fixed
-plan is $10 a month per database with unlimited commands (250 MB limit), so
-it pays for itself above roughly 5 million commands a month.
+**Upstash.** The Redis database behind `remote-signaling` is on Pay As You
+Go at $0.20 per 100K commands, so the same polling is billed a second time
+there. A fixed plan is $10 a month per database with unlimited commands
+(250 MB limit), so it pays for itself above roughly 5 million commands a
+month.
 
 ## 2. Changes made on Vercel (2026-12-06)
 
@@ -218,15 +212,14 @@ before/after comparison of the answers, and real traffic on the VM.
   signaling for a minute or two while the certificate is issued; sessions
   already running are not affected.
 - **Upstash plan.** The poller keeps polling, so the command volume and its
-  pay-as-you-go bill are the same wherever the service runs. Switching
-  `remote-signaling-redis` (and `cryptoexplorer-redis`) to a fixed plan is a
-  console action.
+  pay-as-you-go bill are the same wherever the service runs. Switching that
+  database (and a second one of the owner's on the same plan) to a fixed
+  plan is a console action.
 - **The poller** was left running by the owner's choice.
 - **Leftover stores**, verified empty and unconnected but not deleted
-  (deletion needs an interactive confirmation): seven blob stores (among
-  them `networth-avatars`, its `-v2` and `-v3`, and `socialgames-blob`) and
-  two Neon databases on the paid Launch plan (`neon-red-garden`,
-  `neon-gray-grass`).
+  (deletion needs an interactive confirmation): seven blob stores and two
+  Neon databases on the paid Launch plan, all belonging to other projects of
+  the owner. The list is with the owner, not in this report.
 - **The Vercel project** `remote-signaling` is kept: it is the rollback
   path. Delete it once the VM has soaked (`vercel project rm
   remote-signaling`, irreversible). It has no git connection, so pushes to
