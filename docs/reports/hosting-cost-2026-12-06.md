@@ -206,11 +206,14 @@ before/after comparison of the answers, and real traffic on the VM.
 
 - **The cut-over.** In an interactive terminal, in `services/signaling`:
   `vercel dns update rec_81d50dde3c4c218af4e0013e --value 136.67.243.194`.
-  The staged record has TTL 60 s, so it takes effect within a minute; then
-  append `deploy/Caddyfile.site` to `/etc/caddy/Caddyfile`, validate and
-  reload Caddy, and run the checks of §3.4. Devices may fail to reach
-  signaling for a minute or two while the certificate is issued; sessions
-  already running are not affected.
+  The staged record has TTL 60 s. Then, on the VM, `deploy/finish-cutover.sh`
+  (already installed there as `/opt/signaling/finish-cutover.sh`): it waits
+  until the name resolves to the VM, adds the Caddy site block, validates,
+  reloads and waits for the certificate; it does nothing before the flip.
+  Devices may fail to reach signaling for a minute or two while the
+  certificate is issued; sessions already running are not affected. Do not
+  flip the record without running the script: the VM has no TLS for the name
+  until it does.
 - **Upstash plan.** The poller keeps polling, so the command volume and its
   pay-as-you-go bill are the same wherever the service runs. Switching that
   database (and a second one of the owner's on the same plan) to a fixed
@@ -237,7 +240,7 @@ deployment is untouched):
 vercel dns update rec_81d50dde3c4c218af4e0013e --value 216.150.16.1   # interactive; <= 60 s to take effect
 vercel domains add signaling.deepflux.space remote-signaling
 # on the VM: restore the Caddyfile backup taken when the site block was
-# appended (/etc/caddy/Caddyfile.bak-2026-12-06) and reload Caddy
+# appended (/etc/caddy/Caddyfile.bak-before-signaling) and reload Caddy
 ```
 
 A bad VM build: check out the previous commit and run `deploy-vm.sh` again.

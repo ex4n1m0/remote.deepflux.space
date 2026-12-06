@@ -306,10 +306,13 @@ certificate on the VM:
 2. `vercel dns update <record id> --value 136.67.243.194`. The CLI only
    does this in an interactive terminal ("to confirm overwriting the DNS
    record"): it is a person's confirmation to give.
-3. About a minute later, append the Caddy site block and reload. The block
-   goes in *after* the flip: Let's Encrypt validates over HTTP-01, so an
-   earlier attempt fails and counts against its rate limit (five failed
-   validations per hostname per hour).
+3. On the VM, `deploy/finish-cutover.sh` (copy it there first). It waits
+   until the name resolves to the VM plus one more TTL, then appends the
+   Caddy site block, validates, reloads and waits for the certificate. It
+   must run *after* the flip, and does nothing until the name resolves here:
+   Let's Encrypt validates over HTTP-01, so an earlier attempt fails and
+   counts against its rate limit (five failed validations per hostname per
+   hour). A bare DNS flip without it leaves the service unreachable.
 4. With the VM serving the hostname, remove it from the Vercel project, so
    the old deployment no longer claims it.
 
