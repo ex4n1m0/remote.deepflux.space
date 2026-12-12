@@ -84,8 +84,11 @@ export interface UpdateState {
 export interface ChatLine {
   id: number;
   ts_ms: number;
-  /** user | agent | peer-user | peer-agent | to-agent (this machine's
-   * perspective; "to-agent" = your line addressed to their assistant). */
+  /** user | peer-user | to-agent | agent | peer-agent — and the words of
+   * ADR-019 step 4's talk with a machine's agent: peer-agent-ask (their
+   * assistant's ask to yours), agent-answer (your assistant's answer to it)
+   * and agent-unsent (your own ask, closed because it never went out). An
+   * arrival always carries `peer-`; a line of this machine's never does. */
   sender: string;
   body: string;
   /** ADR-013 P3 slice 2 (additive): fleet call correlation id on inbox
@@ -190,6 +193,20 @@ export const api = {
   swarmClaimAnswer: (accept: boolean): Promise<void> => invoke("swarm_claim_answer", { accept }),
   swarmRekey: (): Promise<string> => invoke("swarm_rekey"),
   swarmLeave: (): Promise<void> => invoke("swarm_leave"),
+
+  // Account sign-in (ADR-019): the window shows the sign-in card and
+  // nothing else until it succeeds. The pairing-code bindings above stay
+  // for the Rust side; the window no longer starts them. login/signup
+  // return once the sign-in thread is spawned — the outcome arrives as a
+  // swarm://state event (joined / failed / confirm_move), and a rejection
+  // here means an invalid field. The password crosses as a command
+  // argument and goes no further on this side: never stored, logged, or
+  // kept in state. logout leaves the account (state becomes not_joined).
+  accountLogin: (userName: string, password: string, moveOther: boolean): Promise<void> =>
+    invoke("account_login", { userName, password, moveOther }),
+  accountSignup: (userName: string, password: string, displayName: string): Promise<void> =>
+    invoke("account_signup", { userName, password, displayName }),
+  accountLogout: (): Promise<void> => invoke("account_logout"),
 
   // Human chat (ADR-013 D4/P3): humans-only E2E word rooms over the pinned
   // OnlyHumans protocol. The room word is admission material — it goes IN

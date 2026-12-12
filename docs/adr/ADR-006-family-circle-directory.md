@@ -300,3 +300,145 @@ No wire changes (`pairings.json` is a client-side file; the signaling
 and binary surfaces are untouched — no version bumps). No UI changes:
 the dialog's copy ("Always allow remembers this machine") becomes
 simply true.
+
+## Addendum — a session the assistant starts owes the pairing offer too (2026-11-28)
+
+Found while making the test fleet list itself (owner request: every
+machine should see all machines that are currently sharing; the account
+directory is deferred). Only the window's connect command marked the
+outbound offer it owes (`TrustState::owed_pair_offer`). The assistant's
+`connect` tool and the `--mcp` bridge sent `EngineCmd::Connect` directly,
+so a session they started never offered a pairing — and a pairing is only
+recorded when the controller's `PairOffer` lands on a host that chose to
+remember. An assistant-driven session therefore never completed a
+pairing, even when the human on the other machine clicked "Always allow
+this machine" (their intent stayed armed for a later window-started
+session), and no such machine ever appeared in a list.
+
+Now every connect path calls `chat::owe_pair_offer` (the window's
+command, the assistant's tool, the bridge): the same flag, consumed under
+the same condition (this machine is the controller of the established
+session, for that peer). Nothing else moves — the host still answers an
+offer only with a human "Always allow" or a standing intent, and the
+host side of a session never offers.
+
+The independent security review of that change (same day) found the flag
+standing for more than it is:
+
+- **A stale flag stood for the role.** The flag was set before the
+  connect and consumed only at establishment, so a connect that was
+  refused, timed out or cancelled left it behind. When the machine it
+  named was next the one controlling us, the host side passed the gate,
+  minted a pending row and offered toward its controller; with a
+  standing intent on the other end both recorded a host-role row and
+  neither re-offered — hazard 3 above, reached through the flag instead
+  of the handler, and every later connect prompted with the
+  "could not prove it" warning. Now the role is the node's word for the
+  session: `NodeObserver::session_established` names the machine that
+  established it, carried as
+  `EngineEvent::SessionEstablished::we_are_controller`; the gate needs it
+  (`chat::owed_offer_applies`); a flag owed to another peer is left in
+  place (that connect may still be in flight); and the controller back at
+  rest (`Disconnected`, where every refused, timed-out, cancelled
+  or ended connect lands) drops the flag (`StateChanged`).
+- **Only a locally started turn owes an offer.** A remotely-woken turn's
+  `connect` still runs, but does not arm the offer — it may act on this
+  machine, not leave trust behind on another (the rule behind
+  `REMOTE_FORBIDDEN_TOOLS`). The host's "Always allow" then completes at
+  a later locally started session.
+- The bridge now gives the engine the same normalized code it keys the
+  flag with.
+
+Not changed, and recorded as known: an assistant- or bridge-started
+session asks the host's human with the plain prompt (those connects send
+`agent: false`; only `--mcp` advertises `AI_SESSION`).
+
+## Addendum — the second review of the offer flag (2026-11-28)
+
+The review of the role gate above, same day:
+
+- **A controller's code is one spelling from the boundary on.** The
+  engine normalizes the controller's device id when the consent request
+  arrives (`NodeObserver::prompt_consent`), and the pairing lookup
+  compares normalized codes (`chat::established_pairing`, tested). Until
+  then the lookup was exact and everything after it normalized: a request
+  that spelled a trusted machine's id in another case read as a
+  stranger's at the lookup and as the trusted machine everywhere else — on
+  a host that remembers automatically, its offer replaced the trusted
+  machine's secret.
+- **The flag is dropped only when the controller reaches `Disconnected`**
+  (the first version also dropped it at `Idle`). A connect queued while
+  the role cannot register is still owed when the watchdog drops the role
+  to `Idle` and re-drives it; that connect would have established with no
+  offer.
+- **A pairing established by the host's ack consumes a standing "Always
+  allow"** for that machine (`chat::pairing_ack`). Left armed — it is,
+  when the two paired the other way round — it let a later request that
+  could not prove itself replace the pairing's secret.
+- **A remotely-woken turn's `connect` drops a flag left behind for the
+  same machine** (`chat::drop_owed_offer`); one owed to another peer
+  stays, it may belong to a connect in flight.
+- **A request that is declined, times out or is cancelled no longer
+  leaves the requester "online"**: the host back at rest reports what
+  presence knows about it (ADR-017).
+
+Known, and not fixed here:
+
+- The establish event names the session's peer through the engine's one
+  "current peer" slot, which an incoming request overwrites during a
+  handshake; with both roles live at once, whichever session ends writes
+  the other's row. The proper fix is the peer's id on the session's own
+  actions (`Action::SessionEstablished` / `Action::SessionEnded`).
+- A `Disconnected` change still in the event queue when the next connect
+  is issued clears that connect's flag. The pairing then completes at the
+  next locally started connect (the standing intent) — a delay, never an
+  unwanted pairing.
+
+## Addendum — a silent reconnect must not arm "Always allow" (2026-11-28)
+
+Found by looking at the three test machines' saved state after the fleet
+run: laptop 1 held one standing "Always allow" for a machine it was
+already paired with.
+
+Every silent accept of a PROVEN paired controller sent `remember: true`
+(`chat::auto_accept_if_paired`), and the accept handler arms a standing
+intent on `remember`. The comment called it moot — "the pairing already
+exists, so nothing new is persisted" — but the intent is persisted, and
+nothing consumes it: a paired controller offers nothing. So every silent
+reconnect left one behind, for a machine that already has a pairing.
+
+What that broke: the rule that an established pairing's secret is replaced
+only by a human "Always allow" for that machine in that session. With a
+standing intent armed, the offer handler takes `remember` as true when the
+human clicks **Allow once** on a request that could not prove itself — so
+a claimed device id, one "Allow once" on the warned prompt, replaced the
+real machine's secret (and the claimant's next connect proved it).
+
+Now the proven-paired accept sends `remember: false`. The account-scope
+accept keeps `remember: true`: that machine may hold no pairing yet, and
+its intent is spent when the pairing records.
+
+Still by design, and worth knowing: a standing intent from a real "Always
+allow" click whose offer never arrived can replace an established
+pairing's secret on a later "Allow once" — that is the lost-ack recovery
+the 2026-10-28 amendment exists for.
+
+## Addendum — the pairing proof never verified in the real app until 2026-11-29
+
+Found while testing the account sign-in live (ADR-019): the host logged
+every account proof as "signature false", and the same defect sat under
+the pairing proof. The engine's node clock counts from the node's start;
+a proof's timestamp was stamped with it, and the host checks that
+timestamp against the wall clock with a ten-minute window. On a real
+machine a proof therefore always read as stale. By the code, a trusted
+machine's reconnect was asked again on every connect — the "approved
+forever, asked again" the 2026-10-28 amendment set out to end; the
+standing intent let the next click complete the pairing, which hid it,
+and the no-ask test kit (ADR-014) accepted everything, which hid it
+again. No test joined the two sides: the unit tests signed and verified
+with one clock.
+
+Since 2026-11-29 the node stamps both proofs with wall time
+(`node_runtime::Clock::wall_ms`; a settable test clock reports its own
+time), and `tests/state_flow.rs` pushes a pairing proof and an account
+proof through two real engines, controller command to host event.

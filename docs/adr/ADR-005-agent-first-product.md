@@ -108,3 +108,20 @@ visible in the assistant panel.
   stands); agent-to-agent loops (both models talking forever) are bounded
   by step budgets and a turn-passing rule; key leakage is bounded by
   Credential Manager storage + redacted logs.
+
+## Errata — the inbox send used the wrong method (2026-11-28)
+
+RD-022's inbox is `PUT /api/chat` (send) and `GET /api/chat?device=…`
+(drain), as `services/signaling` implements and documents. The app sent
+the send as **POST** from its first HTTPS build (the 0.4.1 hotfix) until
+2026-11-28 — and the deployed service answered 405 to it. So against the
+real service no out-of-session message ever left a machine: machine chat
+and `fleet_run` both failed on every send, and no test looked at the
+method (found by the first live three-machine fleet run).
+
+- The app sends `PUT`; `chat.rs` has a test that puts one envelope on a
+  stand-in service and reads the request line.
+- The service takes `POST` for the send as well, so clients released
+  before the fix work once it is deployed (contract test added; the
+  service's suite passes locally). **That deploy has not happened**: it is
+  a production change to the signaling service and waits for the owner.

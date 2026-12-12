@@ -82,8 +82,16 @@ export interface Settings {
   agent_download_domains: string[];
   /** ADR-013 P3 fleet slice 2: opt-in to remote agent instructions —
    * paired machines' agent-bit inbox messages wake this assistant.
-   * Settings toggle, default OFF (upgrades never auto-enable it). */
+   * Settings toggle, default OFF (upgrades never auto-enable it). Step 4
+   * of ADR-019: it is no longer enough on its own — `room_agent_instructions`
+   * must be on too for anything from another machine to wake the assistant. */
   allow_remote_agent_instructions: boolean;
+  /** ADR-019 step 4: take tasks from the other machines of this room — an
+   * ask over the room's chat, and an instruction over a live session, wake
+   * this assistant to act on them. On by default (the owner's ruling of
+   * 2026-12-12: sharing is about the screen only); off, nothing from
+   * another machine wakes it, and the machine that asked is told so. */
+  room_agent_instructions: boolean;
   /** ADR-008: automatic update checks (download/install stay explicit
    * presses). Settings toggle, default on. */
   auto_update: boolean;
@@ -256,14 +264,30 @@ export interface InfoEvent {
 
 // ---- swarm enrollment (ADR-013: the tracker's device binding) ----
 
+/** The account this machine is signed into (ADR-019) — mirrors the Rust
+ * `AccountDto`: user name + display name as the tracker reported them at
+ * sign-in. */
+export type AccountInfo = { user_name: string; display_name: string };
+
 /** Swarm membership state — mirrors the Rust `SwarmState` DTO (internally
  * tagged, snake_case). Metadata only: the pairing `deviceCode` and the
  * session bearer never cross IPC (Rust state + Credential Manager). */
 export type SwarmState =
   | { status: "not_joined" }
+  /** A sign-in (or account creation + sign-in) request is in flight. */
+  | { status: "signing_in" }
   | { status: "joining"; user_code: string; expires_at_ms: number }
   | { status: "confirm_claim"; claimed_by: string; expires_at_ms: number }
-  | { status: "joined"; installation_id: string; session_expires_at_ms: number }
+  /** This computer is in ANOTHER account; `owner` is its masked user name.
+   * Signing in again with moveOther is the user's answer. */
+  | { status: "confirm_move"; owner: string }
+  | {
+      status: "joined";
+      installation_id: string;
+      session_expires_at_ms: number;
+      /** Null only for a session made by the pairing-code flow. */
+      account: AccountInfo | null;
+    }
   | { status: "needs_rejoin"; reason: string }
   | { status: "failed"; reason: string };
 
@@ -280,20 +304,34 @@ export interface HumanMember {
 
 /** Human-chat room state — mirrors the Rust `human_chat::HumanRoomState`
  * (snake_case). Metadata only: the room WORD never crosses IPC (it lives in
- * Rust state + settings); `room` is the derived room id hex. */
+ * Rust state + settings); `room` is the room id hex the chat node reports
+ * once it is ready, `room_id` the one derived from the saved word. */
 export interface HumanRoomState {
   joined: boolean;
   room: string | null;
   epoch: number;
   we_are_host: boolean;
   /** idle | connecting | searching | joining | founding | hosting |
-   * connected | sealed | failed. */
+   * connected | sealed | failed | unavailable. `failed`: the node could
+   * not start on this machine. `unavailable` (ADR-019): the account server
+   * has no chat hub — said at once, no node started, looked at again later.
+   * `deferred` (ADR-019): the account server left this room move for
+   * later (ten an hour); the chat starts by itself once it is taken. */
   status: string;
   peers: HumanMember[];
   my_peer: string | null;
   presence_linked: boolean;
   online: number;
   error: string | null;
+  /** ADR-019: a room word is saved on this machine (the word itself never
+   * crosses IPC). The gate signal: the window opens only once it is true. */
+  room_set: boolean;
+  /** ADR-019: the id of the saved word's room in this account (32 hex
+   * chars) — the word stretched with the account's key. Known once the
+   * word is saved and this machine is signed in (one slow derivation),
+   * before the chat node is up, and where the server has no chat hub.
+   * Null while no word is saved. */
+  room_id: string | null;
 }
 
 /** One decrypted room message — the `human-chat://message` payload. */
@@ -330,11 +368,17 @@ export interface PairingInfo {
   /** ADR-009: cached display name of the peer machine (from the wire;
    * null on pre-0.10 rows and until the first session supplies it). */
   name: string | null;
+  /** ADR-019 step 4: the installation id of the account machine this
+   * pairing is with, as the account's list says; absent when the list does
+   * not know the pairing's code. It is how a machine that stopped sharing
+   * its screen is still found to be the machine this row is paired with. */
+  account_installation?: string | null;
 }
 
 /** ADR-013 P2: one machine of the website account, as the heartbeat
  * thread's tracker poll reports it. `signaling_device_id` is the connect
- * key (null = online-but-not-controllable); `is_self` keeps this machine's
+ * key (null = shares no screen: ADR-019 step 4 keeps the row, under its
+ * `installation_id`, for its assistant); `is_self` keeps this machine's
  * own row out of the rail's list. */
 export interface AccountMachine {
   installation_id: string;

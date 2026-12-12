@@ -1,11 +1,17 @@
 /** Join-a-room modal (ADR-013 D4/P3): the humans-only E2E chat's one user
- * step — type the room word. Everyone who enters the same word (on the same
- * app build) lands in the same end-to-end-encrypted room; the word itself
- * never crosses the network, only hashes of it do. The modal closes on a
- * successful join (App's effect, per the component-props doctrine) and on
- * Cancel; an invoke-level rejection surfaces inline. */
+ * step — type the room word. Every machine of the account that enters the
+ * same word lands in the same end-to-end-encrypted room (ADR-019: the word
+ * is stretched with the account's key, so another account is another
+ * room); the word itself never crosses the network, only hashes of it do. It also moves a machine
+ * that is in a room already (ADR-019 "Change room word…"): the typed word
+ * is saved in place of the old one. The modal closes on Cancel, and on a
+ * successful join — `onJoin` resolving is what closes it (App wraps the
+ * verb, per the component-props doctrine: this component only reports), so
+ * being in a room never closes it; an invoke-level rejection surfaces
+ * inline and leaves it open. */
 
 import { useState } from "react";
+import { normalizeRoomWord } from "../state/roomWord";
 
 export function HumanRoomJoinModal({
   onJoin,
@@ -19,14 +25,16 @@ export function HumanRoomJoinModal({
   const [word, setWord] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // The word rule the room gate shares (src/state/roomWord): nothing but
+  // space is no word.
+  const entered = normalizeRoomWord(word);
 
   const submit = async () => {
-    const trimmed = word.trim();
-    if (!trimmed || busy) return;
+    if (!entered || busy) return;
     setBusy(true);
     setError(null);
     try {
-      await onJoin(trimmed);
+      await onJoin(entered);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setBusy(false);
@@ -48,7 +56,7 @@ export function HumanRoomJoinModal({
         <p className="muted">
           Human chat is end-to-end encrypted — only people in the room can
           read it, never the server and never the assistant. Enter the room
-          word; everyone who types the same word joins the same room.
+          word; every machine of your account that types it joins this room.
         </p>
         <input
           value={word}
@@ -70,15 +78,14 @@ export function HumanRoomJoinModal({
           </p>
         ) : (
           <p className="hint">
-            Pick a long, hard-to-guess word and share it only with the people
-            you want in the room.
+            Machines of your account that type the same word share this room.
           </p>
         )}
         <div className="row">
           <button
             type="button"
             className="primary"
-            disabled={!word.trim() || busy}
+            disabled={!entered || busy}
             onClick={() => void submit()}
           >
             {busy ? "Joining…" : "Join room"}

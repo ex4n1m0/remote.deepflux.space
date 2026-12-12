@@ -11,7 +11,7 @@
 //!   harness in `crates/session/tests/two_peers.rs`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Time source for a node. `Send + Sync` so every pipeline stage can share
 /// one clone of the handle and its stamps stay mutually subtractable
@@ -23,6 +23,20 @@ pub trait Clock: Send + Sync {
     /// their timers speak.
     fn now_ms(&self) -> u64 {
         self.now_ns() / 1_000_000
+    }
+    /// Wall-clock milliseconds (Unix epoch) — for timestamps that ANOTHER
+    /// machine checks against its own clock: the pairing and account
+    /// proofs on a connect request. `now_ms` cannot serve there: it counts
+    /// from this node's start, so a proof stamped with it reads as hours
+    /// stale on the host (until 2026-11-29 every such proof failed
+    /// verification in the real app for exactly this reason). The default
+    /// is the system clock; a settable test clock reports its own time, so
+    /// both sides of a test agree.
+    fn wall_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
     }
 }
 
@@ -81,11 +95,33 @@ impl Clock for ManualClock {
     fn now_ns(&self) -> u64 {
         self.ms.load(Ordering::Acquire) * 1_000_000
     }
+    /// A test's own time, so a proof stamped here verifies against the same
+    /// clock the test checks with.
+    fn wall_ms(&self) -> u64 {
+        self.ms.load(Ordering::Acquire)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_production_clock_speaks_wall_time_for_other_machines() {
+        let clock = MonotonicClock::new();
+        let unix_ms: u64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        assert!(clock.now_ms() < 1_000, "node time starts near zero");
+        assert!(
+            clock.wall_ms().abs_diff(unix_ms) < 1_000,
+            "wall time is the Unix epoch"
+        );
+        // The two are different things: a proof stamped with node time reads
+        // as decades stale on a host that checks against the wall clock.
+        assert!(clock.wall_ms().abs_diff(clock.now_ms()) > 1_000_000_000_000);
+    }
 
     #[test]
     fn monotonic_clock_is_zero_based_and_increasing() {

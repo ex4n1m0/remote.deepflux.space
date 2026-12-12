@@ -100,6 +100,10 @@ aes-gcm = { workspace = true }
 # ADR-008 updater: SHA-256 verification of the staged installer against
 # the published manifest.
 sha2 = { workspace = true }
+# ADR-019: the account's key from the sign-in password (swarm.rs) — the
+# same memory-hard KDF and version onlyhumans-core pins, so no second copy
+# of the crate enters the lockfile.
+argon2 = "0.5.3"
 # ADR-013 swarm enrollment: the enrollment agent (swarm.rs) pins
 # redirects(0) on the SAME schannel connector node-runtime's https_agent
 # uses — the helper cannot express a redirect policy, and the MSP1

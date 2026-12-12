@@ -5,6 +5,7 @@
 
 pub mod account_directory;
 pub mod agent;
+pub mod agent_dm;
 pub mod chat;
 pub mod commands;
 pub mod credstore;
@@ -15,6 +16,7 @@ pub mod engine;
 pub mod human_chat;
 pub mod ipc;
 pub mod mcp;
+pub mod presence;
 pub mod store;
 pub mod swarm;
 pub mod updater;
@@ -24,6 +26,18 @@ use std::sync::Mutex;
 use tauri::Manager;
 
 use commands::AppServices;
+
+// Found 2026-12-12: this crate's own unit tests link Tauri's real window
+// runtime (its functions are generic over it), and with it the menu
+// library's About dialog — which needs common controls v6. The app's exe
+// has v6 through the manifest `tauri_build` embeds, for the binaries only;
+// the unit-test binary had none, loaded v5, and did not start on Windows
+// (STATUS_ENTRYPOINT_NOT_FOUND). Cargo passes no link argument to a lib's
+// unit tests, so the binary takes the same resource file through this
+// block. Nothing here is declared or called: the link is the whole effect.
+#[cfg(all(test, windows))]
+#[link(name = "resource", kind = "static")]
+unsafe extern "C" {}
 
 pub fn run() {
     // ADR-004 (RD-018): `--mcp` runs the stdio MCP bridge alongside the
@@ -135,6 +149,8 @@ pub fn run() {
                 ),
                 update: updater::UpdateEngine::default(),
                 update_manifest: Mutex::new(None),
+                presence: presence::Presence::default(),
+                peer_video: Mutex::new(None),
             });
             // ADR-011 admin posture: relaunch elevated when the setting
             // is on and this process is not (release builds only — dev
@@ -209,6 +225,10 @@ pub fn run() {
             // launch.
             chat::purge_dead_data(app.handle());
             chat::spawn_poller(app.handle().clone());
+            // Trusted machines on this network tell each other they are on
+            // (sealed LAN beacons): the list shows who is there without a
+            // session and without an account.
+            presence::spawn(app.handle().clone());
             // 0.15.0: one-shot post-update confirmation ("Updated to X"
             // or the restart-to-finish race note) — before the poller.
             // It returns false while a scheduled install sequence may
@@ -353,6 +373,10 @@ pub fn run() {
             swarm::swarm_leave,
             swarm::swarm_claim_answer,
             swarm::swarm_rekey,
+            // ADR-019: the account sign-in, sign-up and sign-out.
+            swarm::account_login,
+            swarm::account_signup,
+            swarm::account_logout,
             human_chat::rooms_state,
             human_chat::rooms_join,
             human_chat::rooms_send,

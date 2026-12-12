@@ -69,11 +69,22 @@ pub struct AppSettings {
     pub agent_download_domains: Vec<String>,
     /// ADR-013 P3 fleet slice 2: opt-in to remote agent instructions —
     /// an agent-bit inbox arrival from a PAIRED machine wakes the local
-    /// assistant only while this is true. Default FALSE (serde default:
-    /// upgrades never auto-enable it); the fleet can still deliver lines
-    /// to a non-opted-in machine, they just display without waking.
+    /// assistant only while this is true AND the room switch is on too
+    /// (ADR-019 step 4: one rule for both, `chat::inbox_switches_on`).
+    /// Default FALSE (serde default: upgrades never auto-enable it); such a
+    /// line still lands on a non-opted-in machine, it just displays without
+    /// waking. The fleet itself no longer comes this way (it asks over the
+    /// room's chat, step 4).
     #[serde(default)]
     pub allow_remote_agent_instructions: bool,
+    /// ADR-019 step 4: whether this machine's assistant takes an ask from
+    /// another machine of its room — typed there or sent by its assistant —
+    /// and an instruction over a live screen session. Defaults ON, also for
+    /// a settings file that predates it: room membership is the trust
+    /// (decision 4; the owner's ruling of 2026-12-12 — sharing is about the
+    /// screen only). Off: nothing from another machine wakes the assistant.
+    #[serde(default = "default_true")]
+    pub room_agent_instructions: bool,
     /// ADR-008 automatic updates: scheduled update checks (download and
     /// install are always explicit user presses). Existing settings files
     /// predate the field — defaults ON.
@@ -86,6 +97,15 @@ pub struct AppSettings {
     /// event payload (the ipc_surface walk's credential discipline).
     #[serde(default)]
     pub human_room_word: String,
+    /// ADR-019 step 3: the identity (a libp2p peer id) of this machine's
+    /// chat node, and that identity's own signature over this machine's
+    /// installation id — said in every heartbeat while the chat node is up,
+    /// so the machines of the room can talk to this machine's agent.
+    /// Not secrets; never in the settings IPC DTO (like the room word).
+    #[serde(default)]
+    pub chat_peer_id: Option<String>,
+    #[serde(default)]
+    pub chat_peer_proof: Option<String>,
 }
 
 /// Default assistant provider (ADR-005): DeepSeek, OpenAI-compatible.
@@ -128,8 +148,11 @@ impl Default for AppSettings {
             agent_model: default_agent_model(),
             agent_download_domains: Vec::new(),
             allow_remote_agent_instructions: false,
+            room_agent_instructions: true,
             auto_update: true,
             human_room_word: String::new(),
+            chat_peer_id: None,
+            chat_peer_proof: None,
         }
     }
 }
@@ -446,6 +469,52 @@ mod tests {
             reloaded.settings().signaling_base_url,
             DEFAULT_SIGNALING_BASE_URL
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ADR-019 step 4: a settings file that predates the room's switch
+    /// takes asks (the owner's ruling of 2026-12-12: a machine takes them
+    /// unless its switch is off) — while the OLD opt-in, the sealed inbox,
+    /// stays off for a file that predates it. A switch that was turned off
+    /// stays off.
+    #[test]
+    fn a_settings_file_that_predates_the_room_switch_takes_asks() {
+        let dir = temp_dir("room-switch");
+        let write = |extra: serde_json::Value| {
+            let mut doc = serde_json::json!({
+                "device_id": "0123456789abcdef",
+                "device_name": "old install",
+                "signaling_base_url": "",
+                "default_quality": "balanced",
+                "default_viewer_scale": "fit",
+                "device_token": "aabb",
+            });
+            for (key, value) in extra.as_object().expect("an object") {
+                doc[key] = value.clone();
+            }
+            std::fs::write(dir.join(SETTINGS_FILE), doc.to_string()).unwrap();
+        };
+        // Before either switch existed.
+        write(serde_json::json!({}));
+        let store = LocalStore::load(&dir).unwrap();
+        assert!(store.settings().room_agent_instructions, "on by default");
+        assert!(
+            !store.settings().allow_remote_agent_instructions,
+            "the old opt-in stays off"
+        );
+        // A file from before the room's switch, with the old one on.
+        write(serde_json::json!({ "allow_remote_agent_instructions": true }));
+        let store = LocalStore::load(&dir).unwrap();
+        assert!(store.settings().room_agent_instructions);
+        assert!(store.settings().allow_remote_agent_instructions);
+        // Turned off: it stays off, and does not touch the old one.
+        write(serde_json::json!({
+            "allow_remote_agent_instructions": true,
+            "room_agent_instructions": false,
+        }));
+        let store = LocalStore::load(&dir).unwrap();
+        assert!(!store.settings().room_agent_instructions, "off stays off");
+        assert!(store.settings().allow_remote_agent_instructions);
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -52,6 +52,9 @@ pub struct ControllerPipeCounters {
     pub frames_without_frame_id: AtomicU64,
     pub device_lost: AtomicU64,
     pub window_closed: AtomicBool,
+    /// The viewer window could not be MADE (not closed by the user). The
+    /// session goes on without it; the engine says so once.
+    pub window_failed: AtomicBool,
     pub cursor_positions: AtomicU64,
 }
 
@@ -68,9 +71,39 @@ pub struct ControllerPipeline {
     pub viewer_ctl: Arc<ViewerCtl>,
     /// The viewer's HWND once created (diagnostics/E2E only; 0 before).
     pub viewer_hwnd: Arc<AtomicU64>,
+    /// Why the viewer window could not be created, from the present thread
+    /// to the engine loop, which takes it and tells the user once.
+    pub viewer_error: Arc<std::sync::Mutex<Option<String>>>,
     /// Latest cursor state from the `cursor` channel (engine loop fills;
     /// present thread overlays).
     pub cursor_slot: Arc<LatestSlot<CursorMessage>>,
+}
+
+/// Marks the viewer as failed if the present thread ends without ever
+/// having made a window — a failed creation, or a panic in it or before it.
+/// Otherwise neither flag is set, nothing is said, and the panel keeps
+/// "opening the viewer window…" for the rest of the session.
+struct FailIfNoWindow {
+    /// Non-zero once the window exists.
+    hwnd: Arc<AtomicU64>,
+    counters: Arc<ControllerPipeCounters>,
+    error: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl Drop for FailIfNoWindow {
+    fn drop(&mut self) {
+        if self.hwnd.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        self.counters.window_failed.store(true, Ordering::Release);
+        let mut error = self
+            .error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if error.is_none() {
+            *error = Some("the present thread ended before a window existed".to_owned());
+        }
+    }
 }
 
 impl ControllerPipeline {
@@ -126,6 +159,7 @@ impl ControllerPipeline {
         let counters = Arc::new(ControllerPipeCounters::default());
         let viewer_ctl = Arc::new(ViewerCtl::new(initial_scale));
         let viewer_hwnd = Arc::new(AtomicU64::new(0));
+        let viewer_error = Arc::new(std::sync::Mutex::new(None));
         let cursor_slot = Arc::new(LatestSlot::new());
         let mut joins = Vec::new();
 
@@ -253,22 +287,40 @@ impl ControllerPipeline {
             let viewer_ctl = Arc::clone(&viewer_ctl);
             let viewer_hwnd = Arc::clone(&viewer_hwnd);
             let cursor_slot = Arc::clone(&cursor_slot);
+            let viewer_error = Arc::clone(&viewer_error);
             let title = viewer_title.to_owned();
             joins.push(
                 std::thread::Builder::new()
                     .name("present".into())
                     .spawn(move || {
+                        // First in, last out: it runs when the thread ends,
+                        // a panic included.
+                        let _fail_if_no_window = FailIfNoWindow {
+                            hwnd: Arc::clone(&viewer_hwnd),
+                            counters: Arc::clone(&counters),
+                            error: Arc::clone(&viewer_error),
+                        };
                         frame_surface::attach_thread_to_input_desktop().expect("input desktop");
-                        let Ok(mut viewer) = ViewerWindow::create(
+                        let mut viewer = match ViewerWindow::create(
                             &device,
                             &title,
                             viewer_width,
                             viewer_height,
                             Arc::clone(&viewer_ctl),
-                        ) else {
-                            eprintln!("[controller] viewer window creation failed");
-                            counters.window_closed.store(true, Ordering::Release);
-                            return;
+                        ) {
+                            Ok(viewer) => viewer,
+                            Err(err) => {
+                                // The window could not be MADE on this machine —
+                                // not "closed by the user". Until 2026-11-28 this
+                                // counted as closed and ended the session at
+                                // once. Decoding, screenshots and chat need no
+                                // window: the decode thread runs on, and the
+                                // engine tells the user once.
+                                eprintln!("[controller] viewer window creation failed: {err}");
+                                counters.window_failed.store(true, Ordering::Release);
+                                *viewer_error.lock().expect("viewer error") = Some(err);
+                                return;
+                            }
                         };
                         viewer_hwnd.store(viewer.hwnd().0 as usize as u64, Ordering::Release);
                         let mut cursor_overlay: Option<CursorOverlay> = None;
@@ -342,6 +394,7 @@ impl ControllerPipeline {
             counters,
             viewer_ctl,
             viewer_hwnd,
+            viewer_error,
             cursor_slot,
         })
     }

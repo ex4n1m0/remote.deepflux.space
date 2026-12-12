@@ -160,7 +160,12 @@ impl NodeObserver for Recorder {
             .push(format!("PromptConsent({controller})"));
     }
 
-    fn session_established(&mut self, _session: &str, _peer_name: Option<&str>) {
+    fn session_established(
+        &mut self,
+        _machine: MachineKind,
+        _session: &str,
+        _peer_name: Option<&str>,
+    ) {
         self.established.fetch_add(1, Ordering::Relaxed);
     }
 

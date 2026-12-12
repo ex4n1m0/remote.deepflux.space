@@ -74,6 +74,10 @@ export function useHumanRooms(): HumanRoomsBinding {
             // Our own lines are appended optimistically on send (the node
             // does not echo them back); skip any mine echo to avoid a double.
             if (event.payload.mine) return;
+            // Only THIS room's lines: a direct message to a machine's agent
+            // never shows here (ADR-019 step 3; the Rust side routes them
+            // elsewhere already — this is the second door).
+            if (roomRef.current && event.payload.room !== roomRef.current) return;
             setMessages((prev) => [...prev, event.payload].slice(-MESSAGE_CAP));
           }),
         );

@@ -15,6 +15,10 @@ pub struct Registration {
     pub sig_b64: String,
 }
 
+/// Pin deviation #11: the largest mailbox answer that is parsed (64 items
+/// of the hub's own bound, with room to spare).
+const MAIL_DRAIN_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 /// Who currently hosts a room: a signed, TTL-scoped pointer so joiners can
 /// find the host through the hub. First writer wins (the endpoint stores
 /// with NX), which is the room-creation election.
@@ -124,9 +128,21 @@ fn canonical(peer_id: &str, pub_b64: &str, addrs: &[String], ts_ms: u64) -> Vec<
     v
 }
 
+/// Pin deviation #8 (DeepMulti, ADR-019, 2026-11-30): the headers the hub's
+/// ROOM routes (`lookup_room`, `register_room`) are sent with — a function
+/// of (method, path, body). On DeepMulti the hub sits inside the account
+/// server, which answers a room only to a machine it knows to be in that
+/// room; the shell proves that with a signed request, made per call so that
+/// every request carries its own timestamp and nonce. `None` is the source's
+/// behaviour: no extra headers.
+pub type RoomRouteHeaders = std::sync::Arc<
+    dyn Fn(&str, &str, &[u8]) -> Result<Vec<(String, String)>, String> + Send + Sync,
+>;
+
 pub struct HubClient {
     base: String,
     http: reqwest::Client,
+    room_headers: Option<RoomRouteHeaders>,
 }
 
 /// Pin deviation #6 (ADR-013 D4/P3, DeepMulti): the standalone product
@@ -145,9 +161,47 @@ impl HubClient {
             base: base.into().trim_end_matches('/').to_string(),
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
+                // Pin deviation #8: the room requests carry the account's
+                // session; a redirect must not forward it elsewhere.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("reqwest client"),
+            room_headers: None,
         }
+    }
+
+    /// Pin deviation #8: carry these headers on every room-route request.
+    pub fn with_room_headers(mut self, headers: Option<RoomRouteHeaders>) -> Self {
+        self.room_headers = headers;
+        self
+    }
+
+    /// The room-route request with the shell's headers (deviation #8). The
+    /// path is the URL path the server verifies, the body the exact bytes
+    /// sent — a signer is given both.
+    fn room_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Vec<u8>,
+    ) -> anyhow::Result<reqwest::RequestBuilder> {
+        let headers = match &self.room_headers {
+            Some(sign) => Some(
+                sign(method.as_str(), path, &body)
+                    .map_err(|e| anyhow::anyhow!("room route headers: {e}"))?,
+            ),
+            None => None,
+        };
+        let mut request = self
+            .http
+            .request(method, format!("{}{path}", self.base))
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        if let Some(headers) = headers {
+            for (name, value) in headers {
+                request = request.header(name, value);
+            }
+        }
+        Ok(request.body(body))
     }
 
     /// Register our addresses. Returns the public IP the hub OBSERVED on
@@ -303,12 +357,18 @@ impl HubClient {
                 resp.text().await.unwrap_or_default()
             );
         }
+        // Pin deviation #11: the answer is bounded before it is parsed (the
+        // site is untrusted storage).
+        let bytes = resp.bytes().await?;
+        if bytes.len() > MAIL_DRAIN_MAX_BYTES {
+            anyhow::bail!("mail drain answer too large: {} bytes", bytes.len());
+        }
         #[derive(serde::Deserialize, Default)]
         struct DrainResp {
             #[serde(default)]
             items: Vec<MailItem>,
         }
-        let r: DrainResp = resp.json().await.unwrap_or_default();
+        let r: DrainResp = serde_json::from_slice(&bytes).unwrap_or_default();
         Ok(r.items)
     }
 
@@ -362,9 +422,11 @@ impl HubClient {
             sig_b64: crate::crypto::base64_encode(&sig),
         };
         let resp = self
-            .http
-            .put(format!("{}/api/hub/room", self.base))
-            .json(&rec)
+            .room_request(
+                reqwest::Method::PUT,
+                "/api/hub/room",
+                serde_json::to_vec(&rec)?,
+            )?
             .send()
             .await?;
         match resp.status() {
@@ -380,9 +442,9 @@ impl HubClient {
 
     /// Fetch (and verify) the current host record of a room.
     pub async fn lookup_room(&self, room_id: &str) -> anyhow::Result<Option<RoomHostRecord>> {
+        let path = format!("/api/hub/room/{room_id}");
         let resp = self
-            .http
-            .get(format!("{}/api/hub/room/{room_id}", self.base))
+            .room_request(reqwest::Method::GET, &path, Vec::new())?
             .send()
             .await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
@@ -522,5 +584,75 @@ mod mail_tests {
             assert!(j.contains(f), "missing {f} in {j}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Pin deviation #8: the room routes carry the shell's headers, and the
+    /// signer sees the exact method, path and bytes that are sent. Without a
+    /// signer the request is the source's.
+    #[test]
+    fn room_routes_carry_the_shell_headers() {
+        /// What the signer was asked: method, path, body bytes.
+        type Asked = Vec<(String, String, Vec<u8>)>;
+        let seen: std::sync::Arc<std::sync::Mutex<Asked>> = Default::default();
+        let recorder = seen.clone();
+        let headers: RoomRouteHeaders =
+            std::sync::Arc::new(move |method: &str, path: &str, body: &[u8]| {
+                recorder
+                    .lock()
+                    .unwrap()
+                    .push((method.to_owned(), path.to_owned(), body.to_vec()));
+                Ok(vec![("x-shell".to_owned(), format!("{method} {path}"))])
+            });
+        let hub = HubClient::new("http://127.0.0.1:1").with_room_headers(Some(headers));
+
+        let get = hub
+            .room_request(reqwest::Method::GET, "/api/hub/room/ab", Vec::new())
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(get.url().path(), "/api/hub/room/ab");
+        assert_eq!(
+            get.headers().get("x-shell").unwrap(),
+            "GET /api/hub/room/ab"
+        );
+        assert_eq!(
+            get.headers().get("content-type").unwrap(),
+            "application/json"
+        );
+
+        let body = br#"{"room_id":"ab"}"#.to_vec();
+        let put = hub
+            .room_request(reqwest::Method::PUT, "/api/hub/room", body.clone())
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(put.headers().get("x-shell").unwrap(), "PUT /api/hub/room");
+        assert_eq!(put.body().unwrap().as_bytes().unwrap(), body.as_slice());
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                ("GET".to_owned(), "/api/hub/room/ab".to_owned(), Vec::new()),
+                ("PUT".to_owned(), "/api/hub/room".to_owned(), body),
+            ]
+        );
+
+        // A signer that refuses makes the request fail before it is sent.
+        let refusing: RoomRouteHeaders =
+            std::sync::Arc::new(|_: &str, _: &str, _: &[u8]| Err("not signed in".to_owned()));
+        assert!(
+            HubClient::new("http://127.0.0.1:1")
+                .with_room_headers(Some(refusing))
+                .room_request(reqwest::Method::GET, "/api/hub/room/ab", Vec::new())
+                .is_err()
+        );
+
+        // Without a signer: the source's request, no extra header.
+        let plain = HubClient::new("http://127.0.0.1:1")
+            .room_request(reqwest::Method::GET, "/api/hub/room/ab", Vec::new())
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(plain.headers().get("x-shell").is_none());
     }
 }

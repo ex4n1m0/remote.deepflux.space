@@ -30,6 +30,35 @@ impl Identity {
         }
     }
 
+    /// Pin deviation #11: load `identity.key` from `dir` WITHOUT creating
+    /// it — for a caller that runs beside a node and must never mint a
+    /// second identity.
+    pub fn load(dir: &Path) -> anyhow::Result<Self> {
+        let bytes = std::fs::read(dir.join("identity.key"))?;
+        let keypair = Keypair::from_protobuf_encoding(&bytes)
+            .map_err(|e| anyhow::anyhow!("corrupt identity file: {e}"))?;
+        Ok(Self { keypair })
+    }
+
+    /// Pin deviation #11: the public key a peer id names. Every peer id of
+    /// an Ed25519 identity is the identity multihash of the key's protobuf
+    /// encoding: `0x00 0x24`, then the 36 bytes.
+    pub fn public_key_of(peer: &PeerId) -> Option<libp2p::identity::PublicKey> {
+        let bytes = peer.to_bytes();
+        let key = bytes.strip_prefix(&[0x00, 0x24])?;
+        libp2p::identity::PublicKey::try_decode_protobuf(key).ok()
+    }
+
+    /// Pin deviation #11: did the chat identity `peer` (base58) — the key
+    /// its id names — sign `msg`? What a shell checks before it believes a
+    /// machine that says that identity is its own.
+    pub fn proves(peer: &str, msg: &[u8], sig: &[u8]) -> bool {
+        peer.parse::<PeerId>()
+            .ok()
+            .and_then(|id| Self::public_key_of(&id))
+            .is_some_and(|key| key.verify(msg, sig))
+    }
+
     pub fn peer_id(&self) -> PeerId {
         PeerId::from(self.keypair.public())
     }
@@ -65,6 +94,38 @@ impl Identity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pin deviation #11: a peer id names one key, and only that key's
+    /// signature proves the identity; nothing is minted by `load`.
+    #[test]
+    fn a_peer_id_is_proven_by_the_key_it_names() {
+        let dir = std::env::temp_dir().join(format!("oh-id-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            Identity::load(&dir).is_err(),
+            "nothing to load, nothing created"
+        );
+        assert!(!dir.exists(), "load never creates");
+        let id = Identity::load_or_create(&dir).unwrap();
+        assert_eq!(Identity::load(&dir).unwrap().id_string(), id.id_string());
+        let msg = b"DeepMulti-chat-own-v1|installation";
+        let sig = id.sign(msg).unwrap();
+        assert!(Identity::proves(&id.id_string(), msg, &sig));
+        assert!(
+            !Identity::proves(&id.id_string(), b"other", &sig),
+            "another message"
+        );
+        let stranger = Identity::load_or_create(
+            &std::env::temp_dir().join(format!("oh-id-other-{}", std::process::id())),
+        )
+        .unwrap();
+        assert!(
+            !Identity::proves(&stranger.id_string(), msg, &sig),
+            "another identity"
+        );
+        assert!(!Identity::proves("not a peer id", msg, &sig));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn roundtrip_and_stability() {
