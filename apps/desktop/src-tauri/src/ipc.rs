@@ -37,6 +37,12 @@ pub struct SettingsPatch {
     /// Defaults OFF for callers that predate the field — never auto-on.
     #[serde(default)]
     pub allow_remote_agent_instructions: bool,
+    /// ADR-019 step 4: take asks from the other machines of this room (and
+    /// an instruction over a live session). Absent: UNCHANGED — a caller
+    /// that predates the field, or leaves it out, never flips the switch
+    /// either way (a review finding: a default here would turn it back on).
+    #[serde(default)]
+    pub room_agent_instructions: Option<bool>,
     /// ADR-008: automatic update checks (download/install stay explicit
     /// user presses). Defaults ON for callers that predate the field.
     #[serde(default = "default_true")]
@@ -104,6 +110,10 @@ pub struct SettingsDto {
     /// (Settings toggle; default off).
     #[serde(default)]
     pub allow_remote_agent_instructions: bool,
+    /// ADR-019 step 4: take asks from the other machines of this room
+    /// (Settings toggle; default on).
+    #[serde(default = "default_true")]
+    pub room_agent_instructions: bool,
     /// ADR-008: automatic update checks (Settings toggle).
     #[serde(default = "default_true")]
     pub auto_update: bool,

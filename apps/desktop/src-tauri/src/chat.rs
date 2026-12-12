@@ -934,10 +934,40 @@ fn purge_dead_pairings_in_doc(doc: &mut PairingsDoc) -> bool {
     doc.pairings.len() != before
 }
 
+/// ADR-019 step 4: what may name a conversation's file — a device code, or
+/// the installation id of a machine that shares no screen, AS IT IS WRITTEN
+/// ([`thread_file`]: trimmed and in lower case). Base58 has no `0`, and
+/// what it leaves out in one case it has in another (`L` folds to `l`): a
+/// folded id is letters and digits without a zero. Anything else was never
+/// a machine's. (The first cut kept base58's own four out, and would have
+/// deleted the talks of every second machine at every start — found by the
+/// design review.)
+pub(crate) fn is_conversation_stem(stem: &str) -> bool {
+    crate::store::is_machine_code(stem) || is_installation_stem(stem)
+}
+
+/// [`is_conversation_stem`]'s second half: an installation id, as it is
+/// written (trimmed, in lower case) — 40 to 48 letters and digits, no zero.
+/// The rule by which an installation id may name a machine at all (ADR-019
+/// step 4; the window's `usableKey` is its twin): a device code's shape is
+/// not one (a security review of step 4 found the directory accepting it).
+pub(crate) fn is_installation_stem(stem: &str) -> bool {
+    (40..=48).contains(&stem.len()) && stem.chars().all(|c| c.is_ascii_alphanumeric() && c != '0')
+}
+
+/// Whether a file of the conversation folder is a dead thread — no machine
+/// names it; a file with no name too. Pure core of
+/// [`purge_dead_data`]'s sweep.
+fn dead_thread(stem: Option<&str>) -> bool {
+    !stem.is_some_and(is_conversation_stem)
+}
+
 /// Startup sweep: dead pairing rows out of `pairings.json`, dead chat
-/// threads (`chat/<key>.json` for a non-device-id key) deleted. Idempotent;
-/// mirrors the favorite purge in `LocalStore::load` so every store that
-/// keys machines by code agrees on which keys are real.
+/// threads (`chat/<key>.json` for a key that names no machine) deleted.
+/// Idempotent; mirrors the favorite purge in `LocalStore::load` so every
+/// store that keys machines by code agrees on which keys are real. ADR-019
+/// step 4: a conversation under a machine's installation id is a live one
+/// (a machine that shares no screen) — it must survive this sweep.
 pub fn purge_dead_data(app: &AppHandle) {
     let mut doc = read_pairings(app);
     if purge_dead_pairings_in_doc(&mut doc) {
@@ -945,13 +975,7 @@ pub fn purge_dead_data(app: &AppHandle) {
     }
     if let Ok(entries) = std::fs::read_dir(chat_dir(app)) {
         for entry in entries.flatten() {
-            let dead = entry
-                .path()
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(|stem| !crate::store::is_machine_code(stem))
-                .unwrap_or(true);
-            if dead {
+            if dead_thread(entry.path().file_stem().and_then(|s| s.to_str())) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -962,13 +986,26 @@ pub fn purge_dead_data(app: &AppHandle) {
 // History
 // ---------------------------------------------------------------------------
 
-pub fn history(app: &AppHandle, code: &str) -> Vec<ChatLine> {
-    let path = chat_dir(app).join(safe_code(code));
+/// A conversation's lines with the machine `key` addresses. The file is
+/// named by the key in lower case, whatever case it is spelled in here
+/// ([`thread_file`], the one rule for reading and for writing): a device
+/// code is hex, and an installation id (ADR-019 step 4) is base58, two of
+/// which never differ in case alone for machines of one room (the list
+/// refuses so ambiguous a key).
+pub fn history(app: &AppHandle, key: &str) -> Vec<ChatLine> {
+    let path = chat_dir(app).join(thread_file(key));
     std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str::<ChatDoc>(&t).ok())
         .map(|d| d.lines)
         .unwrap_or_default()
+}
+
+/// The file a conversation with `key` lives in: the key trimmed and in
+/// lower case — read and written through this one function, so a key
+/// spelled in another case always finds the same lines.
+fn thread_file(key: &str) -> String {
+    safe_code(&key.trim().to_lowercase())
 }
 
 /// Serializes the history read-modify-write across the poller, assistant,
@@ -980,8 +1017,7 @@ pub fn history(app: &AppHandle, code: &str) -> Vec<ChatLine> {
 static HISTORY_LOCK: Mutex<()> = Mutex::new(());
 
 fn append_history(app: &AppHandle, code: &str, line: ChatLine) {
-    let code = code.trim().to_lowercase();
-    let path = chat_dir(app).join(safe_code(&code));
+    let path = chat_dir(app).join(thread_file(code));
     append_history_at(&path, line);
 }
 
@@ -1040,17 +1076,25 @@ pub fn record_incoming(app: &AppHandle, peer: &str, id: u64, ts_ms: u64, sender:
     // A marked reply never wakes; from a peer that predates the mark, an
     // answer is kept quiet by the ask rule and a refusal by its text.
     if sender == "agent" && agent_arrival_wakes(marked_reply, body, true, true, &existing) {
+        // ADR-019 step 4: a machine whose switch is off takes no instruction
+        // from another machine — over a live session either. The line stays;
+        // the sender is told at once, so its wait does not sit out. Read
+        // here, at the wake (a poisoned store is off).
+        if !crate::agent::takes_remote_instructions(app) {
+            crate::agent::refuse_session_instruction(app, peer);
+            return;
+        }
         // In-session arrivals carry no fleet correlation (the live chat
         // wire has no fleet id field) — the reply rides back without one.
         let taken = app
             .state::<crate::commands::AppServices>()
             .assistant
-            .deliver_peer_agent(peer, body, None);
+            .deliver_peer_agent(peer, body, None, false);
         if !taken {
             // Busy, or the wake budget is spent: say so now instead of
             // letting the asking machine wait for an answer that will
             // not come (ADR-015).
-            crate::agent::send_not_taken_reply(app, peer, None);
+            crate::agent::send_not_taken_reply(app, peer, None, None, false);
         }
     }
 }
@@ -1071,13 +1115,30 @@ fn should_wake_for_agent_line(prior: &[ChatLine]) -> bool {
             // gone unanswered for longer than the reply window expects
             // nothing any more; what arrives then is an instruction.
             "to-agent" => return !ask_expects_reply(line, now),
-            "peer-agent" | "agent" => return true,
-            // Plain traffic (user / peer-user) keeps looking further
-            // back for the last agent-box line.
+            // An arrival of theirs, our answer to one, or the line that
+            // says our own ask never went out: nothing waits for an answer,
+            // and what comes next is a fresh instruction. (Our answer to
+            // their assistant's ask, and that line, are kept under their own
+            // words, ADR-019 step 4. The line was first left out here, and
+            // for ten minutes after an ask failed to go out, an instruction
+            // over a session woke nobody — a security review of step 4.)
+            "peer-agent" | "agent" | ANSWER_TO_ASSISTANT | ASK_NOT_SENT => return true,
+            // Plain traffic (user / peer-user) keeps looking further back
+            // for the last agent-box line — and their assistant's ask to
+            // ours is their traffic here: no answer of theirs.
             _ => continue,
         }
     }
     true
+}
+
+/// ADR-019 step 4 (a security review finding): does a line of this
+/// machine's conversation carry the ask `call`? The asks it took are
+/// remembered in memory for as long as the app runs; their lines outlive it.
+pub(crate) fn line_carries(lines: &[ChatLine], call: &str) -> bool {
+    lines
+        .iter()
+        .any(|line| line.fleet_call_id.as_deref() == Some(call))
 }
 
 /// Whether an ask is young enough that the next agent-authored line from
@@ -1088,10 +1149,11 @@ fn ask_expects_reply(ask: &ChatLine, now: u64) -> bool {
 
 /// Inbox arrival (ADR-013 P3 fleet slice 2): store the decrypted line
 /// (dedupe by id) and route an agent-bit arrival through the SAME wake
-/// gate as in-session chat — but only when this machine opted in
-/// (`allow_remote_agent_instructions`, default false). Opted out: the
-/// line still lands as "peer-agent" (the fleet delivered it; the human
-/// can read it), it just never wakes the assistant. `fleet_call_id`
+/// gate as in-session chat — but only while BOTH switches are on
+/// ([`inbox_switches_on`]: the old opt-in `allow_remote_agent_instructions`,
+/// default false, and — ADR-019 step 4 — the room switch, on by default).
+/// Off: the line still lands as "peer-agent" (the fleet delivered it; the
+/// human can read it), it just never wakes the assistant. `fleet_call_id`
 /// rides along for slice 3 reply correlation: the wake threads it into
 /// the assistant turn so the reply seals it back to the caller, and a
 /// reply to OUR OWN fleet call never wakes (the fleet collects it by
@@ -1124,43 +1186,54 @@ pub fn record_incoming_inbox(
     append_history(app, peer, line);
     // The wake gate is the in-session one (reply-to-our-ask suppression
     // included); deliver_peer_agent keeps the rolling wake budget. The
-    // opt-in is checked HERE, at the only inbox wake site — a non-opted-in
-    // machine stores agent-bit lines but never auto-acts on them.
+    // switches are checked HERE, at the only inbox wake site — a machine
+    // with either off stores agent-bit lines but never auto-acts on them.
     //
-    // Slice 3: a reply to OUR fleet call (its sealed id is registered in
-    // the durable pending registry — FIX 2) is collected by the fleet's
-    // history scan and must NEVER wake the assistant — even when
-    // overlapping fleet calls have re-armed the positional reply gate
-    // below, or the chat history lost/evicted the display marker.
+    // ADR-019 step 4: a marked reply never wakes (2026-11-29) — that is
+    // what keeps two assistants from answering each other for good. Until
+    // step 4 a second rule stood in front of it, a registry of this
+    // machine's own inbox fleet calls; the fleet no longer sends through
+    // the inbox (it asks over the room's chat), so nothing of ours can
+    // come back this way and the registry went with its last writer.
     //
     // Security review F3 (opt-out TOCTOU): the per-drain snapshot can go
     // stale while this drain is in flight — the user may flip the opt-out
     // between the poller's read and this delivery. The LIVE setting is
     // re-read immediately before the wake decision and must agree; a
     // poisoned store lock fails closed (never wake).
+    //
+    // ADR-019 step 4 (a review finding): the new switch gates this old
+    // channel too — `room_agent_instructions` off means NOTHING from another
+    // machine wakes the assistant, whichever way it came. It is read here,
+    // live, as the opt-in is: both must be on. (The per-drain snapshot
+    // below, made in the poller, ANDs the two the same way.)
     let allow_live = app
         .state::<crate::commands::AppServices>()
         .store
         .lock()
-        .map(|store| store.settings().allow_remote_agent_instructions)
+        .map(|store| {
+            let settings = store.settings();
+            inbox_switches_on(
+                settings.allow_remote_agent_instructions,
+                settings.room_agent_instructions,
+            )
+        })
         .unwrap_or(false);
-    if !is_reply_to_our_fleet_call(app, fleet_call_id.as_deref())
-        && agent_arrival_wakes(
-            reply,
-            body,
-            agent_bit,
-            inbox_opt_in_confirmed(allow_remote_agent_instructions, allow_live),
-            &existing,
-        )
-    {
+    if agent_arrival_wakes(
+        reply,
+        body,
+        agent_bit,
+        inbox_opt_in_confirmed(allow_remote_agent_instructions, allow_live),
+        &existing,
+    ) {
         let taken = app
             .state::<crate::commands::AppServices>()
             .assistant
-            .deliver_peer_agent(peer, body, fleet_call_id.clone());
+            .deliver_peer_agent(peer, body, fleet_call_id.clone(), true);
         if !taken {
             // Busy, or the wake budget is spent: the fleet's scan collects
             // this like any answer instead of reporting a bare timeout.
-            crate::agent::send_not_taken_reply(app, peer, fleet_call_id.as_deref());
+            crate::agent::send_not_taken_reply(app, peer, fleet_call_id.as_deref(), None, false);
         }
     }
     true
@@ -1187,31 +1260,70 @@ fn inbox_opt_in_confirmed(snapshot: bool, live: bool) -> bool {
     snapshot && live
 }
 
-/// Slice 3 reply correlation (security review FIX 2): true when the
-/// incoming line's fleet id is one of OUR outstanding fleet calls in the
-/// DURABLE pending registry. Such an arrival is the answer to our own
-/// fleet call — the fleet collects it by history scan; it must never wake
-/// the assistant, regardless of where it lands in the positional reply
-/// gate (several fleet calls can overlap on one peer). The registry — not
-/// the 500-line chat history — is the source of truth: a lost history
-/// update or a flood evicting the display marker can no longer re-arm the
-/// wake on our own reply (confused deputy). An id we never registered, or
-/// one whose suppression window expired, is not a reply to an outstanding
-/// call.
-fn is_reply_to_our_fleet_call(app: &AppHandle, fleet_call_id: Option<&str>) -> bool {
-    let Some(id) = fleet_call_id else {
-        return false;
-    };
-    is_fleet_pending(app, id)
+/// ADR-019 step 4: the words of the conversation for an ask of a machine's
+/// ASSISTANT, and for this machine's answer to one. An ask arrives as
+/// `peer-` plus this ([`record_line`]) and shows in the agent box, said to
+/// be the assistant's — never as a person's message (a review finding of
+/// step 4); the answer is kept beside it, not in the human conversation.
+pub(crate) const ASK_BY_ASSISTANT: &str = "agent-ask";
+pub(crate) const ANSWER_TO_ASSISTANT: &str = "agent-answer";
+/// ADR-019 step 4: the line that closes an ask of THIS machine's which never
+/// went out — our own line, kept under the ask's id. The fleet and
+/// `chat_wait` read it as "not sent", never as the machine's answer (found by
+/// review: the first cut kept it as an ARRIVAL of theirs, and a fleet read
+/// its own "was not sent" back as an answer — status `ok`).
+pub(crate) const ASK_NOT_SENT: &str = "agent-unsent";
+/// How such a line begins.
+pub(crate) const NOT_SENT_PREFIX: &str = "was not sent: ";
+
+/// ADR-019 step 4: the old inbox channel wakes only while BOTH switches
+/// are on — the old opt-in and the new room switch (`room_agent_instructions`
+/// off means nothing from another machine wakes the assistant, whichever
+/// way it came). One rule, for the two places that read the settings for it.
+fn inbox_switches_on(old_opt_in: bool, room_switch: bool) -> bool {
+    old_opt_in && room_switch
 }
 
-/// Outgoing line (this machine's user or agent) → store.
-/// ADR-019 step 3: one line of a direct-message talk with a machine's
-/// agent that ARRIVED — stored under `peer` (the machine's device code) and
-/// shown at once. No wake logic lives here: the direct-message module
-/// decides what wakes the assistant. `sender` is the wire's word for the far
-/// side ("user" or "agent"); it is stored as `peer-<sender>`, as every
-/// incoming line is.
+/// The id of the next conversation line: never less than the last id plus
+/// one, so two lines of one millisecond never share an id (the window keeps
+/// lines by id). One generator for every line, ours or theirs (found by
+/// review: ours were numbered by the millisecond alone, and could land on
+/// the id an arrival had just taken).
+fn next_line_id(now: u64) -> u64 {
+    static LAST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut last = LAST_ID.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let next = last.max(now) + 1;
+        match LAST_ID.compare_exchange_weak(
+            last,
+            next,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(seen) => last = seen,
+        }
+    }
+}
+
+/// One line of THIS machine's, as it is stored.
+fn own_line(sender: &str, body: &str, fleet_call_id: Option<String>) -> ChatLine {
+    let now = now_ms();
+    ChatLine {
+        id: next_line_id(now),
+        ts_ms: now,
+        sender: sender.to_owned(),
+        body: body.to_owned(),
+        fleet_call_id,
+    }
+}
+
+/// An ARRIVAL over a direct message → store, and show at once. For lines of
+/// the FAR side only: `sender` is the wire's word ("user", "agent",
+/// "agent-ask") and is stored as `peer-<sender>`, as every incoming line is.
+/// A line of THIS machine's never goes through here (see [`own_line`]).
+/// No wake logic lives here: the direct-message module decides what wakes
+/// the assistant.
 pub fn record_line(
     app: &AppHandle,
     peer: &str,
@@ -1220,26 +1332,8 @@ pub fn record_line(
     fleet_call_id: Option<String>,
 ) -> ChatLine {
     let now = now_ms();
-    // Two lines of one millisecond must not share an id (the window keeps
-    // lines by id): never less than the last id plus one.
-    static LAST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = {
-        let mut last = LAST_ID.load(std::sync::atomic::Ordering::Relaxed);
-        loop {
-            let next = last.max(now) + 1;
-            match LAST_ID.compare_exchange_weak(
-                last,
-                next,
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-            ) {
-                Ok(_) => break next,
-                Err(seen) => last = seen,
-            }
-        }
-    };
     let line = ChatLine {
-        id,
+        id: next_line_id(now),
         ts_ms: now,
         sender: format!("peer-{sender}"),
         body: body.to_owned(),
@@ -1253,44 +1347,21 @@ pub fn record_line(
     line
 }
 
+/// Outgoing line (this machine's user or agent) → store.
 pub fn record_outgoing(app: &AppHandle, peer: &str, sender: &str, body: &str) -> ChatLine {
-    let line = ChatLine {
-        id: now_ms(),
-        ts_ms: now_ms(),
-        sender: sender.to_owned(),
-        body: body.to_owned(),
-        fleet_call_id: None,
-    };
+    let line = own_line(sender, body, None);
     append_history(app, peer, line.clone());
     line
 }
 
-/// Outgoing fleet instruction (ADR-013 P3 slice 3): a "to-agent" line
-/// carrying the fleet correlation id. The id lets the wake gate recognize
-/// the sealed reply as the answer to OUR call ([`is_reply_to_our_fleet_call`])
-/// even when several fleet calls overlap on the same peer. Recorded
-/// BEFORE the send so a fast reply can never outrun the marker.
-///
-/// Security review FIX 2: the DURABLE pending registry is the suppression
-/// source of truth — the id is registered there FIRST (before the send
-/// and before the display marker), so a lost history update or the
-/// 500-line cap evicting the marker can never re-arm the wake on our own
-/// reply. The history line stays for display and the fleet's reply scan.
-pub fn record_outgoing_fleet(
-    app: &AppHandle,
-    peer: &str,
-    body: &str,
-    fleet_call_id: &str,
-) -> ChatLine {
-    register_fleet_pending(app, fleet_call_id);
-    let line = ChatLine {
-        id: now_ms(),
-        ts_ms: now_ms(),
-        sender: "to-agent".to_owned(),
-        body: body.to_owned(),
-        fleet_call_id: Some(fleet_call_id.to_owned()),
-    };
+/// ADR-019 step 4: [`record_outgoing`], and the line told to the window as
+/// it is kept ([`tell_outgoing`]) — for this machine's assistant's answer to
+/// a machine's assistant, which the machine's box shows beside the ask at
+/// once, not at its next refresh.
+pub fn record_outgoing_told(app: &AppHandle, peer: &str, sender: &str, body: &str) -> ChatLine {
+    let line = own_line(sender, body, None);
     append_history(app, peer, line.clone());
+    tell_outgoing(app, peer, &line);
     line
 }
 
@@ -1301,16 +1372,50 @@ pub fn record_outgoing_fleet(
 /// it — and this file does, so the answer to an ask made before is recognised
 /// by this line (found by review). Bounded like every conversation: 500 lines
 /// on, it is gone.
+///
+/// ADR-019 step 4: the assistant's own asks are recorded the same way
+/// (`fleet_run`, `chat_send`), and the line is told to the window as it is
+/// kept — an ask the assistant sends shows at once in the machine's box,
+/// not at the next refresh.
 pub fn record_outgoing_ask(app: &AppHandle, peer: &str, body: &str, call: &str) -> ChatLine {
-    let line = ChatLine {
-        id: now_ms(),
-        ts_ms: now_ms(),
-        sender: "to-agent".to_owned(),
-        body: body.to_owned(),
-        fleet_call_id: Some(call.to_owned()),
-    };
+    let line = own_line("to-agent", body, Some(call.to_owned()));
     append_history(app, peer, line.clone());
+    tell_outgoing(app, peer, &line);
     line
+}
+
+/// ADR-019 step 4: an ask of this machine's never went out, for `reason` —
+/// it is closed in its conversation under the ask's id ([`ASK_NOT_SENT`]).
+pub fn record_unsent(app: &AppHandle, peer: &str, reason: &str, call: &str) -> ChatLine {
+    let line = unsent_line(call, reason, now_ms());
+    append_history(app, peer, line.clone());
+    tell_outgoing(app, peer, &line);
+    line
+}
+
+/// How the line that closes an ask which never went out reads.
+pub(crate) fn not_sent_body(reason: &str) -> String {
+    format!("{NOT_SENT_PREFIX}{reason}")
+}
+
+/// [`record_unsent`]'s line (pure core) — the ONE shape of that line, for
+/// the store and for every reader's test.
+pub(crate) fn unsent_line(call: &str, reason: &str, now: u64) -> ChatLine {
+    let mut line = own_line(ASK_NOT_SENT, &not_sent_body(reason), Some(call.to_owned()));
+    line.ts_ms = now;
+    line
+}
+
+/// One line this machine sent, as the window shows it (`engine://chat`). An
+/// arrival's event carries the wire's word and the window puts `peer-` in
+/// front of it; this one is already this machine's own stored line, so it
+/// says so (`own`), and the window keeps it as it is — by id, or in place
+/// of its own optimistic copy of the line.
+fn tell_outgoing(app: &AppHandle, peer: &str, line: &ChatLine) {
+    let _ = app.emit(
+        "engine://chat",
+        json!({ "peer": peer.trim().to_lowercase(), "id": line.id, "ts_ms": line.ts_ms, "sender": line.sender, "body": line.body, "own": true }),
+    );
 }
 
 /// ADR-019 step 3: is the ask `call` of a direct message still open in the
@@ -1324,12 +1429,14 @@ pub(crate) fn ask_was_made(app: &AppHandle, peer: &str, call: &str) -> bool {
 }
 
 /// [`ask_was_made`]'s rule, as a function: a "to-agent" line carries the
-/// call, and no line of the machine's agent does (an answer carries it, and
-/// so does the line that closes an ask which never went out).
+/// call, and nothing closes it — neither the machine's answer (which carries
+/// the call) nor the line of this machine's that says it never went out.
 fn ask_is_open_in(lines: &[ChatLine], call: &str) -> bool {
     let carries = |line: &ChatLine| line.fleet_call_id.as_deref() == Some(call);
     lines.iter().any(|l| carries(l) && l.sender == "to-agent")
-        && !lines.iter().any(|l| carries(l) && l.sender == "peer-agent")
+        && !lines
+            .iter()
+            .any(|l| carries(l) && matches!(l.sender.as_str(), "peer-agent" | ASK_NOT_SENT))
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -1337,97 +1444,6 @@ pub(crate) fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-// ---------------------------------------------------------------------------
-// Durable pending-fleet registry (security review FIX 2)
-// ---------------------------------------------------------------------------
-
-/// Suppression window for a registered fleet call: the reply collection
-/// window (tools::FLEET_REPLY_TIMEOUT, 90 s — the SAME constant, so the
-/// two can never drift) plus a 60 s margin: a straggler reply arriving
-/// after the fleet gave up must still display without waking us.
-const FLEET_PENDING_TTL_MS: u64 =
-    crate::agent::tools::FLEET_REPLY_TIMEOUT.as_millis() as u64 + 60_000;
-
-/// The durable registry: fleet_call_id -> expires_at_ms (epoch). A small
-/// JSON file under app-data, INDEPENDENT of the chat history — the "never
-/// wake on our own fleet reply" invariant must survive a lost history
-/// update (concurrent appenders) or the 500-line cap evicting the display
-/// marker. Expired entries are pruned on access (bounded growth).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct FleetPendingDoc {
-    #[serde(default)]
-    pending: std::collections::BTreeMap<String, u64>,
-}
-
-/// Serializes the registry read-modify-write (the fleet fan-out registers
-/// ids while the inbox poller checks them). The lock guards file access
-/// only — the tmp+rename write keeps the file valid JSON even if a holder
-/// panics, so a poisoned lock is recovered, not fatal (house idiom).
-static FLEET_PENDING_LOCK: Mutex<()> = Mutex::new(());
-
-fn fleet_pending_path(app: &AppHandle) -> PathBuf {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::env::temp_dir());
-    dir.join("fleet-pending.json")
-}
-
-fn read_fleet_pending(path: &Path) -> FleetPendingDoc {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
-}
-
-fn write_fleet_pending(path: &Path, doc: &FleetPendingDoc) {
-    let tmp = path.with_extension("tmp");
-    if let Ok(text) = serde_json::to_string(doc)
-        && std::fs::write(&tmp, text).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, path);
-    }
-}
-
-/// Pure core of registration: prune expired ids (bounded growth), then
-/// arm `id` until now + the suppression window.
-fn register_fleet_pending_in_doc(doc: &mut FleetPendingDoc, id: &str, now: u64) {
-    doc.pending.retain(|_, expires| *expires > now);
-    doc.pending
-        .insert(id.to_owned(), now.saturating_add(FLEET_PENDING_TTL_MS));
-}
-
-/// Pure core of the suppression check: prune expired ids, then report
-/// whether `id` is still pending (present ⟺ unexpired after the prune).
-fn fleet_pending_active_in_doc(doc: &mut FleetPendingDoc, id: &str, now: u64) -> bool {
-    doc.pending.retain(|_, expires| *expires > now);
-    doc.pending.contains_key(id)
-}
-
-/// Register a fleet call id BEFORE the send (a fast reply can never
-/// outrun the suppression — the same discipline as the history marker).
-fn register_fleet_pending(app: &AppHandle, fleet_call_id: &str) {
-    let path = fleet_pending_path(app);
-    let _guard = FLEET_PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut doc = read_fleet_pending(&path);
-    register_fleet_pending_in_doc(&mut doc, fleet_call_id, now_ms());
-    write_fleet_pending(&path, &doc);
-}
-
-/// Is this fleet id one of OUR outstanding calls? The registry is the
-/// suppression source of truth (FIX 2) — the chat history is display only.
-fn is_fleet_pending(app: &AppHandle, fleet_call_id: &str) -> bool {
-    let path = fleet_pending_path(app);
-    let _guard = FLEET_PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut doc = read_fleet_pending(&path);
-    let before = doc.pending.len();
-    let active = fleet_pending_active_in_doc(&mut doc, fleet_call_id, now_ms());
-    if doc.pending.len() != before {
-        write_fleet_pending(&path, &doc); // persist the prune
-    }
-    active
 }
 
 // ---------------------------------------------------------------------------
@@ -1576,7 +1592,8 @@ pub fn inbox_send(
 /// ADR-013 P3 fleet slice 2: send an out-of-session message carrying the
 /// agent bit and/or a fleet call id INSIDE the sealed v2 payload. The
 /// receiver wakes its assistant only if it opted in
-/// (`allow_remote_agent_instructions`); paired machines only — the seal
+/// (`allow_remote_agent_instructions`) and its room switch is on (ADR-019
+/// step 4); paired machines only — the seal
 /// is the pairing secret, so an unpaired party cannot forge an agent-bit
 /// arrival that opens.
 #[allow(clippy::too_many_arguments)] // envelope routing fields + agent bit + fleet id; house style
@@ -1656,8 +1673,11 @@ fn is_agent_reply(marked: bool, body: &str) -> bool {
 /// on the other machine but never wake its assistant and never draw a
 /// reply — so it is refused here, where it is written (the tool, the fleet
 /// call and the window's command), instead of being silently dropped there.
+/// ADR-019 step 4: the words that close an ask which never went out are
+/// among them — they are read as "not sent" by the machine that asked.
 pub fn imitates_a_refusal(text: &str) -> bool {
-    text.trim_start().starts_with(FAILURE_NOTICE_PREFIX)
+    let text = text.trim_start();
+    text.starts_with(FAILURE_NOTICE_PREFIX) || text.starts_with(NOT_SENT_PREFIX)
 }
 
 /// What the sender is told.
@@ -1762,8 +1782,9 @@ fn inbox_batch(envelopes: &[serde_json::Value]) -> &[serde_json::Value] {
 ///
 /// ADR-013 P3 fleet slice 2: a v2 sealed payload's agent bit routes the
 /// arrival through the in-session wake gate — but only when this machine
-/// opted in (`allow_remote_agent_instructions`, default false). Opted
-/// out, agent-bit lines are stored ("peer-agent") without waking. The
+/// opted in (`allow_remote_agent_instructions`, default false) AND its
+/// `room_agent_instructions` switch is on (ADR-019 step 4; on by default).
+/// Opted out, agent-bit lines are stored ("peer-agent") without waking. The
 /// outer envelope's `agent`/`fleet_call_id` hints are server-visible and
 /// therefore NEVER drive the wake decision; only the sealed payload does.
 ///
@@ -1775,12 +1796,19 @@ pub fn inbox_drain(app: &AppHandle, base_url: &str, token: &str, me: &str) -> us
     // no store lock across the network call); security review F3 re-reads
     // it immediately before each wake, so a mid-drain opt-out applies at
     // once rather than next tick.
+    //
+    // ADR-019 step 4: both switches, ANDed here as the live re-read in
+    // `record_incoming_inbox` does — this old channel takes no instruction
+    // while `room_agent_instructions` is off.
     let allow_remote = {
         let services = app.state::<crate::commands::AppServices>();
         let Ok(store) = services.store.lock() else {
             return 0;
         };
-        store.settings().allow_remote_agent_instructions
+        inbox_switches_on(
+            store.settings().allow_remote_agent_instructions,
+            store.settings().room_agent_instructions,
+        )
     };
     let http = node_runtime::http::https_agent(Duration::from_secs(15), "remote-desktop-chat");
     // The drain contract requires the caller's `device` as a query param
@@ -2324,6 +2352,21 @@ mod tests {
         // Plain-only history changes nothing.
         let plain = [line("user", 7), line("peer-user", 8)];
         assert!(should_wake_for_agent_line(&plain));
+
+        // ADR-019 step 4: our ask that never went out expects no answer —
+        // what comes next is a fresh instruction, as it was while the line
+        // was kept as an arrival of theirs.
+        let call = "agentdm-1760000000000-7";
+        let never_sent = [
+            line("to-agent", 9),
+            unsent_line(call, "the conversation did not open", 10),
+        ];
+        assert!(should_wake_for_agent_line(&never_sent));
+        // …and that line is known by the ask's id: a re-delivered ask is
+        // taken once, across a restart too.
+        assert!(line_carries(&never_sent, call));
+        assert!(!line_carries(&never_sent, "agentdm-1760000000000-8"));
+        assert!(!line_carries(&[], call));
     }
 
     #[test]
@@ -2573,8 +2616,76 @@ mod tests {
             &[line("to-agent", Some(call)), line("peer-agent", Some(call))],
             call
         ));
+        // …or closed as never sent: this machine's OWN line under the ask's
+        // id, as `record_unsent` keeps it. (The production shape: the first
+        // cut of these tests built one no production code writes, and a
+        // fleet then read its own "was not sent" back as an answer.)
+        let unsent = unsent_line(call, "the conversation did not open", 2);
+        assert_eq!(unsent.sender, ASK_NOT_SENT);
+        assert_eq!(unsent.fleet_call_id.as_deref(), Some(call));
+        assert!(!ask_is_open_in(
+            &[line("to-agent", Some(call)), unsent],
+            call
+        ));
         // The person's own line carrying that id is no ask of this machine's.
         assert!(!ask_is_open_in(&[line("peer-user", Some(call))], call));
+    }
+
+    /// ADR-019 step 4: two lines of one millisecond never share an id, ours
+    /// or theirs; and the words that close an ask which never went out are
+    /// refused where they are written, like a refusal's.
+    #[test]
+    fn line_ids_never_collide_and_the_not_sent_words_are_nobody_to_send() {
+        let now = 1_760_000_000_000;
+        let first = next_line_id(now);
+        let second = next_line_id(now);
+        let third = next_line_id(now - 1000);
+        assert!(second > first, "the same millisecond, two ids");
+        assert!(third > second, "a clock that stepped back");
+        assert_eq!(ASK_NOT_SENT, "agent-unsent");
+        assert_eq!(not_sent_body("why"), "was not sent: why");
+        assert!(imitates_a_refusal("was not sent: nothing went"));
+        assert!(imitates_a_refusal(
+            "  FAILED — could not complete the instruction: disk full"
+        ));
+        assert!(
+            !imitates_a_refusal("send me the report that was not sent: x"),
+            "the words in the middle of a sentence are an instruction"
+        );
+    }
+
+    /// ADR-019 step 4: the old inbox channel wakes only while BOTH switches
+    /// are on — the old opt-in and the new room switch.
+    #[test]
+    fn the_old_inbox_wakes_only_while_both_switches_are_on() {
+        assert!(inbox_switches_on(true, true));
+        assert!(!inbox_switches_on(true, false), "the room switch is off");
+        assert!(!inbox_switches_on(false, true), "never opted in");
+        assert!(!inbox_switches_on(false, false));
+    }
+
+    /// ADR-019 step 4: the two line words of an assistant's ask — their
+    /// assistant's ask to ours is their traffic (never an answer to an ask
+    /// of ours), and our answer to it re-arms the gate like any answer.
+    #[test]
+    fn an_assistants_ask_is_their_traffic_and_our_answer_rearms_the_gate() {
+        // Our ask is outstanding; their assistant's ask to ours is no answer.
+        let asked = [line("to-agent", 1), line(ASK_BY_ASSISTANT, 2)];
+        assert!(
+            !should_wake_for_agent_line(&asked),
+            "our ask still expects its answer"
+        );
+        // …our answer to their ask follows: the next arrival is a fresh instruction.
+        let answered = [
+            line("to-agent", 1),
+            line(ASK_BY_ASSISTANT, 2),
+            line(ANSWER_TO_ASSISTANT, 3),
+        ];
+        assert!(should_wake_for_agent_line(&answered));
+        assert_eq!(ASK_BY_ASSISTANT, "agent-ask");
+        assert_eq!(ANSWER_TO_ASSISTANT, "agent-answer");
+        // Stored as every arrival is, with `peer-` in front.
+        assert_eq!(format!("peer-{ASK_BY_ASSISTANT}"), "peer-agent-ask");
     }
 
     #[test]
@@ -2685,100 +2796,108 @@ mod tests {
         );
     }
 
+    /// ADR-019 step 4: a conversation may be named by a device code or by
+    /// the installation id of a machine that shares no screen, as the id is
+    /// WRITTEN (in lower case) — both survive the startup sweep
+    /// (`purge_dead_data`); nothing else does. The id here has an `L`, as
+    /// every second real one has: folded, it is an `l`, and it must live.
     #[test]
-    fn fleet_reply_to_our_call_never_wakes() {
-        // Slice 3 + security review FIX 2: the sealed reply carries the
-        // id of the fleet ask WE sent — recognized by the DURABLE pending
-        // registry (not position, not the volatile chat history), so
-        // overlapping calls cannot re-arm the wake for a reply.
-        let mut doc = FleetPendingDoc::default();
-        let now = 1_750_000_000_000u64;
-        register_fleet_pending_in_doc(&mut doc, "fleet-42", now);
+    fn a_conversation_is_named_by_a_code_or_by_an_installation_id() {
+        // As `thread_file` writes it.
+        let folded = thread_file("7Qz2yBhrVbYhAKYbSGGtQpEAxaY1eLoRgu8w1qWqBnFM1");
+        let stem = folded.trim_end_matches(".json");
+        assert!(stem.contains('l'), "the id's L folds to an l: {stem}");
+        assert!(!dead_thread(Some(stem)), "{stem}");
+        assert!(!dead_thread(Some("0123456789abcdef")));
+        for dead in [
+            "",
+            "test",
+            "0123456789abcde",
+            "0123456789abcdef0",
+            "not a machine",
+            // base58 has no zero.
+            "7Qz2yBhrVbYhAKYbSGGtQpEAxaY1eLoRgu8w1qWqBnFM0",
+            // Punctuation, a path.
+            "7Qz2yBhrVbYhAKYbSGGtQpEAxaY1eLoRgu8w1qWqBnFM-",
+            "7Qz2yBhrVbYhAKYbSGGtQpEAxaY1eLoRgu8w1qWqBnF..",
+            // Too short, too long (a 32-byte digest is 43 or 44 of them).
+            "7Qz2yBhrVbYhAKYbSGGtQpEAxaY1eLoRgu",
+            "7Qz2yBhrVbYhAKYbSGGtQpEAxaY1eLoRgu8w1qWqBnFM1AAAAAAA",
+        ] {
+            assert!(dead_thread(Some(dead)), "{dead:?}");
+        }
+        assert!(dead_thread(None), "a file with no name");
+    }
 
-        // Registered + unexpired → suppressed even with an EMPTY history
-        // (the display marker was never written, lost, or evicted — the
-        // registry is the source of truth). Composed exactly as
-        // record_incoming_inbox composes it: !is_reply && inbox_should_wake.
-        assert!(inbox_should_wake(true, true, &[]), "gate alone would wake");
-        let wakes = !fleet_pending_active_in_doc(&mut doc, "fleet-42", now + 1)
-            && inbox_should_wake(true, true, &[]);
-        assert!(!wakes, "our own outstanding call's reply must not wake");
+    /// ADR-019 step 4 (a security review finding): an installation id is
+    /// known by its own shape — a device code's is not one, though both may
+    /// name a conversation's file.
+    #[test]
+    fn an_installation_id_is_not_known_by_a_device_code_s_shape() {
+        let id = "7qz2ybhrvbyhakybsggtqpeaxay1elorgu8w1qwqbnfm1";
+        assert_eq!(id.len(), 45);
+        assert!(is_installation_stem(id));
+        assert!(!is_installation_stem("123456789abcdeff"));
+        // …while a conversation may be named by either.
+        assert!(is_conversation_stem("123456789abcdeff"));
+        assert!(is_conversation_stem(id));
+    }
 
-        // A different call's id is a fresh instruction, not our reply —
-        // the slave side sees exactly this for instructions it receives.
-        assert!(!fleet_pending_active_in_doc(&mut doc, "fleet-43", now + 1));
+    /// ADR-019 step 4: a conversation's file is named by the key in lower
+    /// case — read and written through one function, so a key spelled in
+    /// another case finds the same lines, and two machines' keys never
+    /// share a file.
+    #[test]
+    fn a_conversation_is_read_and_written_under_the_same_name() {
+        assert_eq!(
+            thread_file("7Qz2yBhrVbYhAKYbSGGtQpEAxaY1eLoRgu8w1qWqBnFM1"),
+            thread_file(" 7qz2ybhrvbyhakybsggtqpeaxay1elorgu8w1qwqbnfm1 ")
+        );
+        assert_eq!(
+            thread_file("0123456789ABCDEF "),
+            thread_file("0123456789abcdef")
+        );
+        assert_ne!(
+            thread_file("7Qz2yBhrVbYhAKYbSGGtQpEAxaY1eLoRgu8w1qWqBnFM1"),
+            thread_file("7Qz2yBhrVbYhAKYbSGGtQpEAxaY1eLoRgu8w1qWqBnFM2")
+        );
+        // The name is a file name and nothing else: one part, no path in it.
+        let named = thread_file("../..\\evil");
+        assert!(!named.contains('/') && !named.contains('\\'), "{named}");
+    }
 
-        // Positional gate re-armed (a reply already landed), but the
-        // registry still suppresses: the second overlapping call's reply
-        // must not wake us either.
-        let mut ask = line("to-agent", 1);
-        ask.fleet_call_id = Some("fleet-42".to_owned());
-        let answered = [ask, line("peer-agent", 3)];
+    /// ADR-019 step 4: what a reply says decides whether it wakes — the
+    /// mark, or the refusal's words. An answer never wakes an assistant,
+    /// whatever list it is in (the registry of our own inbox calls went
+    /// with the inbox fleet: nothing of ours comes back that way).
+    #[test]
+    fn a_marked_reply_never_wakes_whatever_the_history_says() {
+        let answered = [line("to-agent", 1), line("peer-agent", 3)];
         assert!(
             should_wake_for_agent_line(&answered),
             "positional gate re-armed"
         );
-        let wakes = !fleet_pending_active_in_doc(&mut doc, "fleet-42", now + 2)
-            && inbox_should_wake(true, true, &answered);
-        assert!(!wakes);
-
-        // Expiry: once the suppression window closes the id no longer
-        // suppresses (a straggler beyond the margin is an ordinary
-        // arrival again — the wake budget still bounds it).
-        let late = now + FLEET_PENDING_TTL_MS + 1;
-        assert!(!fleet_pending_active_in_doc(&mut doc, "fleet-42", late));
-        let wakes = !fleet_pending_active_in_doc(&mut doc, "fleet-42", late)
-            && inbox_should_wake(true, true, &answered);
-        assert!(wakes, "expired id is not suppressed");
-    }
-
-    #[test]
-    fn fleet_suppression_survives_history_flood() {
-        // FIX 2 regression: a 500-line flood evicts the "to-agent" display
-        // marker from the bounded history — the OLD history-scan
-        // suppression would fail open and wake the master on its own
-        // reply (confused deputy). The durable registry never consults
-        // the history, so the suppression holds.
-        let mut doc = FleetPendingDoc::default();
-        let now = 1_750_000_000_000u64;
-        register_fleet_pending_in_doc(&mut doc, "fleet-42", now);
-        let flooded: Vec<ChatLine> = (0..HISTORY_CAP + 50)
-            .map(|i| line("peer-user", i as u64))
-            .collect();
-        assert!(
-            !flooded.iter().any(|l| l.sender == "to-agent"),
-            "the marker is gone from the stored history"
-        );
-        let wakes = !fleet_pending_active_in_doc(&mut doc, "fleet-42", now + 10_000)
-            && inbox_should_wake(true, true, &flooded);
-        assert!(!wakes, "the registry suppresses despite the evicted marker");
-    }
-
-    #[test]
-    fn fleet_pending_doc_round_trips_and_prunes() {
-        // The registry file schema: id -> expires_at_ms, additive-safe
-        // (an empty/legacy doc loads), round-trips through JSON.
-        let empty: FleetPendingDoc = serde_json::from_str("{}").expect("empty doc loads");
-        assert!(empty.pending.is_empty());
-        let mut doc = FleetPendingDoc::default();
-        let now = 1_750_000_000_000u64;
-        register_fleet_pending_in_doc(&mut doc, "fleet-a", now);
-        register_fleet_pending_in_doc(&mut doc, "fleet-b", now);
-        let json = serde_json::to_string(&doc).unwrap();
-        let mut back: FleetPendingDoc = serde_json::from_str(&json).unwrap();
-        assert!(fleet_pending_active_in_doc(&mut back, "fleet-a", now + 1));
-        assert!(fleet_pending_active_in_doc(&mut back, "fleet-b", now + 1));
-        // Bounded growth: a flood of stale ids is pruned on the next
-        // access — the file cannot grow without bound.
-        let old = now - FLEET_PENDING_TTL_MS - 1;
-        for i in 0..100 {
-            register_fleet_pending_in_doc(&mut doc, &format!("fleet-old-{i}"), old);
-        }
-        assert_eq!(doc.pending.len(), 102);
-        register_fleet_pending_in_doc(&mut doc, "fleet-new", now);
-        assert_eq!(doc.pending.len(), 3, "expired ids pruned on access");
-        assert!(fleet_pending_active_in_doc(&mut doc, "fleet-new", now));
-        assert!(!fleet_pending_active_in_doc(&mut doc, "fleet-old-0", now));
+        assert!(!agent_arrival_wakes(
+            true,
+            "done: freed 2 GB",
+            true,
+            true,
+            &answered
+        ));
+        assert!(!agent_arrival_wakes(
+            false,
+            "FAILED — could not complete the instruction: disk full",
+            true,
+            true,
+            &answered
+        ));
+        assert!(agent_arrival_wakes(
+            false,
+            "run this now",
+            true,
+            true,
+            &answered
+        ));
     }
 
     #[test]
@@ -2886,23 +3005,13 @@ mod tests {
         assert_eq!(payload.body, "done: freed 2 GB");
         assert_eq!(payload.fleet_call_id.as_deref(), Some("fleet-42"));
         // Master side: our fleet ask is outstanding → display, no wake,
-        // even opted in. The positional gate sees the ask; the DURABLE
-        // registry (FIX 2) is the suppression source of truth.
+        // even opted in. The positional gate sees the ask. (The durable
+        // registry that stood behind it went with the inbox fleet, ADR-019
+        // step 4: a marked reply never wakes on its own.)
         let mut ask = line("to-agent", 1);
         ask.fleet_call_id = Some("fleet-42".to_owned());
         assert!(!should_wake_for_agent_line(&[ask.clone()]));
-        assert!(!inbox_should_wake(payload.agent, true, &[ask.clone()]));
-        let mut doc = FleetPendingDoc::default();
-        let now = 1_750_000_000_000u64;
-        register_fleet_pending_in_doc(&mut doc, "fleet-42", now);
-        assert!(fleet_pending_active_in_doc(
-            &mut doc,
-            payload
-                .fleet_call_id
-                .as_deref()
-                .expect("reply carries the id"),
-            now + 1
-        ));
+        assert!(!inbox_should_wake(payload.agent, true, &[ask]));
     }
 
     #[test]

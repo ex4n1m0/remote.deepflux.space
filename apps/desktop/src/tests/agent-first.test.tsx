@@ -7,14 +7,16 @@ import {
   RemoveMachineButton,
   excludeSelfAccount,
   filterMachines,
+  identityAfter,
   machinesFromPairings,
+  selectedRow,
   unifiedMachines,
 } from "../components/MachinesRail";
 import { AssistantPanel } from "../components/AssistantPanel";
 import { AgentChat } from "../components/AgentChat";
 import { Conversation } from "../components/Conversation";
 import type { AssistantBinding } from "../hooks/useAssistant";
-import type { MachineRow } from "../components/MachinesRail";
+import type { MachineIdentity, MachineRow } from "../components/MachinesRail";
 import type { PairingInfo } from "../types";
 
 afterEach(cleanup);
@@ -66,6 +68,10 @@ describe("unifiedMachines (ADR-013 P2: trusted + account directory, one row per 
     ...over,
   });
   const NOW = 1_800_000_000_000;
+  // ADR-019 step 4: the key of a machine that shares no screen — its
+  // installation id, as the machine spells it.
+  const ID = "7Qz2yBhrVbYhAKYbSGGtQpEAxaY1eLoRgu8w1qWqBnFM1";
+  const ID2 = "LeAMpVF5rNPLbCkWdKJhYtgxXsUeZaQvRfMEnIcDpSq";
   // Account rows: online = lastSeenAt within the 120 s window (the
   // heartbeat cadence), name = the account label.
   const acct = (
@@ -164,14 +170,140 @@ describe("unifiedMachines (ADR-013 P2: trusted + account directory, one row per 
     expect(unlabeled?.online).toBe(false);
   });
 
-  it("rows without a shared signaling id stay out (online-but-not-controllable)", () => {
-    const rows = unifiedMachines([], {}, null, [
+  // ADR-019 step 4 (the owner's ruling of 2026-12-12: sharing is about the
+  // screen only): a machine that shares none is still a machine of the room —
+  // a row, under its installation id, with no code and so no Control.
+  it("a machine that shares no screen is a row under its installation id — no code", () => {
+    const rows = unifiedMachines([], {}, ID, [
       acct("inst-a", "aaaaaaaaaaaaaaaa"),
-      acct("inst-b", null), // sharing off
-      acct("inst-c", null, { signaling_device_id: null }),
+      acct(ID, null, { label: "Study PC" }),
+      acct(ID2, null), // unlabeled: the short id
     ], NOW);
+    expect(rows.map((r) => r.key)).toEqual(["aaaaaaaaaaaaaaaa", ID, ID2]);
+    expect(rows.map((r) => r.code)).toEqual(["aaaaaaaaaaaaaaaa", null, null]);
+    expect(rows[0].pairingCode).toBeNull();
+    expect(rows[1]).toMatchObject({
+      name: "Study PC",
+      code: null,
+      inRoom: true,
+      active: true,
+      online: true,
+      trusted: false,
+      pending: false,
+      fromDirectory: true,
+      pairingCode: null,
+    });
+    expect(rows[2].name).toContain("…");
+    expect(rows[2].active).toBe(false);
+  });
+
+  it("a machine that STOPPED sharing its screen keeps its pairing's row — one row, trusted, under its id", () => {
+    const paired = [pairing({ code: "aaaaaaaaaaaaaaaa", name: "Mom's PC", account_installation: ID })];
+    const rows = unifiedMachines(paired, {}, null, [acct(ID, null)], NOW);
     expect(rows).toHaveLength(1);
-    expect(rows[0].code).toBe("aaaaaaaaaaaaaaaa");
+    expect(rows[0]).toMatchObject({
+      key: ID,
+      code: null,
+      name: "Mom's PC",
+      trusted: true,
+      inRoom: true,
+      pairingCode: "aaaaaaaaaaaaaaaa",
+      active: false,
+    });
+    // Selected under the machine's own spelling of its id.
+    const selected = unifiedMachines(paired, {}, ID, [acct(ID, null)], NOW);
+    expect(selected[0].active).toBe(true);
+    // A placeholder pairing name adopts the account label, as with a code.
+    const bare = unifiedMachines(
+      [pairing({ code: "aaaaaaaaaaaaaaaa", account_installation: ID })],
+      {},
+      null,
+      [acct(ID, null, { label: "Mom's PC" })],
+      NOW,
+    );
+    expect(bare[0].name).toBe("Mom's PC");
+    // Sharing again: the same row is back under its code.
+    const again = unifiedMachines(
+      [pairing({ code: "aaaaaaaaaaaaaaaa", account_installation: ID })],
+      {},
+      null,
+      [acct(ID, "aaaaaaaaaaaaaaaa")],
+      NOW,
+    );
+    expect(again).toHaveLength(1);
+    expect(again[0]).toMatchObject({ key: "aaaaaaaaaaaaaaaa", code: "aaaaaaaaaaaaaaaa" });
+  });
+
+  it("a machine whose installation id is no usable key stays out — nothing here can address it", () => {
+    // The backend's one rule (a review of step 4 found the window with a
+    // second, wider one): 40 to 48 letters and digits without a zero.
+    const rows = unifiedMachines([], {}, null, [
+      acct("has-a-dash", null),
+      acct("", null),
+      acct("x".repeat(65), null),
+      acct("fineid0", null),
+      acct("x".repeat(39), null),
+      acct("x".repeat(40), null),
+      acct("x".repeat(48), null),
+      acct("x".repeat(49), null),
+      acct(ID, null),
+    ], NOW);
+    expect(rows.map((r) => r.key)).toEqual(["x".repeat(40), "x".repeat(48), ID]);
+    // Every row says which installation it is: what stays the same when its
+    // key changes with its sharing.
+    expect(rows.map((r) => r.installation)).toEqual(["x".repeat(40), "x".repeat(48), ID]);
+    expect(unifiedMachines([pairing({})], {}, null, null)[0].installation).toBeNull();
+  });
+
+  it("a machine's page stays open when it starts or stops sharing — its key changes, its row is found again", () => {
+    const code = "aaaaaaaaaaaaaaaa";
+    const paired = [pairing({ code, name: "Mom's PC", account_installation: ID })];
+    // Sharing: one row under its code; the page is on it.
+    const before = unifiedMachines(paired, {}, code, [acct(ID, code)], NOW);
+    expect(before.map((r) => r.key)).toEqual([code]);
+    expect(selectedRow(before, code, null)).toBe(before[0]);
+    const seen: MachineIdentity = { key: code, installation: ID };
+    // It stopped sharing: the same row under its installation id.
+    const after = unifiedMachines(paired, {}, code, [acct(ID, null)], NOW);
+    expect(after.map((r) => r.key)).toEqual([ID]);
+    expect(selectedRow(after, code, seen)).toBe(after[0]);
+    expect(selectedRow(after, code, null)).toBeNull();
+    // …with no pairing at all: the installation is the only thing that
+    // stayed, and it is enough.
+    const unmarked = unifiedMachines([], {}, code, [acct(ID, null)], NOW);
+    expect(selectedRow(unmarked, code, seen)).toBe(unmarked[0]);
+    // The other way: a machine only the account listed, under its id, starts
+    // sharing — its row is under its code now.
+    const bare = unifiedMachines([], {}, ID, [acct(ID, null)], NOW);
+    expect(selectedRow(bare, ID, null)).toBe(bare[0]);
+    const sharing = unifiedMachines([], {}, ID, [acct(ID, code)], NOW);
+    expect(sharing.map((r) => r.key)).toEqual([code]);
+    expect(selectedRow(sharing, ID, { key: ID, installation: ID })).toBe(sharing[0]);
+    // What was selected under ANOTHER key is not "the same machine"…
+    expect(selectedRow(sharing, ID, { key: "ffffffffffffffff", installation: null })).toBeNull();
+    // …and gone is gone.
+    expect(selectedRow([], code, seen)).toBeNull();
+    expect(selectedRow(sharing, null, seen)).toBeNull();
+  });
+
+  it("a machine's installation is carried over only from that same machine", () => {
+    // ADR-019 step 4 (a review of the fixes): the page keeps what the
+    // machine was while its row loses the installation — never what
+    // ANOTHER machine was, or that one's page would open by itself.
+    const code = "aaaaaaaaaaaaaaaa";
+    const row = machinesFromPairings([pairing({ code })], {}, null)[0];
+    expect(row.installation).toBeNull();
+    const seen: MachineIdentity = { key: code, installation: ID };
+    expect(identityAfter(row, seen)).toEqual({ key: code, installation: ID });
+    // The row's own wins.
+    expect(identityAfter({ ...row, installation: ID2 }, seen)).toEqual({
+      key: code,
+      installation: ID2,
+    });
+    // Another machine's row, and nothing selected before: none is carried.
+    const other = machinesFromPairings([pairing({ code: "bbbbbbbbbbbbbbbb" })], {}, null)[0];
+    expect(identityAfter(other, seen)).toEqual({ key: "bbbbbbbbbbbbbbbb", installation: null });
+    expect(identityAfter(row, null)).toEqual({ key: code, installation: null });
   });
 
   it("this machine's own account row never becomes a contact", () => {
@@ -209,8 +341,8 @@ describe("MachinesRail", () => {
     onStopShare: vi.fn(),
   };
   const machines: MachineRow[] = [
-    { id: "1", name: "Mom's PC", code: "aa", online: true, active: true, trusted: true, pending: false, fromDirectory: false, inRoom: false },
-    { id: "2", name: "Office", code: "bb", online: null, active: false, trusted: false, pending: true, fromDirectory: false, inRoom: false },
+    { key: "aa", name: "Mom's PC", code: "aa", online: true, active: true, trusted: true, pending: false, fromDirectory: false, inRoom: false, pairingCode: "aa" , installation: null },
+    { key: "bb", name: "Office", code: "bb", online: null, active: false, trusted: false, pending: true, fromDirectory: false, inRoom: false, pairingCode: "bb" , installation: null },
   ];
 
   it("lists machines, marks selection, exposes one-step per-row control", () => {
@@ -414,8 +546,8 @@ describe("AssistantPanel", () => {
 
 describe("filterMachines (search)", () => {
   const rows: MachineRow[] = [
-    { id: "1", name: "Mom's PC", code: "aaaaaaaaaaaaaaaa", online: true, active: false, trusted: true, pending: false, fromDirectory: false, inRoom: false },
-    { id: "2", name: "Lab", code: "bbbbbbbbbbbbbbbb", online: null, active: false, trusted: false, pending: true, fromDirectory: false, inRoom: false },
+    { key: "aaaaaaaaaaaaaaaa", name: "Mom's PC", code: "aaaaaaaaaaaaaaaa", online: true, active: false, trusted: true, pending: false, fromDirectory: false, inRoom: false, pairingCode: "aaaaaaaaaaaaaaaa" , installation: null },
+    { key: "bbbbbbbbbbbbbbbb", name: "Lab", code: "bbbbbbbbbbbbbbbb", online: null, active: false, trusted: false, pending: true, fromDirectory: false, inRoom: false, pairingCode: "bbbbbbbbbbbbbbbb" , installation: null },
   ];
   it("matches name case-insensitively, code substrings, and clears on empty", () => {
     expect(filterMachines(rows, "mom")).toHaveLength(1);

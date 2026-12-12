@@ -13,28 +13,43 @@ import { mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import App from "../App";
-import { AgentChat } from "../components/AgentChat";
+import {
+  AgentChat,
+  WAITING_ANSWER,
+  agentLineWho,
+  waitingForAnswer,
+} from "../components/AgentChat";
 import { machineTalk, TALK_WAITING } from "../components/machineTalk";
+import { isOfMachine, withLine } from "../hooks/useChat";
 import { api } from "../ipc";
+import type { ChatBinding } from "../hooks/useChat";
+import type { ChatLine } from "../ipc";
 import { useHumanRooms } from "../hooks/useHumanRooms";
-import type { AccountMachine, HumanRoomState, SwarmState } from "../types";
+import type { AccountMachine, HumanRoomState, PairingInfo, SwarmState } from "../types";
 
 // A controllable event bus (the human-rooms.test doctrine): every listener
 // the hooks install lands here, so a test can push a state the way the Rust
 // side does.
 const { listeners, emit } = vi.hoisted(() => {
-  const listeners = new Map<string, (event: { payload: unknown }) => void>();
+  // ADR-019 step 4: every listener of a name is kept, and an unlisten
+  // removes only its own — as the real bridge does. (Keyed by name alone,
+  // the re-subscription of a hook deleted the new listener with the old.)
+  const listeners = new Map<string, Set<(event: { payload: unknown }) => void>>();
   return {
     listeners,
-    emit: (name: string, payload: unknown) => listeners.get(name)?.({ payload }),
+    emit: (name: string, payload: unknown) => {
+      for (const cb of listeners.get(name) ?? []) cb({ payload });
+    },
   };
 });
 
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async (name: string, cb: (event: { payload: unknown }) => void) => {
-    listeners.set(name, cb);
+    const own = listeners.get(name) ?? new Set();
+    own.add(cb);
+    listeners.set(name, own);
     return () => {
-      listeners.delete(name);
+      own.delete(cb);
     };
   }),
 }));
@@ -350,6 +365,292 @@ describe("a machine's page in the app (ADR-019 step 3)", () => {
     act(() => emit("human-chat://state", roomJoined));
     expect(agentBox()).toBeTruthy();
     expect(waitingLine()).toBeNull();
+  });
+});
+
+// ADR-019 step 4 — the owner's ruling of 2026-12-12: sharing is about the
+// screen only. A machine of this room that shares no screen is a machine of
+// the room like any other: one row, a page with the agent box, and no
+// Control. It is addressed by its installation id.
+describe("a machine of this room that shares no screen (ADR-019 step 4)", () => {
+  const rail = () => screen.getByRole("navigation", { name: "Machines" });
+  const agentBox = () => screen.queryByLabelText("Assistant on the remote machine");
+  /** Its key: an installation id with an L in it — base58 keeps its case. */
+  const key = "7Qz2yBhrVbYhAKYbSGGtQpEAxaY1eLoRgu8w1qWqBnFM1";
+  const bare: AccountMachine = {
+    installation_id: key,
+    label: "STUDY-PC",
+    last_seen_at_ms: Date.now(),
+    signaling_device_id: null,
+    is_self: false,
+  };
+  const type = (text: string) => {
+    const input = within(agentBox()!).getByLabelText("Instruction for their assistant");
+    fireEvent.change(input, { target: { value: text } });
+    fireEvent.keyDown(input, { key: "Enter" });
+  };
+  /** Signed in, in the room, with STUDY-PC in the room's machine list; its
+   * page is opened from the rail. */
+  const open = async (pairings: PairingInfo[] = []) => {
+    vi.mocked(api.roomsState).mockResolvedValue(roomJoined);
+    vi.mocked(api.accountDirectoryMachines).mockResolvedValue([self, bare]);
+    vi.mocked(api.pairingsList).mockResolvedValue(pairings);
+    render(<App />);
+    await screen.findByRole("heading", { name: "Human chat" });
+    fireEvent.click(await within(rail()).findByRole("button", { name: "STUDY-PC" }));
+    await screen.findByRole("heading", { name: "STUDY-PC" });
+  };
+
+  beforeEach(() => {
+    vi.mocked(api.chatHistory).mockReset().mockResolvedValue([]);
+    vi.mocked(api.chatSend).mockReset().mockResolvedValue(undefined);
+  });
+
+  it("has a row and a page with the agent box — and no Control and no code", async () => {
+    await open();
+    expect(within(rail()).getByText("STUDY-PC")).toBeTruthy();
+    expect(within(rail()).queryByRole("button", { name: "Control STUDY-PC" })).toBeNull();
+    expect(agentBox()).toBeTruthy();
+    expect(screen.getByText("STUDY-PC's assistant")).toBeTruthy();
+    // In place of the code chip: said that it shares no screen.
+    expect(screen.getByText("no screen")).toBeTruthy();
+    expect(document.querySelector(".machine-head .code-chip")).toBeNull();
+    const actions = document.querySelector(".machine-actions") as HTMLElement;
+    expect(within(actions).queryByRole("button", { name: "Control" })).toBeNull();
+    expect(within(actions).queryByRole("button", { name: "Agent" })).toBeNull();
+  });
+
+  it("its talk goes by its installation id, as the machine spells it", async () => {
+    await open();
+    expect(api.chatHistory).toHaveBeenCalledWith(key);
+    type("what is your uptime");
+    await waitFor(() => expect(api.chatSend).toHaveBeenCalledWith(key, "what is your uptime", true));
+    expect(within(agentBox()!).queryByRole("alert")).toBeNull();
+  });
+
+  it("a machine that STOPPED sharing keeps its pairing's row: one row, trusted, no Control, Forget kept", async () => {
+    await open([
+      {
+        code: "11275e319b21a48c",
+        created_ms: 1,
+        pending_ack: false,
+        role: "controller",
+        name: "STUDY-PC",
+        account_installation: key,
+      },
+    ]);
+    expect(await within(rail()).findAllByRole("button", { name: "STUDY-PC" })).toHaveLength(1);
+    expect(within(rail()).queryByRole("button", { name: "Control STUDY-PC" })).toBeNull();
+    expect(rail().querySelector(".trusted-shield")).toBeTruthy();
+    // …and said to share no screen: the assistant is the way to it.
+    expect(rail().querySelector('.dir-tag[title^="Shares no screen"]')).toBeTruthy();
+    // The code it no longer shares is not shown; the pairing can still be forgotten.
+    expect(document.querySelector(".machine-head .code-chip")).toBeNull();
+    expect(within(rail()).queryByText("11275e319b21a48c")).toBeNull();
+    expect(screen.getByRole("button", { name: "Forget STUDY-PC" })).toBeTruthy();
+    expect(agentBox()).toBeTruthy();
+  });
+
+  it("their assistant's ask to ours is in the box, said to be the assistant's; our own ask is never shown twice", async () => {
+    const peer = key.toLowerCase(); // the backend names the machine in lower case
+    vi.mocked(api.chatSend).mockImplementationOnce(async () => {
+      // The backend tells the window about our own line as the command
+      // returns — it can land before or after the box's own copy.
+      act(() =>
+        emit("engine://chat", { peer, id: 501, ts_ms: 1, sender: "to-agent", body: "ping", own: true }),
+      );
+    });
+    await open();
+    type("ping");
+    await waitFor(() => expect(within(agentBox()!).getAllByText("ping")).toHaveLength(1));
+    expect(within(agentBox()!).getByText("you → their assistant")).toBeTruthy();
+    act(() =>
+      emit("engine://chat", { peer, id: 502, ts_ms: 2, sender: "agent-ask", body: "and you — uptime?" }),
+    );
+    expect(within(agentBox()!).getByText("their assistant → your assistant")).toBeTruthy();
+    expect(within(agentBox()!).getByText("and you — uptime?")).toBeTruthy();
+    // Another machine's line is not this page's.
+    act(() =>
+      emit("engine://chat", { peer: "11275e319b21a48c", id: 503, ts_ms: 3, sender: "agent", body: "theirs" }),
+    );
+    expect(within(agentBox()!).queryByText("theirs")).toBeNull();
+  });
+});
+
+describe("the agent box names who each line is from (ADR-019 step 4)", () => {
+  const lines = [
+    { id: 1, ts_ms: 1, sender: "to-agent", body: "free some disk space" },
+    { id: 2, ts_ms: 2, sender: "peer-agent", body: "done: freed 2 GB" },
+    { id: 3, ts_ms: 3, sender: "peer-agent-ask", body: "and my printer?" },
+    { id: 4, ts_ms: 4, sender: "agent-answer", body: "it is offline" },
+    // A person's ask and our assistant's answer to it: the human
+    // conversation's, not the box's.
+    { id: 5, ts_ms: 5, sender: "peer-user", body: "open Notepad" },
+    { id: 6, ts_ms: 6, sender: "agent", body: "opened it" },
+  ];
+  const chat = { lines, sending: false, send: vi.fn(async () => {}), refresh: vi.fn(async () => {}) };
+
+  it("the assistants' exchange is the box's, each line said to be whose it is", () => {
+    const { container } = render(<AgentChat name="STUDY-PC" chat={chat} />);
+    expect([...container.querySelectorAll(".chat-who")].map((who) => who.textContent)).toEqual([
+      "you → their assistant",
+      "their assistant",
+      "their assistant → your assistant",
+      "your assistant → theirs",
+    ]);
+    expect(screen.queryByText("open Notepad")).toBeNull();
+    expect(screen.queryByText("opened it")).toBeNull();
+    // Arrivals come in, our lines go out.
+    expect([...container.querySelectorAll(".chat-msg")].map((m) => m.className)).toEqual([
+      "chat-msg outgoing agent",
+      "chat-msg incoming agent",
+      "chat-msg incoming agent",
+      "chat-msg outgoing agent",
+    ]);
+  });
+
+  it("every word of the box has its name, and one it does not know reads as their assistant's", () => {
+    expect(agentLineWho("to-agent")).toBe("you → their assistant");
+    expect(agentLineWho("peer-agent")).toBe("their assistant");
+    expect(agentLineWho("peer-agent-ask")).toBe("their assistant → your assistant");
+    expect(agentLineWho("agent-answer")).toBe("your assistant → theirs");
+    expect(agentLineWho("agent-unsent")).toBe("not sent");
+    expect(agentLineWho("something-new")).toBe("their assistant");
+  });
+
+  it("an ask of this machine's that never went out is in the box, said so — and is no answer", () => {
+    // ADR-019 step 4 (a review finding): the first cut showed that line in
+    // no pane, and the ask above it looked open for ever.
+    const closed = {
+      lines: [
+        { id: 1, ts_ms: 1, sender: "to-agent", body: "check the printer" },
+        {
+          id: 2,
+          ts_ms: 2,
+          sender: "agent-unsent",
+          body: "was not sent: that machine's agent was not reached while the ask was good for",
+        },
+      ],
+      sending: false,
+      send: vi.fn(async () => {}),
+      refresh: vi.fn(async () => {}),
+    };
+    const { container } = render(<AgentChat name="STUDY-PC" chat={closed} />);
+    expect([...container.querySelectorAll(".chat-who")].map((who) => who.textContent)).toEqual([
+      "you → their assistant",
+      "not sent",
+    ]);
+    expect(container.querySelectorAll(".chat-msg.unsent")).toHaveLength(1);
+    expect(within(container).getByText(/was not sent: that machine's agent/)).toBeTruthy();
+  });
+});
+
+describe("the box says while this machine waits for an answer (ADR-019 step 4)", () => {
+  const ask: ChatLine = { id: 1, ts_ms: 1, sender: "to-agent", body: "free some disk space" };
+  const line = (id: number, sender: string, body: string): ChatLine => ({ id, ts_ms: id, sender, body });
+  const box = (lines: ChatLine[]): ChatBinding => ({
+    lines,
+    sending: false,
+    send: vi.fn(async () => {}),
+    refresh: vi.fn(async () => {}),
+  });
+
+  it("from this machine's own ask until their assistant's answer", () => {
+    expect(waitingForAnswer([])).toBe(false);
+    expect(waitingForAnswer([ask])).toBe(true);
+    expect(waitingForAnswer([ask, line(2, "peer-agent", "done: freed 2 GB")])).toBe(false);
+    // Their assistant's "not taken" is an answer too.
+    expect(waitingForAnswer([ask, line(2, "peer-agent", "this machine's assistant is busy…")])).toBe(
+      false,
+    );
+    // The assistants' own exchange in between is neither.
+    expect(
+      waitingForAnswer([
+        ask,
+        line(3, "peer-agent-ask", "and my printer?"),
+        line(4, "agent-answer", "it is offline"),
+      ]),
+    ).toBe(true);
+    // An ask that never went out waits for nothing.
+    expect(waitingForAnswer([ask, line(5, "agent-unsent", "was not sent: x")])).toBe(false);
+    // A person's line is not the box's.
+    expect(waitingForAnswer([ask, line(6, "user", "hello"), line(7, "peer-user", "hi")])).toBe(true);
+  });
+
+  it("is one line under the box, and it goes when the answer comes", () => {
+    const { rerender } = render(<AgentChat name="STUDY-PC" chat={box([ask])} />);
+    expect(screen.getByText(WAITING_ANSWER)).toBeTruthy();
+    rerender(
+      <AgentChat name="STUDY-PC" chat={box([ask, line(2, "peer-agent", "done: freed 2 GB")])} />,
+    );
+    expect(screen.queryByText(WAITING_ANSWER)).toBeNull();
+  });
+});
+
+describe("a conversation line that arrives (useChat)", () => {
+  const own = { peer: "abcd", id: 2, ts_ms: 2, sender: "to-agent", body: "ping", own: true };
+
+  it("is of the machine when the key matches either spelling of it", () => {
+    const key = "7Qz2yBhrVbYhAKYbSGGtQpEAxaY1eLoRgu8w1qWqBnFM1";
+    expect(isOfMachine({ peer: key.toLowerCase(), id: 1, ts_ms: 1, sender: "user", body: "x" }, key)).toBe(true);
+    expect(isOfMachine({ peer: key, id: 1, ts_ms: 1, sender: "user", body: "x" }, ` ${key.toLowerCase()} `)).toBe(true);
+    expect(isOfMachine({ peer: "11275e319b21a48c", id: 1, ts_ms: 1, sender: "user", body: "x" }, key)).toBe(false);
+    expect(isOfMachine({ peer: key.slice(0, 20), id: 1, ts_ms: 1, sender: "user", body: "x" }, key)).toBe(false);
+  });
+
+  it("an arrival is kept as theirs, a line of ours as ours, the same line only once", () => {
+    const arrival = withLine([], { peer: "abcd", id: 1, ts_ms: 1, sender: "agent-ask", body: "and you?" });
+    expect(arrival).toEqual([{ id: 1, ts_ms: 1, sender: "peer-agent-ask", body: "and you?" }]);
+    expect(withLine(arrival, { peer: "abcd", id: 1, ts_ms: 1, sender: "agent-ask", body: "and you?" })).toBe(arrival);
+    expect(withLine(arrival, own, [])).toEqual([
+      { id: 1, ts_ms: 1, sender: "peer-agent-ask", body: "and you?" },
+      { id: 2, ts_ms: 2, sender: "to-agent", body: "ping" },
+    ]);
+  });
+
+  it("this machine's own line replaces the copy the box typed — that copy, by its id, and no other", () => {
+    const typed = [{ id: -1, ts_ms: 1, sender: "to-agent", body: "ping" }];
+    expect(withLine(typed, own, [-1])).toEqual([{ id: 2, ts_ms: 2, sender: "to-agent", body: "ping" }]);
+    // The same text in a person's line is no copy of it.
+    const persons = [{ id: -1, ts_ms: 1, sender: "user", body: "ping" }];
+    expect(withLine(persons, own, [-1])).toHaveLength(2);
+    // A copy that is not named is no copy: the line stands beside it.
+    expect(withLine(typed, own)).toHaveLength(2);
+    // ADR-019 step 4 (a review of the fixes): the backend kept less of the
+    // text than was typed — the copy that says more is still its copy…
+    const long = { id: -7, ts_ms: 1, sender: "user", body: "a long instruction, of which the backend kept a part" };
+    const part = long.body.slice(0, 20);
+    expect(withLine([long], { peer: "abcd", id: 6, ts_ms: 2, sender: "user", body: part, own: true }, [-7])).toEqual([
+      { id: 6, ts_ms: 2, sender: "user", body: part },
+    ]);
+    // …but a copy that says exactly the text wins over one that says more.
+    const exact = { id: -8, ts_ms: 1, sender: "user", body: "run ls" };
+    expect(
+      withLine([long, exact], { peer: "abcd", id: 7, ts_ms: 2, sender: "user", body: "run ls", own: true }, [-7, -8]),
+    ).toEqual([long, { id: 7, ts_ms: 2, sender: "user", body: "run ls" }]);
+    // An empty line takes the place of no copy.
+    expect(
+      withLine([long], { peer: "abcd", id: 8, ts_ms: 2, sender: "user", body: "", own: true }, [-7]),
+    ).toHaveLength(2);
+    // Two identical sends are two lines (a review finding of step 4): the
+    // second's own line takes the second copy's place, never the first's.
+    const twice = [
+      { id: 7, ts_ms: 1, sender: "to-agent", body: "ping" },
+      { id: -2, ts_ms: 2, sender: "to-agent", body: "ping" },
+    ];
+    expect(withLine(twice, { ...own, id: 8 }, [-1, -2])).toEqual([
+      { id: 7, ts_ms: 1, sender: "to-agent", body: "ping" },
+      { id: 8, ts_ms: 2, sender: "to-agent", body: "ping" },
+    ]);
+    // A line of ours that is no ask — the one that says an ask never went
+    // out — is a line of its own, whatever copy is waiting.
+    const closed = withLine(
+      twice,
+      { ...own, id: 9, sender: "agent-unsent", body: "was not sent: x" },
+      [-2],
+    );
+    expect(closed).toHaveLength(3);
+    expect(closed[2].sender).toBe("agent-unsent");
   });
 });
 

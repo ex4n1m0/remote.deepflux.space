@@ -30,6 +30,7 @@ export function SettingsPanel({
   const [hostSharing, setHostSharing] = useState(true);
   const [agentAdmin, setAgentAdmin] = useState(true);
   const [allowRemoteAgent, setAllowRemoteAgent] = useState(false);
+  const [roomTasks, setRoomTasks] = useState(true);
   const [autoUpdate, setAutoUpdate] = useState(true);
   const [domains, setDomains] = useState("");
   const [saving, setSaving] = useState(false);
@@ -45,6 +46,7 @@ export function SettingsPanel({
     setHostSharing(settings.host_sharing);
     setAgentAdmin(settings.agent_admin);
     setAllowRemoteAgent(settings.allow_remote_agent_instructions ?? false);
+    setRoomTasks(settings.room_agent_instructions ?? true);
     setAutoUpdate(settings.auto_update);
     setDomains((settings.agent_download_domains ?? []).join(", "));
   }
@@ -88,6 +90,7 @@ export function SettingsPanel({
               host_sharing: hostSharing,
               agent_admin: agentAdmin,
               allow_remote_agent_instructions: allowRemoteAgent,
+              room_agent_instructions: roomTasks,
               auto_update: autoUpdate,
               agent_download_domains: domains
                 .split(",")
@@ -154,15 +157,27 @@ export function SettingsPanel({
           <label className="settings-check">
             <input
               type="checkbox"
+              checked={roomTasks}
+              onChange={(event) => setRoomTasks(event.target.checked)}
+            />
+            Take tasks from the other machines of this room — a person
+            there, or their assistant, can give yours a task over the room's
+            chat or during a live session, and it acts on this computer. On
+            by default; off, they are told this machine takes none.
+          </label>
+          <label className="settings-check">
+            <input
+              type="checkbox"
               checked={allowRemoteAgent}
               onChange={(event) => setAllowRemoteAgent(event.target.checked)}
             />
-            Let paired machines' assistants give this one tasks — their
-            agent messages sent while no session is live (the sealed
-            inbox, used by fleet) wake your assistant to act on them. Off
-            by default; their messages still show in chat either way. A
-            live remote-control session is separate: whoever you accept
-            has full control of this machine regardless of this setting.
+            Also take tasks left in this machine's inbox by paired machines
+            — a machine on an older app version sends them that way; they
+            wake your assistant while no session is live. Needs "Take tasks
+            from the other machines of this room" on as well. Off by
+            default; the messages still show in chat either way. A live
+            remote-control session is separate: whoever you accept has full
+            control of this machine regardless of this setting.
           </label>
           <label className="settings-check">
             <input

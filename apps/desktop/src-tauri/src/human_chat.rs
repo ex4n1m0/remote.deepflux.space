@@ -183,32 +183,43 @@ pub(crate) enum Ctrl {
     /// ADR-019 step 3: a direct message to a machine's agent — `body` is
     /// what [`crate::agent_dm`] packs; the invite to that chat identity
     /// goes out first, every time. `ask` is Some for an ask — the machine's
-    /// device code and the ask's call id — so that its person is told in the
-    /// conversation when it never goes out; an answer carries None.
+    /// key (its device code, or its installation id while it shares no
+    /// screen) and the ask's call id — so that its person is told in the
+    /// conversation when it never goes out; an answer carries None. `wait`
+    /// is how long it may wait for its conversation to open: as long as the
+    /// far side takes it for (step 4), never more than [`DM_PENDING_MAX`].
     AgentDm {
         peer: String,
         body: String,
         ask: Option<(String, String)>,
+        wait: Duration,
     },
 }
 
 /// ADR-019 step 3: what waits for a direct conversation to open — and until
-/// when. An ask that could not go out in [`DM_PENDING_MAX`] is closed in its
+/// when. An ask that could not go out while it was good for is closed in its
 /// conversation ([`close_never_sent`]): never sent an hour late, when the far
 /// side refuses an ask that old anyway (nothing bounded this list before —
 /// found by review).
 struct PendingDm {
     peer: String,
     body: String,
-    /// An ask: the machine's device code and the ask's call id. An answer
-    /// carries None — one that never goes out is simply dropped.
+    /// An ask: the machine's key and the ask's call id. An answer carries
+    /// None — one that never goes out is simply dropped.
     ask: Option<(String, String)>,
     until: Instant,
 }
 
-/// How long a direct message may wait for its conversation to open — as
-/// long as the far side takes an ask.
-const DM_PENDING_MAX: Duration = Duration::from_secs(10 * 60);
+/// The longest a direct message may wait for its conversation to open — as
+/// long as the far side takes an ask. [`Ctrl::AgentDm::wait`] may say less:
+/// the fleet's ask waits only while the fleet collects its answer (ADR-019
+/// step 4), and is closed when that is over.
+pub(crate) const DM_PENDING_MAX: Duration = Duration::from_secs(10 * 60);
+
+/// When a message that may wait `wait` stops being good to go out.
+fn until_from(wait: Duration) -> Instant {
+    Instant::now() + wait.min(DM_PENDING_MAX)
+}
 
 /// ADR-019 step 3: the direct conversations of the CURRENT node — which
 /// conversation (by its room hex) is open with which chat identity, and
@@ -219,24 +230,53 @@ struct DmChannels {
     generation: u64,
     rooms: std::collections::HashMap<String, String>,
     pending: Vec<PendingDm>,
+    /// The app this bookkeeping tells which conversations are open
+    /// ([`tell`](Self::tell)); None in tests.
+    told: Option<AppHandle>,
 }
 
 impl DmChannels {
+    /// ADR-019 step 4 (a security review finding): which direct
+    /// conversations are open, told to the service as they change — the
+    /// routing rule reads them ([`HumanChatService::direct_open`]), and this
+    /// bookkeeping lives in the run loop.
+    fn tell(&self) {
+        if let Some(app) = &self.told {
+            app.state::<AppServices>()
+                .human_chat
+                .note_direct(self.rooms.keys().cloned().collect());
+        }
+    }
+
     /// A new node starts empty: what waited for the old one is handed back.
     fn sync(&mut self, generation: u64) -> Vec<PendingDm> {
         if self.generation != generation {
             self.generation = generation;
             self.rooms.clear();
+            self.tell();
             std::mem::take(&mut self.pending)
         } else {
             Vec::new()
         }
     }
 
+    /// Whether anything waits for a conversation to open.
+    fn waiting(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// When the first of what waits is no longer good to go out (ADR-019
+    /// step 4): the run loop wakes then, and closes what is past — an ask
+    /// is closed as soon as its caller stopped waiting, not ten minutes on.
+    fn next_deadline(&self) -> Option<Instant> {
+        self.pending.iter().map(|p| p.until).min()
+    }
+
     /// The node says the conversation with `peer` is open under `room`:
     /// it is remembered, and what waited for it goes out now.
     fn ready(&mut self, peer: &str, room: &str) -> Vec<(String, String)> {
         self.rooms.insert(peer.to_owned(), room.to_owned());
+        self.tell();
         let waiting = std::mem::take(&mut self.pending);
         let (now, later): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|p| p.peer == peer);
         self.pending = later;
@@ -286,6 +326,9 @@ fn close_expired(app: &AppHandle, dm: &mut DmChannels) {
 pub struct HumanChatService {
     ctrl: Mutex<Option<mpsc::UnboundedSender<Ctrl>>>,
     state: Mutex<HumanRoomState>,
+    /// ADR-019 step 4: the chat identities whose direct conversation is open
+    /// with the current node (see [`DmChannels::ready`]).
+    direct: Mutex<Vec<String>>,
 }
 
 impl Default for HumanChatService {
@@ -293,6 +336,7 @@ impl Default for HumanChatService {
         Self {
             ctrl: Mutex::new(None),
             state: Mutex::new(HumanRoomState::default()),
+            direct: Mutex::new(Vec::new()),
         }
     }
 }
@@ -317,6 +361,29 @@ impl HumanChatService {
     /// Replace the mirror (node thread only).
     fn set_state(&self, next: HumanRoomState) {
         *self.state.lock().expect("human-chat state") = next;
+    }
+
+    /// ADR-019 step 4: the direct conversations that are open now, as the
+    /// run loop last said (run loop only).
+    fn note_direct(&self, peers: Vec<String>) {
+        *self
+            .direct
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = peers;
+    }
+
+    /// ADR-019 step 4 (a security review finding): is the direct
+    /// conversation with the chat identity `peer` open with this machine's
+    /// chat node? Over a live session, an ask goes by the room's chat only to
+    /// a conversation that is open — one that has to open first would hold it
+    /// until its window ends — else the session carries it at once
+    /// (`agent_dm::by_the_chat`).
+    pub(crate) fn direct_open(&self, peer: &str) -> bool {
+        self.direct
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|open| open == peer)
     }
 }
 
@@ -520,6 +587,15 @@ fn recheck_sleep(at: Option<tokio::time::Instant>) -> tokio::time::Sleep {
     tokio::time::sleep_until(at.unwrap_or_else(tokio::time::Instant::now))
 }
 
+/// The same for the first direct message that stops being good to go out
+/// ([`DmChannels::next_deadline`]; ready at once when nothing waits, and the
+/// branch's precondition keeps that from ever being polled).
+fn pending_sleep(at: Option<Instant>) -> tokio::time::Sleep {
+    tokio::time::sleep_until(
+        at.map_or_else(tokio::time::Instant::now, tokio::time::Instant::from_std),
+    )
+}
+
 /// The node thread's run loop: owns the current node + its event forwarder,
 /// pumps control requests out and translated node events in. A generation
 /// counter tags every forwarded event so a torn-down node's late events can
@@ -532,8 +608,12 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
     let mut snap = HumanRoomState::default();
     // ADR-019: when to look again at a server that has no chat hub.
     let mut hub_recheck_at: Option<tokio::time::Instant> = None;
-    // ADR-019 step 3: the direct conversations of the current node.
-    let mut dm = DmChannels::default();
+    // ADR-019 step 3: the direct conversations of the current node — told
+    // to the service as they open (step 4).
+    let mut dm = DmChannels {
+        told: Some(app.clone()),
+        ..DmChannels::default()
+    };
 
     'run: loop {
         tokio::select! {
@@ -548,6 +628,12 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                         .send(Ctrl::Join { word });
                 }
             }
+            _ = pending_sleep(dm.next_deadline()), if dm.waiting() => {
+                // ADR-019 step 4: an ask whose caller stopped waiting, and
+                // whose conversation never opened, is closed now — it never
+                // goes out that late.
+                close_expired(&app, &mut dm);
+            }
             ctrl = ctrl_rx.recv() => {
                 let Some(ctrl) = ctrl else { break };
                 match ctrl {
@@ -556,6 +642,14 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                         // ADR-019 step 3: this machine's chat node is gone until a new one is up.
                         crate::agent_dm::node_gone(&app);
                         generation += 1;
+                        // What waited for the old node never goes out: said
+                        // so at once, where it was typed — not at the next
+                        // event of the new one.
+                        close_never_sent(
+                            &app,
+                            dm.sync(generation),
+                            crate::agent_dm::NOT_SENT_CHAT_RESTARTED,
+                        );
                         // ADR-019 (2026-11-30): the room is the account's — the
                         // word is stretched with the account key of the saved
                         // session. Without one (the word was saved before the
@@ -676,7 +770,12 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                             }
                         }
                     }
-                    Ctrl::AgentDm { peer, body, ask } => {
+                    Ctrl::AgentDm {
+                        peer,
+                        body,
+                        ask,
+                        wait,
+                    } => {
                         // ADR-019 step 3: a direct message to a machine's
                         // agent. The invite goes first EVERY time — it is
                         // idempotent, and a machine that restarted then
@@ -707,7 +806,7 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                                 peer,
                                 body,
                                 ask,
-                                until: Instant::now() + DM_PENDING_MAX,
+                                until: until_from(wait),
                             }),
                         }
                     }
@@ -734,6 +833,15 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                         // event of the room would be read as a direct
                         // message (review).
                         generation += 1;
+                        // This machine left the room's chat: what waited for
+                        // a conversation never goes out — said so at once, in
+                        // its own words (a review note of step 4: it was said
+                        // ten minutes later, as "not reached").
+                        close_never_sent(
+                            &app,
+                            dm.sync(generation),
+                            crate::agent_dm::NOT_SENT_LEFT,
+                        );
                         // ADR-019 step 3: this machine's chat node is gone until a new one is up.
                         crate::agent_dm::node_gone(&app);
                         hub_recheck_at = None;
@@ -1043,14 +1151,15 @@ mod tests {
 
     /// ADR-019 step 3: what waits for a direct conversation goes out when it
     /// opens — unless it waited too long: then it is handed back once, to be
-    /// closed, and never sent late. A new node hands back all of it.
+    /// closed, and never sent late. A new node hands back all of it. Step 4:
+    /// an ask waits only as long as its caller does — never past the most.
     #[test]
     fn a_direct_message_waits_for_its_conversation_only_so_long() {
         let fresh = |peer: &str, body: &str| PendingDm {
             peer: peer.to_owned(),
             body: body.to_owned(),
             ask: Some(("11275e319b21a48c".to_owned(), "agentdm-1-0".to_owned())),
-            until: Instant::now() + DM_PENDING_MAX,
+            until: until_from(DM_PENDING_MAX),
         };
         let late = |peer: &str, body: &str| PendingDm {
             until: Instant::now() - Duration::from_secs(1),
@@ -1089,6 +1198,57 @@ mod tests {
         assert!(dm.rooms.is_empty());
         assert!(dm.pending.is_empty());
         assert!(dm.sync(8).is_empty(), "only once");
+    }
+
+    /// ADR-019 step 4: an ask waits for its conversation only as long as its
+    /// caller waits for the answer — the fleet's for its collecting window —
+    /// and never past the most; the run loop wakes when the FIRST of what
+    /// waits runs out.
+    #[test]
+    fn an_ask_waits_for_its_conversation_only_while_its_caller_waits() {
+        // What is left of a wait, measured the moment after it was set.
+        let left = |wait: Duration| until_from(wait).saturating_duration_since(Instant::now());
+        let second = Duration::from_secs(1);
+        // A short wait is kept as it is, less the moment that passed.
+        let short = left(Duration::from_secs(90));
+        assert!(short <= Duration::from_secs(90));
+        assert!(short > Duration::from_secs(90) - second, "{short:?}");
+        // The most is a ceiling, however long the caller asks. (Measured
+        // against the ceiling, never against another measurement: two
+        // readings of a clock an instant apart differ — found by a test
+        // run that failed on exactly that.)
+        let capped = left(Duration::MAX);
+        assert!(capped <= DM_PENDING_MAX, "{capped:?}");
+        assert!(capped > DM_PENDING_MAX - second, "{capped:?}");
+        assert!(left(Duration::ZERO) <= second);
+        let waiting = |peer: &str, in_: Duration| PendingDm {
+            peer: peer.to_owned(),
+            body: String::new(),
+            ask: None,
+            until: Instant::now() + in_,
+        };
+        let mut dm = DmChannels::default();
+        assert!(!dm.waiting());
+        assert_eq!(dm.next_deadline(), None);
+        dm.pending.push(waiting("a", Duration::from_secs(600)));
+        dm.pending.push(waiting("b", Duration::from_secs(30)));
+        assert!(dm.waiting());
+        assert_eq!(dm.next_deadline(), Some(dm.pending[1].until));
+    }
+
+    /// ADR-019 step 4 (a security review finding): the service knows which
+    /// direct conversations are open — what the run loop last said, and no
+    /// more.
+    #[test]
+    fn the_service_knows_which_direct_conversations_are_open() {
+        let service = HumanChatService::default();
+        assert!(!service.direct_open("12D3KooWpal"), "none opened yet");
+        service.note_direct(vec!["12D3KooWpal".to_owned()]);
+        assert!(service.direct_open("12D3KooWpal"));
+        assert!(!service.direct_open("12D3KooWother"));
+        // A new node: none.
+        service.note_direct(Vec::new());
+        assert!(!service.direct_open("12D3KooWpal"));
     }
 
     /// ADR-019: `select!` builds every branch's future before it checks the

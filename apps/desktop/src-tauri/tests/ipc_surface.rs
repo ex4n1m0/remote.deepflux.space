@@ -301,6 +301,27 @@ fn every_engine_event_carries_metadata_only() {
     }
 }
 
+/// ADR-019 step 4: a settings patch that does not name the room switch
+/// leaves it alone — the field reads as absent, never as its default (which
+/// would turn the switch back on for a caller that never mentioned it).
+#[test]
+fn a_settings_patch_that_omits_the_room_switch_leaves_it_alone() {
+    let inside = "\"device_name\":\"n\",\"signaling_base_url\":\"https://example.vercel.app\",\
+                  \"default_quality\":\"balanced\",\"default_viewer_scale\":\"fit\"";
+    let absent: SettingsPatch =
+        serde_json::from_str(&format!("{{{inside}}}")).expect("a patch without the field");
+    assert_eq!(absent.room_agent_instructions, None);
+    assert!(
+        !absent.allow_remote_agent_instructions,
+        "the old opt-in still defaults off"
+    );
+    for (word, expected) in [("false", Some(false)), ("true", Some(true))] {
+        let named = format!("{{{inside},\"room_agent_instructions\":{word}}}");
+        let patch: SettingsPatch = serde_json::from_str(&named).expect("a patch naming the field");
+        assert_eq!(patch.room_agent_instructions, expected, "{word}");
+    }
+}
+
 #[test]
 fn command_argument_dtos_carry_metadata_only() {
     let dtos: Vec<(&str, serde_json::Value)> = vec![
@@ -317,6 +338,7 @@ fn command_argument_dtos_carry_metadata_only() {
                 agent_admin: true,
                 auto_update: true,
                 allow_remote_agent_instructions: false,
+                room_agent_instructions: Some(true),
             })
             .unwrap(),
         ),

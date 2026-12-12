@@ -84,8 +84,11 @@ export interface UpdateState {
 export interface ChatLine {
   id: number;
   ts_ms: number;
-  /** user | agent | peer-user | peer-agent | to-agent (this machine's
-   * perspective; "to-agent" = your line addressed to their assistant). */
+  /** user | peer-user | to-agent | agent | peer-agent — and the words of
+   * ADR-019 step 4's talk with a machine's agent: peer-agent-ask (their
+   * assistant's ask to yours), agent-answer (your assistant's answer to it)
+   * and agent-unsent (your own ask, closed because it never went out). An
+   * arrival always carries `peer-`; a line of this machine's never does. */
   sender: string;
   body: string;
   /** ADR-013 P3 slice 2 (additive): fleet call correlation id on inbox

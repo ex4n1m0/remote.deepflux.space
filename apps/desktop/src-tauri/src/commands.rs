@@ -917,6 +917,7 @@ pub fn get_settings(app: AppHandle) -> CmdResult<SettingsDto> {
         agent_admin: s.agent_admin,
         agent_download_domains: s.agent_download_domains.clone(),
         allow_remote_agent_instructions: s.allow_remote_agent_instructions,
+        room_agent_instructions: s.room_agent_instructions,
         auto_update: s.auto_update,
     })
 }
@@ -956,6 +957,11 @@ pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> CmdResult<SettingsD
         // ADR-013 P3 slice 2: applies immediately — the inbox poller
         // reads it on every drain tick (no restart needed).
         allow_remote_agent_instructions: patch.allow_remote_agent_instructions,
+        // ADR-019 step 4: applies at once — read before every wake. A patch
+        // that does not name the switch leaves it as it is.
+        room_agent_instructions: patch
+            .room_agent_instructions
+            .unwrap_or(store.settings().room_agent_instructions),
         auto_update: patch.auto_update,
         // ADR-013 D4/P3: the human-chat room word is managed by the
         // human_chat service (rooms_join/rooms_leave), not the settings
@@ -997,6 +1003,7 @@ pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> CmdResult<SettingsD
         agent_admin: s.agent_admin,
         agent_download_domains: s.agent_download_domains.clone(),
         allow_remote_agent_instructions: s.allow_remote_agent_instructions,
+        room_agent_instructions: s.room_agent_instructions,
         auto_update: s.auto_update,
     })
 }
@@ -1234,22 +1241,26 @@ pub fn list_monitors(app: AppHandle) -> CmdResult<serde_json::Value> {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ChatSendArgs {
+    /// What addresses the machine: its device code — or, for a machine of
+    /// this room that shares no screen, its installation id (ADR-019 step 4).
     pub code: String,
     pub text: String,
     /// True when the message addresses the peer machine's assistant (the
-    /// Conversation pane's "their assistant" toggle). Sets the wire's
-    /// agent bit so the peer wakes its assistant as an instruction turn.
-    /// The local assistant has its own path (`agent::tools`) and never
-    /// calls this command.
+    /// Conversation pane's "their assistant" toggle). Over a live session it
+    /// sets the wire's agent bit so the peer wakes its assistant as an
+    /// instruction turn; a machine of this room gets it as an ask over the
+    /// room's chat instead, session or not (ADR-019 step 3). The local
+    /// assistant has its own path (`agent::tools`) and never calls this
+    /// command.
     #[serde(default)]
     pub agent: bool,
 }
 
-/// Send one chat message to a machine: in-session over the direct `chat`
-/// channel, otherwise sealed through the signaling inbox.
+/// Send one chat message to a machine: to its assistant, over the room's
+/// chat (ADR-019 steps 3 and 4); otherwise in-session over the direct
+/// `chat` channel, or sealed through the signaling inbox.
 #[tauri::command]
 pub fn chat_send(app: AppHandle, args: ChatSendArgs) -> CmdResult<()> {
-    let code = args.code.trim().to_lowercase();
     let text = args.text.trim();
     if text.is_empty() {
         return Err("empty message".to_owned());
@@ -1261,6 +1272,13 @@ pub fn chat_send(app: AppHandle, args: ChatSendArgs) -> CmdResult<()> {
             "chat_send refused: {}",
             crate::chat::REFUSAL_LOOKALIKE
         ));
+    }
+    // The machine, by the key that addresses it: its device code, or — a
+    // machine of this room that shares no screen — its installation id
+    // (ADR-019 step 4). An empty one names nobody.
+    let key = crate::agent_dm::canonical_key(&app, &args.code);
+    if key.is_empty() {
+        return Err("no machine is named".to_owned());
     }
     // Local perspective: the human typed it, addressed to the peer's
     // assistant ("to-agent" renders as "you → their assistant"). The
@@ -1283,7 +1301,7 @@ pub fn chat_send(app: AppHandle, args: ChatSendArgs) -> CmdResult<()> {
             .is_some_and(|handle| {
                 let s = handle.status();
                 s.session_id.is_some()
-                    && s.session_peer.as_deref() == Some(code.as_str())
+                    && s.session_peer.as_deref() == Some(key.as_str())
                     && (s.controller_state == "Connected" || s.host_state == "Connected")
             });
         let settings = store.settings().clone();
@@ -1294,25 +1312,42 @@ pub fn chat_send(app: AppHandle, args: ChatSendArgs) -> CmdResult<()> {
             settings.device_id,
         )
     };
-    // ADR-019 step 3: a machine of this room answers its agent box with no
-    // session too — a direct message over the room's chat. The conversation's
-    // line is kept BEFORE the ask goes out, carrying its call id; a machine
-    // that is not of this room keeps the old answer.
-    if args.agent && !with_session {
-        let ask = match crate::agent_dm::prepare_ask(&app, &code, text) {
-            Ok(ask) => ask,
-            Err(reason) if crate::agent_dm::is_room_machine(&app, &code) => return Err(reason),
-            Err(_) => {
-                return Err(
-                    "their assistant only answers during a session — connect to that machine first"
-                        .to_owned(),
-                );
-            }
-        };
-        crate::chat::record_outgoing_ask(&app, &code, ask.text(), ask.call());
-        return crate::agent_dm::send_ask(&app, ask);
+    if args.agent {
+        // ADR-019 step 3: a machine of this room answers its agent box over
+        // the room's chat — a direct message between the two chat nodes. The
+        // conversation's line is kept BEFORE the ask goes out, carrying its
+        // call id. Step 4: with a session too — the chat is the way to a
+        // room machine's agent; the session's own channel is for what the
+        // chat cannot reach: when a live session is with that machine and
+        // the chat is not up, or the machine is not in the room's chat now.
+        // (A correctness review of step 4: with the chat down and a session
+        // up, the box only errored.) Whether THIS machine shares its screen
+        // does not matter (the owner's ruling of 2026-12-12).
+        if crate::agent_dm::is_room_machine(&app, &key)
+            && crate::agent_dm::by_the_chat(&app, &key, with_session)
+        {
+            return crate::agent_dm::ask_person(&app, &key, text);
+        }
+        // A machine that is not of this room: only over a live session with
+        // it. The inbox never wakes an assistant for a casual offline ask —
+        // refused rather than misled.
+        if !with_session {
+            return Err(
+                "their assistant only answers during a session — connect to that machine first"
+                    .to_owned(),
+            );
+        }
+    } else if !with_session && !crate::store::is_machine_code(&key) {
+        // A plain line to the PERSON at a machine that shares no screen: it
+        // has no code to pair by, so neither a session nor the inbox reaches
+        // it — said plainly, not as "connect once" (there is no connecting).
+        return Err(
+            "that machine shares no screen, so it can be reached only over a live session — or \
+             in the room's chat"
+                .to_owned(),
+        );
     }
-    crate::chat::record_outgoing(&app, &code, sender, text);
+    crate::chat::record_outgoing(&app, &key, sender, text);
     if with_session {
         return with_engine(&app, |handle| {
             handle
@@ -1323,18 +1358,17 @@ pub fn chat_send(app: AppHandle, args: ChatSendArgs) -> CmdResult<()> {
                 .map_err(|e| e.to_string())
         });
     }
-    // ADR-013 P3: the inbox CAN carry an agent bit (sealed v2 payload,
-    // `inbox_send_agent`) — slice 3 wires it for fleet_run's correlated
-    // fan-out. The human offline "to-agent" verb stays refused: waking a
-    // peer's assistant from a casual offline ask is not a behavior this
-    // command should grow silently. Refuse rather than mislead.
-    crate::chat::inbox_send(&app, &base_url, &token, &me, &code, text)
+    // A plain line to the person at that machine, sealed for the inbox.
+    crate::chat::inbox_send(&app, &base_url, &token, &me, &key, text)
 }
 
-/// Chat history with one machine.
+/// Chat history with one machine, by the key that addresses it.
 #[tauri::command]
 pub fn chat_history(app: AppHandle, code: String) -> CmdResult<Vec<crate::chat::ChatLine>> {
-    Ok(crate::chat::history(&app, &code.trim().to_lowercase()))
+    Ok(crate::chat::history(
+        &app,
+        &crate::agent_dm::canonical_key(&app, &code),
+    ))
 }
 
 /// Established pairings (trusted machines: silent reconnect + chat keys).
@@ -1369,6 +1403,14 @@ pub struct PairingDto {
     pub role: String,
     /// ADR-009: cached display name of the peer machine.
     pub name: Option<String>,
+    /// ADR-019: the account installation this peer is, when the pairing was
+    /// made with a machine of the account — how the window knows a pairing
+    /// and an account row are ONE machine (ADR-019 step 4: a machine that
+    /// stopped sharing its screen has no code in the account's list, and
+    /// its row there is the one to show). Not a secret; absent for a
+    /// pairing a human made outside the account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_installation: Option<String>,
 }
 
 impl From<crate::chat::Pairing> for PairingDto {
@@ -1379,6 +1421,7 @@ impl From<crate::chat::Pairing> for PairingDto {
             pending_ack: p.pending_ack,
             role: p.role,
             name: p.name,
+            account_installation: p.account_installation,
         }
     }
 }

@@ -82,8 +82,16 @@ export interface Settings {
   agent_download_domains: string[];
   /** ADR-013 P3 fleet slice 2: opt-in to remote agent instructions —
    * paired machines' agent-bit inbox messages wake this assistant.
-   * Settings toggle, default OFF (upgrades never auto-enable it). */
+   * Settings toggle, default OFF (upgrades never auto-enable it). Step 4
+   * of ADR-019: it is no longer enough on its own — `room_agent_instructions`
+   * must be on too for anything from another machine to wake the assistant. */
   allow_remote_agent_instructions: boolean;
+  /** ADR-019 step 4: take tasks from the other machines of this room — an
+   * ask over the room's chat, and an instruction over a live session, wake
+   * this assistant to act on them. On by default (the owner's ruling of
+   * 2026-12-12: sharing is about the screen only); off, nothing from
+   * another machine wakes it, and the machine that asked is told so. */
+  room_agent_instructions: boolean;
   /** ADR-008: automatic update checks (download/install stay explicit
    * presses). Settings toggle, default on. */
   auto_update: boolean;
@@ -360,11 +368,17 @@ export interface PairingInfo {
   /** ADR-009: cached display name of the peer machine (from the wire;
    * null on pre-0.10 rows and until the first session supplies it). */
   name: string | null;
+  /** ADR-019 step 4: the installation id of the account machine this
+   * pairing is with, as the account's list says; absent when the list does
+   * not know the pairing's code. It is how a machine that stopped sharing
+   * its screen is still found to be the machine this row is paired with. */
+  account_installation?: string | null;
 }
 
 /** ADR-013 P2: one machine of the website account, as the heartbeat
  * thread's tracker poll reports it. `signaling_device_id` is the connect
- * key (null = online-but-not-controllable); `is_self` keeps this machine's
+ * key (null = shares no screen: ADR-019 step 4 keeps the row, under its
+ * `installation_id`, for its assistant); `is_self` keeps this machine's
  * own row out of the rail's list. */
 export interface AccountMachine {
   installation_id: string;

@@ -156,10 +156,12 @@ fn mcp_tool_names_never_target_rooms() {
 }
 
 /// ADR-019 step 3 — what the agent layer may do with a direct message to an
-/// agent: hand back the ANSWER to an ask it was given, nothing else. It never
-/// carries one itself, and never talks to the chat node.
+/// agent: hand back the ANSWER to an ask it was given, and — step 4 — carry
+/// its own asks and read who may be asked, all through the module's own
+/// functions and nothing else. It never carries one itself, and never talks
+/// to the chat node.
 #[test]
-fn the_agent_layer_only_answers_a_direct_ask() {
+fn the_agent_layer_reaches_a_direct_message_only_through_its_module() {
     let mut violations = Vec::new();
     for path in agent_layer_files() {
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -175,17 +177,45 @@ fn the_agent_layer_only_answers_a_direct_ask() {
                     violations.push(format!("{}:{}: {token}", path.display(), lineno + 1));
                 }
             }
-            // Of the direct-message module itself, the agent layer uses two
-            // things and no others (found by review: a list of forbidden
-            // names misses the next one added): `send_reply`, the answer,
-            // and `is_dm_call`, which tells that answer's call id apart.
-            for (at, _) in line.match_indices("agent_dm::") {
-                let after = &line[at + "agent_dm::".len()..];
+            // Of the direct-message module itself, the agent layer uses
+            // seven things and no others (found by review: a list of
+            // forbidden names misses the next one added): `send_reply`, the
+            // answer; `is_dm_call`, which tells that answer's call id apart;
+            // `ask`, its own ask (step 4: the fleet and chat_send);
+            // `address_book`, who may be asked; `is_room_machine`, which
+            // gives a machine of the room the powers of a room ask on every
+            // channel; `still_fresh`, asked again when an admitted ask's
+            // turn comes (a security review of step 4); and `by_the_chat`,
+            // which says whether its ask goes over the room's chat or over
+            // the session the tool cannot otherwise reach a machine by.
+            // Every spelling counts, an import's among them (a security
+            // review of step 4): `use crate::agent_dm` or an alias would hide
+            // what follows from a search for the path.
+            for (at, _) in line.match_indices("agent_dm") {
+                let after = &line[at + "agent_dm".len()..];
+                if !after.starts_with("::") {
+                    violations.push(format!(
+                        "{}:{}: agent_dm, not through the module's own path",
+                        path.display(),
+                        lineno + 1
+                    ));
+                    continue;
+                }
+                let after = &after["::".len()..];
                 let name: String = after
                     .chars()
                     .take_while(|c| c.is_alphanumeric() || *c == '_')
                     .collect();
-                if !matches!(name.as_str(), "send_reply" | "is_dm_call") {
+                if !matches!(
+                    name.as_str(),
+                    "send_reply"
+                        | "is_dm_call"
+                        | "ask"
+                        | "address_book"
+                        | "is_room_machine"
+                        | "still_fresh"
+                        | "by_the_chat"
+                ) {
                     violations.push(format!(
                         "{}:{}: agent_dm::{name}",
                         path.display(),
@@ -197,8 +227,8 @@ fn the_agent_layer_only_answers_a_direct_ask() {
     }
     assert!(
         violations.is_empty(),
-        "the agent layer carries no direct message and drives no chat node; only \
-         its answer goes through `agent_dm::send_reply`; found:\n{violations:#?}"
+        "the agent layer carries no direct message and drives no chat node; its answer \
+         and its asks go through `agent_dm`; found:\n{violations:#?}"
     );
 }
 

@@ -25,7 +25,7 @@
  * account by itself. The pairing-code join modal is gone. Behind that gate
  * stands the room gate (`RoomGate`): the app opens only once a room word
  * is saved on this machine, and it opens on the room's conversation. */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { useEngine } from "./hooks/useEngine";
 import { useAssistant } from "./hooks/useAssistant";
@@ -37,8 +37,11 @@ import {
   MachinesRail,
   RemoveMachineButton,
   excludeSelfAccount,
+  identityAfter,
+  selectedRow,
   unifiedMachines,
 } from "./components/MachinesRail";
+import type { MachineIdentity } from "./components/MachinesRail";
 import { HumanRoomConversation } from "./components/HumanRoomConversation";
 import { HumanRoomJoinModal } from "./components/HumanRoomJoinModal";
 import { ConsentDialog, TrustedConnectCard } from "./components/ConsentDialog";
@@ -110,11 +113,13 @@ export default function App() {
   // the top menu bar; About is its own small modal.
   const [configSection, setConfigSection] = useState<ConfigSection | null>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
-  const [selectedCode, setSelectedCode] = useState<string | null>(null);
+  // ADR-019 step 4: a machine is selected by its KEY — its connection
+  // code, or the installation id of one that shares no screen.
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   // The machine the current connect/session belongs to — the session card
   // stays labeled with it even when the user browses another machine.
   const [sessionCode, setSessionCode] = useState<string | null>(null);
-  const chat = useChat(selectedCode);
+  const chat = useChat(selectedKey);
   useEffect(() => {
     void refreshMachines();
   }, []);
@@ -183,7 +188,9 @@ export default function App() {
   // Machine list + selection. This machine's own account row never
   // becomes a connectable contact — the pinned "This machine" card
   // already represents self. One row per machine: the merge is keyed by
-  // device code (a paired machine never duplicates its account row).
+  // device code (a paired machine never duplicates its account row), and —
+  // ADR-019 step 4 — a machine of this room that shares no screen is one
+  // row too, under its installation id.
   const accountRows = accountDirectory.loaded
     ? excludeSelfAccount(
         accountDirectory.machines,
@@ -193,16 +200,25 @@ export default function App() {
   const machines = unifiedMachines(
     pairings ?? [],
     ui.peerOnline,
-    selectedCode,
+    selectedKey,
     accountRows,
   );
-  const selected = machines.find((m) => m.code === selectedCode) ?? null;
+  // ADR-019 step 4 (a review finding): a machine's key changes when it
+  // starts or stops sharing its screen — its page stays open on the same
+  // machine (`selectedRow`). What it was is kept beside the key.
+  const selectedWas = useRef<MachineIdentity | null>(null);
+  const selected = selectedRow(machines, selectedKey, selectedWas.current);
+  useEffect(() => {
+    if (!selected) return;
+    selectedWas.current = identityAfter(selected, selectedWas.current);
+    if (selected.key !== selectedKey) setSelectedKey(selected.key);
+  });
   // Landing with machines but no selection: open the first one — the
   // center column should never be an empty "pick something" screen when
   // there is an obvious page to show.
   useEffect(() => {
-    if (selectedCode === null && machines.length > 0) {
-      setSelectedCode(machines[0].code);
+    if (selectedKey === null && machines.length > 0) {
+      setSelectedKey(machines[0].key);
     }
   });
 
@@ -230,7 +246,7 @@ export default function App() {
   // connect request carries this machine's display name (ADR-009).
   const controlMachine = async (code: string, agent = false) => {
     const normalized = normalizeCode(code);
-    setSelectedCode(normalized);
+    setSelectedKey(normalized);
     setSessionCode(normalized);
     if (await ensureEngine()) {
       await engine.run(() => api.connect(normalized, agent));
@@ -243,7 +259,7 @@ export default function App() {
   const removeMachine = async (code: string) => {
     await engine.run(() => api.pairingRemove(code));
     await refreshMachines();
-    setSelectedCode((current) => (current === code ? null : current));
+    setSelectedKey((current) => (current === code ? null : current));
   };
 
   const sharing = ui.hostState !== "Idle" && ui.hostState !== "Registering";
@@ -260,9 +276,15 @@ export default function App() {
   // ADR-019 step 3: what the selected machine's page carries. A machine of
   // this room answers its agent box with no screen session — a direct
   // message over the room's chat — once this machine's room chat is up.
-  const sessionWithSelected = !!selected &&
-    ((ui.controllerState === "Connected" && sessionCode === selected.code) ||
-      (ui.hostState === "Connected" && ui.sessionPeer === selected.code));
+  // (Step 4: one that shares no screen has no session, and no Control.)
+  const selectedCode = selected?.code ?? null;
+  // The code its pairing is kept under (to forget it by) — a machine that
+  // stopped sharing its screen is paired still.
+  const pairedCode = selected?.pairingCode ?? null;
+  const sessionWithSelected =
+    selectedCode !== null &&
+    ((ui.controllerState === "Connected" && sessionCode === selectedCode) ||
+      (ui.hostState === "Connected" && ui.sessionPeer === selectedCode));
   const roomChatUp =
     !!humanRooms.state?.joined &&
     !!humanRooms.state.room &&
@@ -381,8 +403,8 @@ export default function App() {
           humanRoomActive={roomViewOpen}
           onJoinHumanRoom={() => setHumanJoinOpen(true)}
           onOpenHumanRoom={() => setHumanRoomOpen(true)}
-          onPick={(code) => {
-            setSelectedCode(code);
+          onPick={(key) => {
+            setSelectedKey(key);
             setHumanRoomOpen(false);
           }}
           onConnect={(code, agent) => void controlMachine(code, agent)}
@@ -466,11 +488,22 @@ export default function App() {
                   {selected.online === true || selected.online === false ? (
                     <span>{selected.online ? "online" : "offline"}</span>
                   ) : null}
-                  <CopyButton value={selected.code} label="machine code" chip />
+                  {/* ADR-019 step 4: a machine that shares no screen has no
+                    * code to show — its assistant is the way to it. */}
+                  {selectedCode ? (
+                    <CopyButton value={selectedCode} label="machine code" chip />
+                  ) : (
+                    <span
+                      className="chip chip-neutral"
+                      title="This machine shares no screen — its assistant still takes tasks below"
+                    >
+                      no screen
+                    </span>
+                  )}
                 </p>
               </div>
               <div className="machine-actions">
-                {connectedToSelected && ui.viewerSuppressed ? (
+                {selectedCode === null ? null : connectedToSelected && ui.viewerSuppressed ? (
                   <button
                     type="button"
                     className="primary machine-control"
@@ -484,7 +517,7 @@ export default function App() {
                   <button
                     type="button"
                     className="primary machine-control"
-                    onClick={() => void controlMachine(selected.code)}
+                    onClick={() => void controlMachine(selectedCode)}
                     title={
                       selected.trusted
                         ? "Trusted machine — connects without asking again"
@@ -497,12 +530,12 @@ export default function App() {
                 )}
                 {/* A machine of this room (paired or not) needs no session for
                   * its assistant — its box is on the page (ADR-019 step 3). */}
-                {!selected.inRoom ? (
+                {!selected.inRoom && selectedCode !== null ? (
                   <button
                     type="button"
                     className="machine-agent"
                     disabled={connectedToSelected}
-                    onClick={() => void controlMachine(selected.code, true)}
+                    onClick={() => void controlMachine(selectedCode, true)}
                     title={
                       connectedToSelected
                         ? "This machine's assistant is already reachable — its chat box is below"
@@ -514,11 +547,13 @@ export default function App() {
                   </button>
                 ) : null}
                 {/* Only paired machines have a stored row to forget — a
-                 * discovered row just reappears on the next refresh. */}
-                {!selected.fromDirectory ? (
+                 * discovered row just reappears on the next refresh. (Step 4:
+                 * one that stopped sharing its screen is still paired, under
+                 * the code it had.) */}
+                {pairedCode !== null ? (
                   <RemoveMachineButton
                     name={selected.name}
-                    onRemove={() => void removeMachine(selected.code)}
+                    onRemove={() => void removeMachine(pairedCode)}
                   />
                 ) : null}
               </div>

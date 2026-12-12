@@ -76,6 +76,10 @@ pub struct AuditLog {
 }
 
 static AUDIT_LOG: OnceLock<AuditLog> = OnceLock::new();
+/// ADR-019 step 4 (a security review finding): one writer at a time. A row
+/// is kept by reading the file, appending and renaming it whole; two writers
+/// at once lost the one's row.
+static AUDIT_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl AuditLog {
     /// The shared log, rooted at `<app data>/audit/audit.jsonl`.
@@ -89,6 +93,9 @@ impl AuditLog {
     /// unwritable file drops the row with a console note — the audited
     /// action is never affected.
     pub fn record(&self, entry: AuditEntry) {
+        let _one_writer = AUDIT_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Raw-line storage (not parsed structs): existing rows are
         // preserved verbatim — fields added in later slices survive in
         // old rows — and a corrupt line costs only its own slot.

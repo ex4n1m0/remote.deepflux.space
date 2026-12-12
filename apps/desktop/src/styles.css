@@ -922,6 +922,12 @@ legend {
   border-style: dashed;
 }
 
+/* ADR-019 step 4: this machine's own ask, closed because it never went out. */
+.chat-msg.unsent {
+  border-color: #b91c1c66;
+  background: #b91c1c0f;
+}
+
 /* ── Agent chat box (session-gated): the peer machine's assistant ──── */
 
 .agent-box {

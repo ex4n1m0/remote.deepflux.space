@@ -255,6 +255,7 @@ describe("SettingsPanel", () => {
     launch_at_login: false,
     agent_download_domains: [] as string[],
     allow_remote_agent_instructions: false,
+    room_agent_instructions: true,
     auto_update: true,
   } as const;
 
@@ -279,7 +280,7 @@ describe("SettingsPanel", () => {
     const onSave = vi.fn(async () => null);
     render(<SettingsPanel settings={settings} onSave={onSave} version={null} />);
     fireEvent.click(screen.getByRole("button", { name: "Open" }));
-    const toggle = screen.getByLabelText(/Let paired machines' assistants give this one tasks/);
+    const toggle = screen.getByLabelText(/Also take tasks left in this machine's inbox/);
     expect((toggle as HTMLInputElement).checked).toBe(false);
     // Security review F5: the copy scopes the opt-in to OUT-OF-SESSION
     // inbox messages — a live session is a separate full-control trust.
@@ -291,6 +292,33 @@ describe("SettingsPanel", () => {
     await waitFor(() =>
       expect(onSave).toHaveBeenCalledWith(
         expect.objectContaining({ allow_remote_agent_instructions: true }),
+      ),
+    );
+    // ADR-019 step 4: the copy says the room switch is needed as well.
+    const inboxText = toggle.closest("label")?.textContent ?? "";
+    expect(inboxText).toMatch(/other machines of this room" on as well/);
+  });
+
+  it("taking tasks from the room's machines is on by default, and saves the flip (ADR-019 step 4)", async () => {
+    const onSave = vi.fn(async () => null);
+    render(<SettingsPanel settings={settings} onSave={onSave} version={null} />);
+    fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    // Anchored: the inbox switch's copy quotes this switch's name.
+    const toggle = screen.getByLabelText(/^Take tasks from the other machines of this room/);
+    expect((toggle as HTMLInputElement).checked).toBe(true);
+    // The copy says who can give a task, and what off means.
+    const labelText = toggle.closest("label")?.textContent ?? "";
+    expect(labelText).toMatch(/a person there, or their assistant/);
+    expect(labelText).toMatch(/room's chat or during a live session/);
+    expect(labelText).toMatch(/off, they are told this machine takes none/);
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+    await waitFor(() =>
+      expect(onSave).toHaveBeenCalledWith(
+        expect.objectContaining({
+          room_agent_instructions: false,
+          allow_remote_agent_instructions: false,
+        }),
       ),
     );
   });

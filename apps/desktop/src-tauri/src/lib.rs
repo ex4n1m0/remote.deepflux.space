@@ -27,6 +27,18 @@ use tauri::Manager;
 
 use commands::AppServices;
 
+// Found 2026-12-12: this crate's own unit tests link Tauri's real window
+// runtime (its functions are generic over it), and with it the menu
+// library's About dialog — which needs common controls v6. The app's exe
+// has v6 through the manifest `tauri_build` embeds, for the binaries only;
+// the unit-test binary had none, loaded v5, and did not start on Windows
+// (STATUS_ENTRYPOINT_NOT_FOUND). Cargo passes no link argument to a lib's
+// unit tests, so the binary takes the same resource file through this
+// block. Nothing here is declared or called: the link is the whole effect.
+#[cfg(all(test, windows))]
+#[link(name = "resource", kind = "static")]
+unsafe extern "C" {}
+
 pub fn run() {
     // ADR-004 (RD-018): `--mcp` runs the stdio MCP bridge alongside the
     // shell, auto-starts the engine, and advertises `AI_SESSION` so the

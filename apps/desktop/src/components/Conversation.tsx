@@ -10,7 +10,8 @@ import { Icon } from "./Icon";
 
 /** Lines that belong to the human conversation: you, them, and your own
  * assistant speaking for you. Agent-to-agent lines ("to-agent" /
- * "peer-agent") render in AgentChat instead. */
+ * "peer-agent", and — ADR-019 step 4 — an assistant's ask and the answer
+ * to it) render in AgentChat instead. */
 const HUMAN_SENDERS = new Set(["user", "agent", "peer-user"]);
 
 export function Conversation({
