@@ -157,6 +157,33 @@ like onlyhumans.deepflux.space).
   to a paid API is a financial hole — the cap is the guard, removable by
   the owner). Rate shape follows Solaris's `_ratelimit.ts`.
 
+### Server implementation constraints (verified in `apps/tracker`, 2026-12-19)
+
+- **Auth reuse:** `guardPeerRequest(req, schema)` already runs the full
+  pipeline (size cap → MSP1 device signature → `x-msp-session` → ts → nonce
+  → digest → per-installation rate → strict zod). The proxy reuses it.
+  `getActiveAccountForInstallation(installationId) → {userId}` resolves the
+  account for the spend cap. Both `MemoryStore` and `PgStore` implement
+  `TrackerStore`; a new allowance method goes on the interface + both.
+- **Body cap:** the signed-envelope cap is `MAX_BODY_BYTES = 64 KiB`
+  (`lib/envelope.ts`). An agent turn (history + tool specs + base64
+  screenshots) exceeds it, so the proxy reads the body under a LARGER
+  route-specific cap (e.g. 4 MiB) and calls `verifySignedRequest(req, text,
+  ctx, …)` + `parseJsonBody` directly — same signature pipeline, bigger
+  ceiling. The cap stays a DoS guard, not unlimited.
+- **Durable spend cap:** the house `RateLimiter` is in-memory PER WARM
+  LAMBDA (its own docs: "not for exact quota accounting"). A financial cap
+  must be durable across serverless instances → a Postgres counter (the
+  existing `rate_counters` table + `Store.bumpRateCounter` seam, or a new
+  `agent_allowance` migration), keyed by account + UTC day. The in-memory
+  per-installation peer bucket stays as the abuse-shaping layer.
+- **Upstream:** `https://api.venice.ai/api/v1/chat/completions`,
+  `MODEL_API_KEY` + `MODEL_ID` (default `deepseek-v4-1-flash-uncensored`)
+  from the tracker project's Vercel env (copy the value from the OnlyHumans
+  project, never print it). Non-streaming, `maxDuration: 60`, 55 s upstream
+  timeout, abort on client disconnect. The client never sends or receives a
+  model name, provider URL or key.
+
 ## Grouping, keys and the room
 
 - The account is the group. The chat room is the account's single room:
