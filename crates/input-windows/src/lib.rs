@@ -1,9 +1,9 @@
 //! # `input-windows` — `SendInput` injection adapter (M2, RD-008)
 //!
-//! Platform boundary for input (invariant 7). The controller side never
-//! touches this crate; only the **host** injects. Input events arrive as
-//! `protocol::wire::InputEvent` on the data channels and are injected via
-//! `SendInput` by [`sendinput::SendInputSink`].
+//! Platform boundary for input (invariant 7). Input events are the
+//! [`wire::InputEvent`] vocabulary (ADR-020: lifted from `protocol::wire`
+//! when the engine crates went; the agent's own-screen tools build them)
+//! and are injected via `SendInput` by [`sendinput::SendInputSink`].
 //!
 //! Hard rules from the source plan baked into the contract:
 //! * normalized `0..=65535` coordinates (absolute `MOUSEEVENTF_ABSOLUTE`,
@@ -20,14 +20,13 @@
 
 pub mod capture;
 pub mod sendinput;
+pub mod wire;
 
 pub use capture::{
     INPUT_QUEUE_CAP, PresenterInput, ViewerInputEvent, WindowInputCapture, map_into_dest,
 };
-pub use protocol::wire::AllKeysUpTrigger;
 pub use sendinput::{MonitorRect, SendInputSink};
-
-use protocol::wire::{ButtonState, InputEvent, MouseButton};
+pub use wire::{AllKeysUpTrigger, ButtonState, InputEvent, MouseButton};
 
 /// Typed injection failure. Windows API details stay inside this crate
 /// (invariant 7); callers see typed variants through the [`InputSink`]

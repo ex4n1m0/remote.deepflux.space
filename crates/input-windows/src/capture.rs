@@ -1,13 +1,13 @@
 //! Viewer-side input capture behind a narrow trait (M5 CR-2, QA F48/F49
 //! follow-up): subclass the presenter window's proc, translate Win32 input
-//! messages into `protocol::wire`-shaped events in a bounded queue, keep
+//! messages into [`crate::wire`]-shaped events in a bounded queue, keep
 //! the focus-loss (`AllKeysUp`) and fullscreen-toggle behaviors that lived
 //! in `apps/desktop`'s `viewer.rs` until M4.
 //!
 //! Placement decision (documented for AGENTS): this is `input-windows`,
 //! not `render-windows` — the module's product is *input events* (the
-//! crate's charter; it already depends on `protocol` for wire input
-//! types), and the only Win32 surface it owns is the subclass proc +
+//! crate's charter; the wire input types live in [`crate::wire`]),
+//! and the only Win32 surface it owns is the subclass proc +
 //! message constants. The window-*style* half of fullscreen (borderless
 //! toggle geometry) stayed in `render-windows` (`toggle_borderless_
 //! fullscreen`), which owns the window. No unsafe remains in
@@ -31,7 +31,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use protocol::wire::{AllKeysUpTrigger, ButtonState, MouseButton};
+use crate::wire::{AllKeysUpTrigger, ButtonState, MouseButton};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, SetWindowLongPtrW, WM_CHAR, WM_KEYDOWN,
@@ -47,7 +47,7 @@ pub const INPUT_QUEUE_CAP: usize = 256;
 ///
 /// `Debug` is hand-written and redacted (F58d, invariant 6): input payloads
 /// are never printable — coordinates, scan codes, and text units stay out
-/// of any log line, matching `protocol::wire::InputEvent`'s redaction.
+/// of any log line, matching [`crate::wire::InputEvent`]'s redaction.
 #[derive(Clone, PartialEq)]
 pub enum ViewerInputEvent {
     Move {

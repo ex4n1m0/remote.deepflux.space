@@ -13,16 +13,9 @@ workspace = true
 name = "remote_desktop_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
-# The engine modules under src/engine/ are deliberately tauri-free: they are
-# reused by the E2E child binary and the in-crate tests, which drive the
-# exact code path the typed Tauri commands call (command-layer drive).
 [[bin]]
 name = "remote-desktop-app"
 path = "src/main.rs"
-
-[[bin]]
-name = "e2e-child"
-path = "src/bin/e2e_child.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -35,17 +28,9 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
 
-# The engine (source of truth; the shell is a thin veneer over it).
-node-runtime = { path = "../../../crates/node-runtime" }
-protocol = { path = "../../../crates/protocol" }
-diagnostics = { path = "../../../crates/diagnostics" }
-session = { path = "../../../crates/session" }
-transport-webrtc = { path = "../../../crates/transport-webrtc" }
-capture-windows = { path = "../../../crates/capture-windows" }
-codec-windows = { path = "../../../crates/codec-windows" }
-render-windows = { path = "../../../crates/render-windows" }
+# ADR-020 (DeepClaw): the remote-desktop engine crates were removed. The
+# agent's own-screen input tools keep the SendInput adapter.
 input-windows = { path = "../../../crates/input-windows" }
-frame-surface = { path = "../../../crates/frame-surface" }
 # ADR-013 swarm enrollment: the Ed25519 installation identity + the MSP1
 # signed-envelope/timestamp helpers (wire-mirrors the tracker).
 modelswarm-identity = { path = "../../../crates/modelswarm-identity" }
@@ -54,13 +39,6 @@ modelswarm-identity = { path = "../../../crates/modelswarm-identity" }
 # Humans-only surface; no agent tool reads or posts into rooms (slice 7
 # enforces that structurally).
 onlyhumans_core = { path = "../../../crates/onlyhumans-core" }
-# ADR-013 P4 swarm inference: the MSP composition crate (engine sidecar
-# supervisor, gateway wiring, libp2p serving/requester, catalog, artifacts).
-# The real QUIC transport is behind the OFF-by-default `libp2p-backend`
-# feature; the hosting service (P4 S3) composes these modules directly with
-# the app's single SwarmIdentity rather than node's Node::start (which mints
-# its own identity — incompatible with D3). S1 only links it; S3 wires it.
-modelswarm-node = { path = "../../../crates/modelswarm-node", features = ["libp2p-backend"] }
 
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -81,22 +59,23 @@ windows = { workspace = true, features = [
     # ADR-012 release B: scheduler local-time reads (agent/schedule.rs).
     "Win32_System_SystemInformation",
 ] }
-# CSPRNG for device ids and the one-time session secret (same source the
-# signaling client uses for tokens).
+# CSPRNG for device ids (store.rs).
 getrandom = { workspace = true }
 # Zeroized DEK buffers for the in-memory account session (same crate the
 # crypto layer uses; key bytes are never serialized).
-# AI-agent MCP bridge (ADR-004, RD-018): stdio MCP server exposing the
-# engine as screenshot/click/type tools to a local agent. Official Tier-1
-# Rust SDK; runs on its own tokio current-thread runtime inside the app.
+# AI-agent MCP bridge (ADR-004, RD-018; ADR-016): stdio MCP server driving
+# the in-app assistant (deepflux_prompt / deepflux_assistant) for a local
+# agent. Official Tier-1 Rust SDK; runs on its own tokio current-thread
+# runtime inside the app.
 rmcp = { version = "=3.6.0", default-features = false, features = ["server", "transport-io", "macros"] }
 tokio = { workspace = true }
 # Base64 for MCP image content (screenshot JPEGs).
 base64 = { workspace = true }
 # Assistant provider client (ADR-005): OpenAI-compatible chat completions.
 ureq = { workspace = true }
-# Machine-chat sealing (ADR-005, RD-022): AES-256-GCM under pairing keys.
-aes-gcm = { workspace = true }
+# ADR-020: the pure JPEG helpers lifted from node-runtime::screenshot
+# (src/image.rs) — the agent's own-screen screenshots.
+image = { workspace = true }
 # ADR-008 updater: SHA-256 verification of the staged installer against
 # the published manifest.
 sha2 = { workspace = true }
@@ -104,8 +83,8 @@ sha2 = { workspace = true }
 # same memory-hard KDF and version onlyhumans-core pins, so no second copy
 # of the crate enters the lockfile.
 argon2 = "0.5.3"
-# ADR-013 swarm enrollment: the enrollment agent (swarm.rs) pins
-# redirects(0) on the SAME schannel connector node-runtime's https_agent
+# ADR-013 swarm enrollment: the account client (swarm.rs) pins
+# redirects(0) on the SAME schannel connector crate::http::https_agent
 # uses — the helper cannot express a redirect policy, and the MSP1
 # Authorization header must never be re-sent cross-host by a 3xx.
 native-tls = { workspace = true }

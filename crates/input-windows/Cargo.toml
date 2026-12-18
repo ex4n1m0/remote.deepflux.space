@@ -8,7 +8,9 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-protocol = { path = "../protocol" }
+# ADR-020: the input event vocabulary (wire.rs) was lifted from the deleted
+# protocol crate; its serde derives stay for diagnostics/JSON.
+serde = { workspace = true }
 # Win32_Foundation: GetLastError/WIN32_ERROR; KeyboardAndMouse: SendInput +
 # INPUT/KEYBDINPUT/MOUSEINPUT + event flags; WindowsAndMessaging:
 # GetSystemMetrics + SM_* + XBUTTON1/2.
@@ -17,3 +19,6 @@ windows = { workspace = true, features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+serde_json = { workspace = true }

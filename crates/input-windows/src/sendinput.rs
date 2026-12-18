@@ -84,7 +84,7 @@
 //!
 //! ```no_run
 //! # use input_windows::{InputError, InputSink, MonitorRect, SendInputSink};
-//! # use protocol::wire::{AllKeysUpTrigger, InputEvent};
+//! # use input_windows::{AllKeysUpTrigger, InputEvent};
 //! # fn main() -> Result<(), InputError> {
 //! let mut sink = SendInputSink::new(MonitorRect::primary()?)?;
 //! // Nothing held, so this is a verified no-op — safe to demonstrate.
@@ -95,7 +95,7 @@
 
 use std::collections::BTreeSet;
 
-use protocol::wire::{AllKeysUpTrigger, ButtonState, InputEvent, MouseButton};
+use crate::wire::{AllKeysUpTrigger, ButtonState, InputEvent, MouseButton};
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,

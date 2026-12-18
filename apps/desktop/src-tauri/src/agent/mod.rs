@@ -1087,12 +1087,12 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
             }
             AssistantInput::Scheduled { name, body } => {
                 let text = format!(
-                    "[SCHEDULED TASK {name} 
-                     a standing instruction your user set up in advance] 
+                    "[SCHEDULED TASK {name}
+                     a standing instruction your user set up in advance]
                     {body}
-                    Execute it now with your tools on this machine. Your final answer is 
-                    reported to every paired machine automatically 
-                    — do NOT call chat_send yourself for it. If the task no longer makes 
+                    Execute it now with your tools on this machine. Your final answer is
+                    recorded in the task's history on this machine
+                    — do NOT call chat_send yourself for it. If the task no longer makes
                     sense (the situation changed), say so briefly and take no action."
                 );
                 emit(
@@ -1196,13 +1196,12 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
                 {
                     eprintln!("[assistant] reply to {peer} failed: {err}");
                 }
-                // Scheduled turn (ADR-012 B): record the result and
-                // broadcast the report to every paired machine — the
-                // unattended-action trail. Best-effort per peer, bounded
-                // by the pairings list itself.
+                // Scheduled turn (ADR-012 B): record the result — the
+                // unattended-action trail. ADR-020: the report broadcast to
+                // paired machines went with the sealed inbox; the result
+                // stays in the task's history (schedule_list reads it).
                 if let Some(name) = scheduled {
                     schedule::mark_fired(&app, &name, Some(final_text.clone()));
-                    broadcast_scheduled_report(&app, &name, &final_text);
                 }
                 emit(&app, AssistantEvent::Done { ok: true });
             }
@@ -1220,11 +1219,10 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
                     send_failure_reply(&app, &peer, &reason, fleet_call_id.as_deref(), asked_by);
                 }
                 // A failed scheduled run still leaves its trail (review
-                // should-fix 6): record it and tell the paired machines.
+                // should-fix 6): record it in the task's history.
                 if let Some(name) = scheduled {
                     let line = format!("failed: {err}");
                     schedule::mark_fired(&app, &name, Some(line.clone()));
-                    broadcast_scheduled_report(&app, &name, &line);
                 }
                 emit(&app, AssistantEvent::Error { message: err });
                 emit(&app, AssistantEvent::Done { ok: false });
@@ -1349,32 +1347,6 @@ fn trim_history(log: &mut Vec<ChatTurn>) {
     }
 }
 
-/// Send the scheduled-run report to every paired machine (sealed inbox,
-/// plain sender — the recipient's chat shows it; the agent bit would wake
-/// THEIR assistant, which is not what a report is for). Best-effort per
-/// peer; capped at the first 16 pairings for safety.
-fn broadcast_scheduled_report(app: &AppHandle, name: &str, text: &str) {
-    // Bounded broadcast (security review finding 4): at most 500 chars
-    // of the answer, and at most one broadcast per task per 5-minute
-    // window — fast-recurring tasks coalesce instead of flooding every
-    // paired machine and the signaling inbox.
-    if !schedule::note_reported(app, name) {
-        return;
-    }
-    let clipped: String = text.chars().take(500).collect();
-    let report = format!("[scheduled {name}] {clipped}");
-    let (base_url, token, me) = {
-        let services = app.state::<crate::commands::AppServices>();
-        let store = services.store.lock().expect("store");
-        let s = store.settings().clone();
-        (s.signaling_base_url, s.device_token, s.device_id)
-    };
-    for pair in crate::chat::pairings(app).into_iter().take(16) {
-        crate::chat::record_outgoing(app, &pair.code, "agent", &report);
-        let _ = crate::chat::inbox_send(app, &base_url, &token, &me, &pair.code, &report);
-    }
-}
-
 /// The scheduler thread (ADR-012 release B): every 30 s, fire every
 /// enabled task whose trigger is due and that the assistant can take
 /// (busy = retry next tick — never queue a backlog).
@@ -1424,18 +1396,15 @@ pub fn spawn_scheduler(app: AppHandle) {
         .expect("spawn agent scheduler");
 }
 
-/// Deliver the assistant's final answer to the machine that asked:
-/// on the live session's channel when (and only when) the session is
-/// WITH that machine, otherwise sealed through the signaling inbox (it
-/// lands there as a plain message — the inbox envelope carries no agent
-/// bit, and a delivered plain reply beats a lost one).
+/// Deliver the assistant's final answer to the machine that asked.
+/// ADR-020: the live-session wire and the sealed inbox were removed with
+/// the engine — the answer is kept in the local conversation
+/// (`record_outgoing*`), and an ask that came over a direct message is
+/// answered the same way it arrived (`agent_dm::send_reply`), by nothing
+/// else. Every fleet ask rides a direct message now (ADR-019 step 4), so
+/// the DM leg is the delivery path; a reply to a call that is not a DM
+/// call has no transport left and stays a local record.
 ///
-/// ADR-013 P3 slice 3: a fleet-correlated reply (`fleet_call_id` Some)
-/// ALWAYS rides the sealed inbox as a v2 agent payload carrying the id —
-/// the live-session chat wire has no fleet id field, so a session reply
-/// would lose the correlation the caller's fleet scan needs. The caller
-/// collects it by history scan; its wake gate displays it without acting
-/// (it is marked as a reply, and the id matches its own sent call).
 /// `asked_by` is `Some(By::Assistant)` when the instruction was sent by the
 /// other machine's assistant (ADR-019 step 4): this machine's answer is
 /// then kept as an answer to an assistant — beside the ask, in the agent
@@ -1451,15 +1420,6 @@ fn send_agent_reply(
     if code.is_empty() {
         return Err("empty peer code".to_owned());
     }
-    let services = app.state::<crate::commands::AppServices>();
-    let (base_url, token, me) = {
-        let store = services
-            .store
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let s = store.settings().clone();
-        (s.signaling_base_url, s.device_token, s.device_id)
-    };
     let answer = if asked_by == Some(By::Assistant) {
         crate::chat::ANSWER_TO_ASSISTANT
     } else {
@@ -1484,37 +1444,7 @@ fn send_agent_reply(
             Err("the answer to a direct message could not be sent that way".to_owned())
         };
     }
-    // An answer to a fleet instruction is marked as a reply: no assistant
-    // is ever woken by it — not even where the call is not pending (an
-    // expired id, another machine's call), which is how two assistants
-    // came to answer each other for good (2026-11-29).
-    if let Some(id) = fleet_call_id {
-        return crate::chat::inbox_send_reply(app, &base_url, &token, &me, &code, text, Some(id));
-    }
-    let status = services
-        .engine
-        .lock()
-        .expect("engine slot")
-        .as_ref()
-        .map(crate::engine::EngineHandle::status);
-    let connected_to_peer = status.is_some_and(|s| {
-        s.session_id.is_some()
-            && s.session_peer.as_deref() == Some(code.as_str())
-            && (s.controller_state == "Connected" || s.host_state == "Connected")
-    });
-    if connected_to_peer {
-        let slot = services.engine.lock().expect("engine slot");
-        if let Some(handle) = slot.as_ref() {
-            return handle
-                .send(crate::engine::EngineCmd::ChatSend {
-                    // Marked as a reply (2026-11-29): the peer's assistant is never woken by it.
-                    body: protocol::chat::mark_live_wire_reply(text),
-                    agent: true,
-                })
-                .map_err(|e| e.to_string());
-        }
-    }
-    crate::chat::inbox_send(app, &base_url, &token, &me, &code, text)
+    Ok(())
 }
 
 /// The instruction did not start a turn here — the machine that sent it
@@ -1671,7 +1601,7 @@ fn run_turn(
             "tools": tools::tool_specs_for(origin),
             "max_tokens": 4096,
         });
-        let agent = node_runtime::http::https_agent(
+        let agent = crate::http::https_agent(
             std::time::Duration::from_secs(120),
             "remote-desktop-assistant",
         );

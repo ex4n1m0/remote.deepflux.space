@@ -357,11 +357,8 @@ fn run_job(job: Arc<JobInner>) {
 
 fn run_job_once(job: Arc<JobInner>, fresh: bool) -> Result<(), ResourceChanged> {
     job.set_status("probing");
-    let agent = node_runtime::http::https_agent_io(
-        CONNECT_TIMEOUT,
-        IO_TIMEOUT,
-        "remote-desktop-downloader",
-    );
+    let agent =
+        crate::http::https_agent_io(CONNECT_TIMEOUT, IO_TIMEOUT, "remote-desktop-downloader");
     let probe = match probe(&agent, &job.url) {
         Ok(p) => p,
         Err(e) => {

@@ -119,7 +119,7 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 /// attack surface, not resilience.
 fn fetch_manifest(url: &str) -> Result<UpdateManifest, String> {
     let (url, _) = crate::dl::validate_url(url, true)?;
-    let agent = node_runtime::http::https_agent(Duration::from_secs(15), "remote-desktop-updater");
+    let agent = crate::http::https_agent(Duration::from_secs(15), "remote-desktop-updater");
     let resp = agent
         .get(&url)
         .call()
@@ -821,16 +821,10 @@ fn hex_lower(bytes: &[u8]) -> String {
 // Install (silent NSIS + relaunch)
 // ---------------------------------------------------------------------------
 
-/// A role state that means "no session machinery in flight" — anything
-/// else (ConsentPrompted, Exchanging, Connecting, Connected on the host;
-/// Requesting, Offering, Connecting, Connected on the controller) means
-/// killing the app would die under a live session attempt.
-const QUIET_STATES: [&str; 4] = ["Idle", "Registering", "Online", "Disconnected"];
-
-/// Run the staged installer. Refuses while any session machinery is live
-/// (installing kills the app — never under an active or in-flight
-/// session) and when nothing verified is staged; re-verifies the staged
-/// installer at install time (it may have sat on disk for days).
+/// Run the staged installer. Refuses when nothing verified is staged;
+/// re-verifies the staged installer at install time (it may have sat on
+/// disk for days). ADR-020: the live-session gate went with the engine —
+/// there is no session machinery to be under any more.
 pub fn install(app: AppHandle) -> Result<(), String> {
     let services = app.state::<crate::commands::AppServices>();
     let engine = &services.update;
@@ -840,25 +834,6 @@ pub fn install(app: AppHandle) -> Result<(), String> {
     };
     if engine.state().status != "ready" {
         return Err("no verified update is ready to install".into());
-    }
-    let (host_state, controller_state) = services
-        .engine
-        .lock()
-        .map(|slot| {
-            slot.as_ref()
-                .map(|handle| {
-                    let s = handle.status();
-                    (s.host_state, s.controller_state)
-                })
-                .unwrap_or_else(|| ("Idle".into(), "Idle".into()))
-        })
-        .unwrap_or_else(|_| ("Idle".into(), "Idle".into()));
-    if !QUIET_STATES.contains(&host_state.as_str())
-        || !QUIET_STATES.contains(&controller_state.as_str())
-    {
-        return Err(bail(
-            "finish the remote session first — updating restarts DeepFlux",
-        ));
     }
     let manifest = services
         .update_manifest

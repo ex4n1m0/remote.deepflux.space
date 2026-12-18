@@ -1,7 +1,9 @@
-//! Tauri 2 product shell (M4, RD-011/RD-012): a thin veneer over the
-//! engine. The webview window you are looking through is the CONTROL
-//! surface only; video lives in the native viewer window owned by the
-//! engine's controller pipeline (AGENTS.md invariant 1).
+//! Tauri 2 product shell (ADR-020, DeepClaw): the account system, the
+//! agent and its LOCAL tools, the OnlyHumans human chat + agent direct
+//! messages, the updater and the MCP prompt bridge. The remote-desktop
+//! control engine (sessions, viewer, pairing ceremony, LAN presence, the
+//! sealed circle directory) was removed; the webview window is the whole
+//! control surface.
 
 pub mod account_directory;
 pub mod agent;
@@ -9,14 +11,13 @@ pub mod agent_dm;
 pub mod chat;
 pub mod commands;
 pub mod credstore;
-pub mod directory;
 pub mod dl;
 pub mod elevate;
-pub mod engine;
+pub mod http;
 pub mod human_chat;
+pub mod image;
 pub mod ipc;
 pub mod mcp;
-pub mod presence;
 pub mod store;
 pub mod swarm;
 pub mod updater;
@@ -40,11 +41,9 @@ use commands::AppServices;
 unsafe extern "C" {}
 
 pub fn run() {
-    // ADR-004 (RD-018): `--mcp` runs the stdio MCP bridge alongside the
-    // shell, auto-starts the engine, and advertises `AI_SESSION` so the
-    // host consent prompt distinguishes the agent.
+    // ADR-004 (RD-018) / ADR-016: `--mcp` runs the stdio MCP bridge
+    // alongside the shell (the in-app assistant's prompt/readback tools).
     let mcp_mode = std::env::args().any(|arg| arg == "--mcp");
-    engine::set_mcp_mode(mcp_mode);
     // Start-minimized (0.15.3): both logon autostart command lines (the
     // HIGHEST task in elevate.rs and the Run-key fallback below) append
     // `--minimized`, so a logon boot lands in the tray instead of
@@ -69,11 +68,10 @@ pub fn run() {
         ))
         .setup(move |app| {
             // Persisted panic log (2026-10-28 "engine stopped" incident):
-            // a GUI-subsystem process has no stderr, so a thread panic —
-            // e.g. the engine thread dying mid-session — vanished without
-            // a trace. Every panic now lands in the log dir with a
-            // timestamp, thread name and backtrace; write failures are
-            // swallowed (the hook must never panic itself).
+            // a GUI-subsystem process has no stderr, so a thread panic
+            // vanished without a trace. Every panic now lands in the log
+            // dir with a timestamp, thread name and backtrace; write
+            // failures are swallowed (the hook must never panic itself).
             {
                 let panic_dir = app
                     .path()
@@ -117,8 +115,7 @@ pub fn run() {
             let mut store = store::LocalStore::load(&dir).map_err(|e| e.to_string())?;
             // Durable identity anchor: mirror/restore this machine's
             // identity via the Credential Manager so a reinstall (wiped
-            // appdata) keeps the same device id — pairings survive
-            // reinstalls.
+            // appdata) keeps the same device id.
             store
                 .adopt_identity_anchor(&crate::credstore::WindowsCredStore)
                 .map_err(|e| e.to_string())?;
@@ -133,15 +130,11 @@ pub fn run() {
             // manage()") inside the WndProc — which cannot unwind — and
             // the process aborted 3 s after the 0.15.0 auto-update
             // (2026-10-30 incident, panics.log). Commands that land in
-            // this window now see the loaded store and a not-started
-            // engine — exactly the state the frontend already handles at
-            // cold start.
+            // this window now see the loaded store — exactly the state
+            // the frontend already handles at cold start.
             app.manage(AppServices {
                 store: Mutex::new(store),
-                engine: Mutex::new(None),
                 assistant: agent::AssistantState::new(),
-                trust: Mutex::new(chat::TrustState::default()),
-                directory: Mutex::new(directory::DirectoryCache::default()),
                 swarm: swarm::SwarmService::default(),
                 human_chat: human_chat::HumanChatService::default(),
                 account_directory: std::sync::Arc::new(
@@ -149,8 +142,6 @@ pub fn run() {
                 ),
                 update: updater::UpdateEngine::default(),
                 update_manifest: Mutex::new(None),
-                presence: presence::Presence::default(),
-                peer_video: Mutex::new(None),
             });
             // ADR-011 admin posture: relaunch elevated when the setting
             // is on and this process is not (release builds only — dev
@@ -190,12 +181,6 @@ pub fn run() {
                 // `--minimized` as well; new entries already carry it.
                 let _ = commands::plugin_autostart(app.handle(), true);
             }
-            // ADR-013 P2: the circle directory is RETIRED as the
-            // discovery source — no embedded-key auto-join, no directory
-            // poller (the account directory rides the swarm heartbeat
-            // thread instead; the signaling server's /api/directory stays
-            // deployed for older clients, and sealed machine-chat +
-            // pairings are untouched).
             // ADR-013 swarm enrollment: restore a surviving tracker session
             // (Joined + heartbeat) or surface NeedsRejoin; a no-op when this
             // machine never joined.
@@ -210,19 +195,12 @@ pub fn run() {
                 .assistant
                 .spawn(app.handle().clone());
             // ADR-012 release B: the scheduled-task scheduler (fires due
-            // tasks as assistant turns; reports to paired machines).
+            // tasks as assistant turns).
             agent::spawn_scheduler(app.handle().clone());
-            // Machine-chat inbox poller (RD-022): out-of-session chat is
-            // always available while the app runs. The purge first drops
-            // pairing rows / chat threads keyed by a non-device-id code
-            // (dead data from the pre-validation era) — one sweep per
-            // launch.
+            // Startup sweep: dead chat threads (`chat/<key>.json` for a key
+            // that names no machine) and dead pairing rows left by older
+            // builds — one sweep per launch.
             chat::purge_dead_data(app.handle());
-            chat::spawn_poller(app.handle().clone());
-            // Trusted machines on this network tell each other they are on
-            // (sealed LAN beacons): the list shows who is there without a
-            // session and without an account.
-            presence::spawn(app.handle().clone());
             // 0.15.0: one-shot post-update confirmation ("Updated to X"
             // or the restart-to-finish race note) — before the poller.
             // It returns false while a scheduled install sequence may
@@ -233,44 +211,9 @@ pub fn run() {
                 // scheduler-path install (0.15.3): they fired long ago.
                 updater::cleanup_update_tasks();
             }
-            // ADR-008 update poller: first check ~20 s after launch (past
-            // the engine's own startup), then daily; Help → Check for
-            // updates forces one anytime.
+            // ADR-008 update poller: first check ~20 s after launch, then
+            // daily; Help → Check for updates forces one anytime.
             updater::spawn_poller(app.handle().clone());
-            // Always-ready, both directions (0.6.3): the engine and the
-            // controller role start at launch for everyone — controlling
-            // out is one press (Control) with no enable step, and the
-            // engine defers the connect itself while the role registers.
-            // Host presence (being controllable) follows the
-            // "share this machine" setting (ADR-009: default ON — was the
-            // circle visibility toggle); every untrusted session still
-            // hits the consent prompt, trusted machines connect silently
-            // per their pairing. Deferred a beat so the window paints
-            // first.
-            {
-                let share_host = app
-                    .state::<AppServices>()
-                    .store
-                    .lock()
-                    .expect("store")
-                    .settings()
-                    .host_sharing;
-                let handle = app.handle().clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                    if commands::start_engine(&handle).is_ok() {
-                        let services = handle.state::<AppServices>();
-                        if let Ok(slot) = services.engine.lock()
-                            && let Some(engine) = slot.as_ref()
-                        {
-                            let _ = engine.send(engine::EngineCmd::ControllerStart);
-                            if share_host {
-                                let _ = engine.send(engine::EngineCmd::HostStart);
-                            }
-                        }
-                    }
-                });
-            }
 
             // Tray icon with open/quit — close-to-tray keeps the
             // app running (and reachable) when the window closes.
@@ -285,60 +228,26 @@ pub fn run() {
                 let _ = window.set_focus();
             }
 
-            if engine::mcp_mode() {
-                // The bridge is the front door in this mode: start the
-                // engine without UI interaction (errors surface on the
-                // bridge tools) and serve stdio.
-                let handle = app.handle().clone();
-                if let Err(err) = commands::start_engine(&handle) {
-                    eprintln!("[mcp] engine auto-start failed: {err}");
-                }
-                mcp::spawn(handle);
+            if mcp_mode {
+                // The bridge is the front door in this mode: serve stdio
+                // (the assistant it drives is live from app start).
+                mcp::spawn(app.handle().clone());
             }
             Ok(())
         })
         .on_window_event(|window, event| {
             // Close-to-tray (ADR-006): hide instead of exit while the tray
-            // exists; quitting happens from the tray menu. The engine keeps
-            // the machine reachable either way.
+            // exists; quitting happens from the tray menu.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
-                return;
-            }
-            if matches!(event, tauri::WindowEvent::Destroyed) {
-                // Clean engine shutdown when the shell window closes
-                // (pipelines, transports, input safety).
-                if let Some(services) = window.app_handle().try_state::<AppServices>()
-                    && let Some(mut engine) = services.engine.lock().expect("engine slot").take()
-                {
-                    engine.shutdown();
-                }
             }
         })
         .invoke_handler(tauri::generate_handler![
-            commands::engine_start,
-            commands::engine_status,
             commands::get_identity,
             commands::get_settings,
             commands::set_settings,
-            commands::host_start,
-            commands::host_stop,
-            commands::controller_start,
-            commands::controller_stop,
             commands::quit_app,
-            commands::connect,
-            commands::cancel_connect,
-            commands::disconnect,
-            commands::consent_accept,
-            commands::consent_reject,
-            commands::set_quality,
-            commands::select_monitor,
-            commands::list_monitors,
-            commands::viewer_set_scale,
-            commands::viewer_toggle_fullscreen,
-            commands::viewer_show,
-            commands::viewer_hide,
             agent::agent_configure,
             agent::agent_status,
             agent::agent_send,
@@ -346,18 +255,8 @@ pub fn run() {
             agent::agent_reset,
             commands::chat_send,
             commands::chat_history,
-            commands::pairings_list,
-            commands::pairing_remove,
-            commands::pairing_rename,
-            commands::directory_machines,
-            commands::directory_refresh,
             commands::account_directory_machines,
             swarm::swarm_status,
-            swarm::swarm_join,
-            swarm::swarm_cancel_join,
-            swarm::swarm_leave,
-            swarm::swarm_claim_answer,
-            swarm::swarm_rekey,
             // ADR-019: the account sign-in, sign-up and sign-out.
             swarm::account_login,
             swarm::account_signup,
@@ -398,11 +297,6 @@ fn setup_tray(app: tauri::AppHandle) -> tauri::Result<()> {
                 }
             }
             "quit" => {
-                if let Some(services) = app.try_state::<AppServices>()
-                    && let Some(mut engine) = services.engine.lock().expect("engine slot").take()
-                {
-                    engine.shutdown();
-                }
                 app.exit(0);
             }
             _ => {}

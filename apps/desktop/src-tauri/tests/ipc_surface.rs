@@ -1,22 +1,15 @@
 //! IPC-surface proof (AGENTS.md invariant 1, gate item: "no frames through
 //! IPC (asserted by review + QA audit)"). M4 QA F52 hardened this from a
-//! sample-based tripwire to an exhaustive walk:
+//! sample-based tripwire to an exhaustive walk; ADR-020 removed the engine
+//! event/status walks with the engine. What remains:
 //!
-//! * **every** `EngineEvent` variant is constructed (worst-case-ish: any
-//!   array-valued field populated beyond 32) and serialized through the
-//!   same values `commands.rs::forward_event` ships to the webview;
 //! * every command-argument DTO is constructed and walked;
-//! * the diagnostics snapshot and engine status samples are walked.
-//!
-//! `all_events()` is the exhaustiveness list: **a new `EngineEvent` variant
-//! must be added there** (the compiler cannot force it — the match in
-//! `forward_event` can, so keep both in sync).
+//! * the settings, updater, swarm and human-room result/event payloads are
+//!   walked;
+//! * the walker's own bounds and key lists are guarded (guards for the
+//!   guard).
 
-use remote_desktop_app_lib::engine::{DiagSnapshot, EngineEvent, EngineStatus, disconnect_copy};
-use remote_desktop_app_lib::ipc::{
-    ConnectArgs, MonitorDto, SelectMonitorArgs, SetQualityArgs, SettingsPatch,
-};
-use session::DisconnectCause;
+use remote_desktop_app_lib::ipc::SettingsPatch;
 
 /// Field names that must never appear in an IPC payload (byte/secret/
 /// input carriage by construction — this test makes it executable).
@@ -114,200 +107,12 @@ fn assert_result_clean(value: &serde_json::Value, name: &str) {
     );
 }
 
-fn monitor(id: &str) -> MonitorDto {
-    MonitorDto {
-        monitor_id: id.to_owned(),
-        label: format!("{id} 1920x1080"),
-        width_px: 1920,
-        height_px: 1080,
-        is_primary: true,
-        desktop_left: 0,
-        desktop_top: 0,
-    }
-}
-
-/// EVERY `EngineEvent` variant, populated adversarially. New variants MUST
-/// be added here (and to `forward_event`).
-fn all_events() -> Vec<EngineEvent> {
-    vec![
-        EngineEvent::StateChanged {
-            machine: "host".into(),
-            state: "ConsentPrompted".into(),
-            session_id: Some("s1".into()),
-        },
-        EngineEvent::ConsentRequested {
-            pairing_proof_hex: None,
-            requester_name: None,
-            controller_device_id: "ctrl-1".into(),
-            canonical_id: true,
-            session_id: "s1".into(),
-            ai_session: true,
-            message_id: "m1".into(),
-            // ADR-013 P2: populated adversarially — the walker must see the
-            // nested proof keys (all public material, no secrets).
-            account_proof: Some(protocol::signaling::AccountProof {
-                installation_id: "9ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2".into(),
-                pub_key_b58: "4YkZS6qXe7cGz3JvN8mQ5wR1tL0pHbA2sD9uKfE7xM3c".into(),
-                signature_hex: "ab".repeat(64),
-                ts_ms: 1_695_000_000_000,
-            }),
-        },
-        EngineEvent::ConsentAccepted {
-            controller_device_id: "ctrl-1".into(),
-            remember: true,
-            requester_name: Some("MOMS-PC".into()),
-        },
-        EngineEvent::SessionEstablished {
-            session_id: "s1".into(),
-            peer: Some("ctrl-1".into()),
-            peer_name: Some("MOMS-PC".into()),
-            we_are_controller: false,
-        },
-        EngineEvent::SessionEnded {
-            cause: "TransportError".into(),
-            code: "transport_error".into(),
-            message: "The direct connection failed or dropped.".into(),
-            hint: Some("direct only".into()),
-        },
-        EngineEvent::PeerOnline {
-            device_id: "ctrl-1".into(),
-        },
-        EngineEvent::PeerOffline {
-            device_id: "ctrl-1".into(),
-        },
-        // 40 monitors: a legitimate object list longer than 32 must NOT
-        // trip the byte-blob bound.
-        EngineEvent::HostCaps {
-            monitors: (0..40)
-                .map(|i| monitor(&format!("\\\\.\\DISPLAY{i}")))
-                .collect(),
-        },
-        EngineEvent::PeerCaps {
-            monitors: vec![monitor("\\\\.\\DISPLAY1")],
-            video: true,
-        },
-        EngineEvent::Diagnostics {
-            snapshot: sample_diagnostics(),
-        },
-        EngineEvent::Error {
-            code: "uipi_blocked".into(),
-            message: "The host machine is blocking remote input.".into(),
-            hint: Some("elevate the host".into()),
-        },
-        EngineEvent::Info {
-            message: "quality preset set to high".into(),
-        },
-    ]
-}
-
-fn sample_diagnostics() -> DiagSnapshot {
-    use std::collections::BTreeMap;
-    DiagSnapshot {
-        session_id: Some("ctrl-1-ctrl-2".into()),
-        origin: "controller",
-        stages_ms: BTreeMap::from([(
-            "decode_to_present".into(),
-            remote_desktop_app_lib::engine::diag::StageStat {
-                p50_ms: 1.25,
-                p95_ms: 2.5,
-                count: 240,
-            },
-        )]),
-        fps: BTreeMap::from([("present".into(), 59.5)]),
-        link: Some(remote_desktop_app_lib::engine::diag::LinkStat {
-            send_bitrate_kbps: Some(64),
-            recv_bitrate_kbps: Some(6_100),
-            rtt_ms: Some(0.4),
-            loss_percent: Some(0.0),
-        }),
-        queues: BTreeMap::from([(
-            "decode_to_present".into(),
-            remote_desktop_app_lib::engine::diag::QueueStat {
-                depth: 0,
-                capacity: 1,
-                high_water: 1,
-                dropped: 2,
-                replaced: 3,
-            },
-        )]),
-        input: remote_desktop_app_lib::engine::diag::InputStat {
-            applied: 128,
-            suppressed: 1,
-            gaps: 0,
-            all_keys_up: 1,
-            held: 0,
-            inject_errors: 0,
-        },
-        encoder: Some("H264 (software, 1920x1080@60fps)".into()),
-        encoder_kind: Some("software".into()),
-        encoder_rebuilds: 1,
-        viewer_input_dropped: 0,
-    }
-}
-
-fn sample_status() -> EngineStatus {
-    EngineStatus {
-        device_id: "dev-a".into(),
-        host_state: "Connected".into(),
-        controller_state: "Idle".into(),
-        session_id: Some("s1".into()),
-        session_peer: Some("0123456789abcdef".into()),
-        viewer_created: false,
-        viewer_hwnd: 0,
-        viewer_fullscreen: false,
-        viewer_focused: false,
-        viewer_scale: "fit".into(),
-        viewer_client_w: 1280,
-        viewer_client_h: 720,
-        viewer_swapchain_w: 1280,
-        viewer_swapchain_h: 720,
-        host_monitors: vec![monitor("\\\\.\\DISPLAY1")],
-        peer_monitors: vec![],
-        active_monitor: Some("\\\\.\\DISPLAY1".into()),
-        quality: "balanced".into(),
-        encoder: Some("enc".into()),
-        viewer_suppressed: false,
-        session_agent: false,
-        streaming_suppressed: false,
-        signaling_online: true,
-        counters: remote_desktop_app_lib::engine::EngineCounters {
-            input_sent_fast: 10,
-            input_sent_reliable: 4,
-            input_all_keys_up_sent: 1,
-            frames_captured: 900,
-            frames_encoded: 890,
-            frames_presented: 0,
-            keyframes: 12,
-            monitor_switches: 1,
-            encoder_rebuilds: 1,
-        },
-        input: remote_desktop_app_lib::engine::diag::InputStat::default(),
-    }
-}
-
-#[test]
-fn every_engine_event_carries_metadata_only() {
-    for event in all_events() {
-        let name = format!("{event:?}")
-            .split('{')
-            .next()
-            .unwrap_or("event")
-            .to_owned();
-        let value = serde_json::to_value(&event).expect("serialize event");
-        assert_result_clean(&value, &name);
-        // Every variant must actually serialize to an object (the tagged
-        // shape forward_event ships).
-        assert!(value.is_object(), "{name} serialized to {value}");
-    }
-}
-
 /// ADR-019 step 4: a settings patch that does not name the room switch
 /// leaves it alone — the field reads as absent, never as its default (which
 /// would turn the switch back on for a caller that never mentioned it).
 #[test]
 fn a_settings_patch_that_omits_the_room_switch_leaves_it_alone() {
-    let inside = "\"device_name\":\"n\",\"signaling_base_url\":\"https://example.vercel.app\",\
-                  \"default_quality\":\"balanced\",\"default_viewer_scale\":\"fit\"";
+    let inside = "\"device_name\":\"n\"";
     let absent: SettingsPatch =
         serde_json::from_str(&format!("{{{inside}}}")).expect("a patch without the field");
     assert_eq!(absent.room_agent_instructions, None);
@@ -324,59 +129,23 @@ fn a_settings_patch_that_omits_the_room_switch_leaves_it_alone() {
 
 #[test]
 fn command_argument_dtos_carry_metadata_only() {
-    let dtos: Vec<(&str, serde_json::Value)> = vec![
-        (
-            "SettingsPatch",
-            serde_json::to_value(SettingsPatch {
-                agent_download_domains: vec!["example.com".to_owned()],
-                device_name: "Office PC".into(),
-                signaling_base_url: "https://example.vercel.app".into(),
-                default_quality: "balanced".into(),
-                default_viewer_scale: "fit".into(),
-                launch_at_login: false,
-                host_sharing: true,
-                agent_admin: true,
-                auto_update: true,
-                allow_remote_agent_instructions: false,
-                room_agent_instructions: Some(true),
-            })
-            .unwrap(),
-        ),
-        (
-            "ConnectArgs",
-            serde_json::to_value(ConnectArgs {
-                code: "0123456789abcdef".into(),
-                agent: false,
-            })
-            .unwrap(),
-        ),
-        (
-            "SelectMonitorArgs",
-            serde_json::to_value(SelectMonitorArgs {
-                monitor_id: "\\\\.\\DISPLAY1".into(),
-            })
-            .unwrap(),
-        ),
-        (
-            "SetQualityArgs",
-            serde_json::to_value(SetQualityArgs {
-                preset: "high".into(),
-            })
-            .unwrap(),
-        ),
-    ];
+    let dtos: Vec<(&str, serde_json::Value)> = vec![(
+        "SettingsPatch",
+        serde_json::to_value(SettingsPatch {
+            agent_download_domains: vec!["example.com".to_owned()],
+            device_name: "Office PC".into(),
+            launch_at_login: false,
+            host_sharing: true,
+            agent_admin: true,
+            auto_update: true,
+            allow_remote_agent_instructions: false,
+            room_agent_instructions: Some(true),
+        })
+        .unwrap(),
+    )];
     for (name, value) in &dtos {
         assert_clean(value, name);
     }
-}
-
-#[test]
-fn result_payloads_carry_metadata_only() {
-    assert_result_clean(
-        &serde_json::to_value(sample_diagnostics()).unwrap(),
-        "diagnostics",
-    );
-    assert_result_clean(&serde_json::to_value(sample_status()).unwrap(), "status");
 }
 
 /// The stricter results list actually fires (guard for the guard).
@@ -417,24 +186,16 @@ fn update_state_carries_metadata_only() {
 }
 
 /// Swarm membership state (ADR-013): every variant of the `swarm://state`
-/// payload — the userCode, the installation id, and human-readable
-/// reasons are metadata; the deviceCode and session bearer are
-/// structurally absent (Rust state + credstore only), and a future
-/// key-shaped field name must fail this gate.
+/// payload — the installation id and human-readable reasons are metadata;
+/// the session bearer is structurally absent (Rust state + credstore only),
+/// and a future key-shaped field name must fail this gate. ADR-020: the
+/// pairing-code Joining/ConfirmClaim variants went with the join flow.
 #[test]
 fn swarm_state_carries_metadata_only() {
     use remote_desktop_app_lib::swarm::{AccountDto, SwarmState};
     let states = vec![
         SwarmState::NotJoined,
         SwarmState::SigningIn,
-        SwarmState::Joining {
-            user_code: "AB2CDEFG".into(),
-            expires_at_ms: 1,
-        },
-        SwarmState::ConfirmClaim {
-            claimed_by: "i***@example.com".into(),
-            expires_at_ms: 1,
-        },
         SwarmState::ConfirmMove {
             owner: "i***@example.com".into(),
         },
@@ -535,26 +296,6 @@ fn human_room_payloads_carry_metadata_only() {
         message: "mailbox: drained 1 item(s) from the site".into(),
     };
     assert_result_clean(&serde_json::to_value(&log).unwrap(), "HumanRoomLog");
-}
-
-#[test]
-fn disconnect_copy_covers_every_cause_without_payloads() {
-    let causes = [
-        DisconnectCause::User,
-        DisconnectCause::Peer,
-        DisconnectCause::Timeout,
-        DisconnectCause::Rejected(protocol::signaling::RejectReason::Busy),
-        DisconnectCause::Canceled,
-        DisconnectCause::Collision,
-        DisconnectCause::TransportError,
-    ];
-    for cause in &causes {
-        let (code, message, hint) = disconnect_copy(cause);
-        assert!(!code.is_empty());
-        assert!(message.len() > 8, "copy for {cause:?} too terse");
-        let value = serde_json::json!({ "code": code, "message": message, "hint": hint });
-        assert_clean(&value, "ended");
-    }
 }
 
 /// The number-array bound stays armed for arrays of NUMBERS (the shape

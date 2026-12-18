@@ -11,27 +11,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// App settings. The signaling base URL is a setting (M3 contract: the
-/// deployed Vercel service when the user has one; the standalone dev
-/// server for local use).
+/// App settings. ADR-020: the signaling URL, device token, quality and
+/// viewer-scale settings were removed with the remote-desktop engine.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
     /// Stable device identity (16 hex chars; generated on first run).
     pub device_id: String,
     /// Human label advertised in the shell. Empty = use the OS hostname.
     pub device_name: String,
-    /// Signaling service base URL, e.g. `https://<project>.vercel.app`.
-    /// Defaults to the deployed service; an explicit empty string is the
-    /// documented opt-out (accounts phase default, 2026-10-01).
-    pub signaling_base_url: String,
-    /// Default quality preset name (wire tag: auto|low|balanced|high).
-    pub default_quality: String,
-    /// Default viewer scale (fit|one_to_one).
-    pub default_viewer_scale: String,
-    /// Presence-binding token for the signaling service (local secret;
-    /// never logged, never synced).
-    #[serde(default = "new_token")]
-    pub device_token: String,
     /// Always-ready: launch at Windows login (drives the autostart plugin;
     /// applied once at first run, reversible in Settings).
     #[serde(default)]
@@ -67,14 +54,11 @@ pub struct AppSettings {
     /// allow" lands here). Empty = ask every time.
     #[serde(default)]
     pub agent_download_domains: Vec<String>,
-    /// ADR-013 P3 fleet slice 2: opt-in to remote agent instructions —
-    /// an agent-bit inbox arrival from a PAIRED machine wakes the local
-    /// assistant only while this is true AND the room switch is on too
-    /// (ADR-019 step 4: one rule for both, `chat::inbox_switches_on`).
-    /// Default FALSE (serde default: upgrades never auto-enable it); such a
-    /// line still lands on a non-opted-in machine, it just displays without
-    /// waking. The fleet itself no longer comes this way (it asks over the
-    /// room's chat, step 4).
+    /// ADR-013 P3 fleet slice 2: the old opt-in to remote agent
+    /// instructions (the sealed inbox channel, removed by ADR-020). Kept
+    /// as a settings field: the assistant's run-time gate for a peer-agent
+    /// instruction still reads it (`agent::old_opt_in`). Default FALSE
+    /// (serde default: upgrades never auto-enable it).
     #[serde(default)]
     pub allow_remote_agent_instructions: bool,
     /// ADR-019 step 4: whether this machine's assistant takes an ask from
@@ -123,23 +107,23 @@ fn default_true() -> bool {
     true
 }
 
-/// Default signaling service (accounts phase): the deployed Vercel
-/// control plane. Overridable in settings; empty = explicit opt-out.
-pub const DEFAULT_SIGNALING_BASE_URL: &str = "https://signaling.deepflux.space";
-
-fn new_token() -> String {
-    node_runtime::signaling_remote::RemoteSignalingConfig::new_token()
+/// 64-bit device id, hex-encoded (stable identity stored in settings).
+/// ADR-020: lifted from `engine::ids::new_device_id` when the engine was
+/// removed — the account heartbeat still reports this code as the
+/// machine's contact while sharing is on.
+fn new_device_id() -> String {
+    let mut buf = [0u8; 8];
+    // The OS CSPRNG is the only source; a failure is fatal for identity
+    // minting (falling back to time-based ids would risk collisions).
+    getrandom::fill(&mut buf).expect("OS CSPRNG unavailable for id generation");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            device_id: crate::engine::ids::new_device_id(),
+            device_id: new_device_id(),
             device_name: String::new(),
-            signaling_base_url: DEFAULT_SIGNALING_BASE_URL.to_owned(),
-            default_quality: "balanced".to_owned(),
-            default_viewer_scale: "fit".to_owned(),
-            device_token: new_token(),
             launch_at_login: false,
             host_sharing: true,
             agent_admin: true,
@@ -158,7 +142,7 @@ impl Default for AppSettings {
 }
 
 /// A machine's connection code IS its device id: 16 hex chars
-/// (`engine::ids::new_device_id`). A saved code of any other shape (a
+/// ([`new_device_id`]). A saved code of any other shape (a
 /// short or mistyped code, a pre-device-id leftover) can never be dialed,
 /// paired, chatted with, or seen in presence — the engine and every store
 /// key by device id. Such rows are dead data that shadows the same
@@ -179,23 +163,13 @@ pub fn normalize_machine_code(code: &str) -> String {
 /// (see [`LocalStore::adopt_identity_anchor`]).
 const IDENTITY_ANCHOR_USER: &str = "machine-identity";
 
-/// The identity mirror stored under [`IDENTITY_ANCHOR_USER`]. `Debug`
-/// redacts the token (invariant-6 discipline — it is a bearer secret).
+/// The identity mirror stored under [`IDENTITY_ANCHOR_USER`]. ADR-020:
+/// the device token went with the signaling client; an anchor saved by an
+/// older build still loads (serde skips its extra key).
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct AnchorDoc {
     v: u8,
     device_id: String,
-    device_token: String,
-}
-
-impl core::fmt::Debug for AnchorDoc {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("AnchorDoc")
-            .field("v", &self.v)
-            .field("device_id", &self.device_id)
-            .field("device_token", &"<redacted>")
-            .finish()
-    }
 }
 
 /// User-facing copy for a rejected code (the Add form and the roster add
@@ -250,35 +224,19 @@ impl LocalStore {
         let settings_path = dir.join(SETTINGS_FILE);
         let had_settings = settings_path.exists();
         let mut settings = read_json::<AppSettings>(&settings_path)?.unwrap_or_default();
-        // Empty-URL self-heal (0.5.1 one-time migration, made unconditional
-        // in 0.10.1): an EMPTY signaling URL means the machine silently
-        // never registers — every connect to it answers "not online". The
-        // pre-0.5 "blank = opt-out" era is long gone and the 0.9.x family
-        // build healed this at every launch; ADR-009 deleted that healing
-        // with the circle code, so it lives here now. A CUSTOM URL (local
-        // dev server, private deploy) is untouched — only blank heals.
-        let mut healed_url = false;
-        if settings.signaling_base_url.trim().is_empty() {
-            settings.signaling_base_url = DEFAULT_SIGNALING_BASE_URL.to_owned();
-            healed_url = true;
-        }
         // Identity is never absent after first load. `default()` already
-        // mints a random device_id/token, so the empty checks only catch
-        // old files parsed without those keys — the missing-file case is
+        // mints a random device_id, so the empty check only catches old
+        // files parsed without that key — the missing-file case is
         // `!had_settings`. Either way the minted identity must be PERSISTED
         // here: until a settings change writes the file, every launch would
-        // otherwise regenerate the connection code (pairings
-        // key on it staying stable).
+        // otherwise regenerate the connection code (the account list and
+        // the conversation files key on it staying stable).
         let mut fresh_identity = !had_settings; // default() mints ids already
         if settings.device_id.trim().is_empty() {
-            settings.device_id = crate::engine::ids::new_device_id();
+            settings.device_id = new_device_id();
             fresh_identity = true;
         }
-        if settings.device_token.trim().is_empty() {
-            settings.device_token = new_token();
-            fresh_identity = true;
-        }
-        if fresh_identity || !had_settings || healed_url {
+        if fresh_identity || !had_settings {
             write_json_atomic(&settings_path, &settings)?;
         }
         // ADR-009 cleanup: `account.json` / `roster.json` belong to the
@@ -299,18 +257,16 @@ impl LocalStore {
     }
 
     /// Durable identity anchor (2026-10-27 duplicate-directory incident):
-    /// a machine's device id/token live in `settings.json` inside the app
-    /// data dir, which a reinstall wipes — and a wiped identity means a
-    /// NEW id, which registers a SECOND circle-directory entry for the
-    /// same machine (the duplicate row every family member then sees).
-    /// The Windows Credential Manager survives an appdata wipe, so the
-    /// identity is mirrored there: a fresh install restores its old
-    /// identity instead of minting a new one, keeping one directory entry
-    /// per machine — and pairings/trust survive reinstalls too.
+    /// a machine's device id lives in `settings.json` inside the app data
+    /// dir, which a reinstall wipes — and a wiped identity means a NEW id,
+    /// a second machine row in the account list. The Windows Credential
+    /// Manager survives an appdata wipe, so the identity is mirrored there:
+    /// a fresh install restores its old identity instead of minting a new
+    /// one — and the conversation files keyed by it survive reinstalls too.
     ///
     /// Called once at app startup, right after [`LocalStore::load`]:
-    /// - fresh identity (appdata was wiped) → adopt the anchor's
-    ///   id/token when present, persisting them to settings.json;
+    /// - fresh identity (appdata was wiped) → adopt the anchor's id when
+    ///   present, persisting it to settings.json;
     /// - no valid anchor → backfill it with the current identity (this
     ///   is how the existing fleet gets covered); an existing anchor is
     ///   NEVER overwritten — a settings folder cloned from another
@@ -324,19 +280,17 @@ impl LocalStore {
             .ok()
             .flatten()
             .and_then(|blob| serde_json::from_str::<AnchorDoc>(&blob).ok())
-            .filter(|a| is_machine_code(&a.device_id) && !a.device_token.trim().is_empty());
+            .filter(|a| is_machine_code(&a.device_id));
         if self.fresh_identity
             && let Some(anchor) = &anchored
         {
             self.settings.device_id = anchor.device_id.clone();
-            self.settings.device_token = anchor.device_token.clone();
             self.persist_settings()?;
         }
         if anchored.is_none() {
             let current = AnchorDoc {
                 v: 1,
                 device_id: self.settings.device_id.clone(),
-                device_token: self.settings.device_token.clone(),
             };
             if let Ok(blob) = serde_json::to_string(&current) {
                 let _ = creds.save(IDENTITY_ANCHOR_USER, &blob);
@@ -354,11 +308,10 @@ impl LocalStore {
     }
 
     pub fn update_settings(&mut self, patch: AppSettings) -> StoreResult<()> {
-        // Identity is immutable from the UI side (it would strand pairings
-        // and signaling presence); the token rotates only on regeneration.
+        // Identity is immutable from the UI side (it would strand the
+        // account's machine row and the conversation files keyed by it).
         let mut next = patch;
         next.device_id = self.settings.device_id.clone();
-        next.device_token = self.settings.device_token.clone();
         self.settings = next.clone();
         write_json_atomic(&self.dir.join(SETTINGS_FILE), &next)
     }
@@ -388,23 +341,15 @@ mod tests {
         let mut store = LocalStore::load(&dir).unwrap();
         let id = store.settings().device_id.clone();
         assert_eq!(id.len(), 16);
-        assert_eq!(
-            store.settings().signaling_base_url,
-            DEFAULT_SIGNALING_BASE_URL,
-            "accounts-phase default service URL"
-        );
         store
             .update_settings(AppSettings {
-                signaling_base_url: "http://127.0.0.1:38013".into(),
+                device_name: "renamed".into(),
                 ..store.settings().clone()
             })
             .unwrap();
         let reloaded = LocalStore::load(&dir).unwrap();
         assert_eq!(reloaded.settings().device_id, id, "identity survives");
-        assert_eq!(
-            reloaded.settings().signaling_base_url,
-            "http://127.0.0.1:38013"
-        );
+        assert_eq!(reloaded.settings().device_name, "renamed");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -413,8 +358,8 @@ mod tests {
         // Regression (0.4.3): `unwrap_or_default()` mints a random device_id
         // in memory, so the old empty-check never fired and settings.json
         // was not written until a manual settings change — every launch
-        // minted a NEW connection code and device token, silently breaking
-        // saved machines and pairing across restarts.
+        // minted a NEW connection code, silently breaking saved machines
+        // across restarts.
         let dir = temp_dir("first-load-identity");
         let first = LocalStore::load(&dir).unwrap();
         assert!(
@@ -427,20 +372,16 @@ mod tests {
             first.settings().device_id,
             "connection code survives a relaunch with zero settings changes"
         );
-        assert_eq!(
-            second.settings().device_token,
-            first.settings().device_token,
-            "device token survives a relaunch"
-        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn old_settings_files_keep_identity_and_default_the_new_flag() {
         let dir = temp_dir("upgrade");
-        // A pre-accounts settings.json (missing later-added keys): the
-        // serde defaults must kick in instead of the corrupt-file path,
-        // which would have minted a NEW device id.
+        // A pre-accounts settings.json (missing later-added keys, and
+        // carrying keys ADR-020 removed): the serde defaults must kick in
+        // instead of the corrupt-file path, which would have minted a NEW
+        // device id; the removed keys are skipped, never an error.
         std::fs::write(
             dir.join(SETTINGS_FILE),
             serde_json::json!({
@@ -456,19 +397,11 @@ mod tests {
         .unwrap();
         let store = LocalStore::load(&dir).unwrap();
         assert_eq!(store.settings().device_id, "0123456789abcdef");
-        // 0.5.1 migration: a pre-0.5 file (no launch_at_login key) with an
-        // empty URL gets the production default — the empty-URL opt-out
-        // predates anyone choosing it deliberately in 0.5+.
-        assert_eq!(
-            store.settings().signaling_base_url,
-            DEFAULT_SIGNALING_BASE_URL
-        );
-        // ...and the healed value is persisted (not just in memory).
+        assert!(!store.settings().launch_at_login, "default off");
+        assert!(store.settings().room_agent_instructions, "default on");
+        // The identity survives a reload untouched.
         let reloaded = LocalStore::load(&dir).unwrap();
-        assert_eq!(
-            reloaded.settings().signaling_base_url,
-            DEFAULT_SIGNALING_BASE_URL
-        );
+        assert_eq!(reloaded.settings().device_id, "0123456789abcdef");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -484,10 +417,6 @@ mod tests {
             let mut doc = serde_json::json!({
                 "device_id": "0123456789abcdef",
                 "device_name": "old install",
-                "signaling_base_url": "",
-                "default_quality": "balanced",
-                "default_viewer_scale": "fit",
-                "device_token": "aabb",
             });
             for (key, value) in extra.as_object().expect("an object") {
                 doc[key] = value.clone();
@@ -519,91 +448,18 @@ mod tests {
     }
 
     #[test]
-    fn empty_url_heals_to_the_default_on_every_load() {
-        let dir = temp_dir("url-heal");
-        // 0.10.1: a blank URL is never a valid state — the machine would
-        // silently never register and every connect to it would answer
-        // "not online". Every load heals it to the deployed service (the
-        // old "blank = deliberate opt-out" rule died with the circle).
-        std::fs::write(
-            dir.join(SETTINGS_FILE),
-            serde_json::json!({
-                "device_id": "0123456789abcdef",
-                "device_name": "legacy install",
-                "signaling_base_url": "",
-                "default_quality": "balanced",
-                "default_viewer_scale": "fit",
-                "device_token": "aabb",
-                "launch_at_login": false,
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let store = LocalStore::load(&dir).unwrap();
-        assert_eq!(
-            store.settings().signaling_base_url,
-            DEFAULT_SIGNALING_BASE_URL
-        );
-        // ...and the healed value is persisted (not just in memory).
-        let mut reloaded = LocalStore::load(&dir).unwrap();
-        assert_eq!(
-            reloaded.settings().signaling_base_url,
-            DEFAULT_SIGNALING_BASE_URL
-        );
-        // A custom URL (dev server) is never touched.
-        let mut custom = reloaded.settings().clone();
-        custom.signaling_base_url = "http://127.0.0.1:38013".to_owned();
-        reloaded.update_settings(custom).unwrap();
-        let after = LocalStore::load(&dir).unwrap();
-        assert_eq!(
-            after.settings().signaling_base_url,
-            "http://127.0.0.1:38013"
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn whitespace_only_url_heals_too() {
-        // The heal condition is trim()-based; pin the whitespace-only
-        // case so a refactor dropping .trim() cannot pass the suite.
-        let dir = temp_dir("url-heal-space");
-        std::fs::write(
-            dir.join(SETTINGS_FILE),
-            serde_json::json!({
-                "device_id": "0123456789abcdef",
-                "device_name": "space url",
-                "signaling_base_url": "   ",
-                "default_quality": "balanced",
-                "default_viewer_scale": "fit",
-                "device_token": "aabb",
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let store = LocalStore::load(&dir).unwrap();
-        assert_eq!(
-            store.settings().signaling_base_url,
-            DEFAULT_SIGNALING_BASE_URL
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
     fn identity_anchor_restores_identity_after_appdata_wipe() {
         // The 2026-10-27 incident: a reinstall wipes appdata → a minted
-        // new id registers a SECOND circle-directory row for the same
-        // machine. The anchor (Credential Manager survives the wipe)
-        // must restore the old identity instead.
+        // new id registers a SECOND machine row for the same machine.
+        // The anchor (Credential Manager survives the wipe) must restore
+        // the old identity instead.
         let dir = temp_dir("anchor-restore");
         let creds = InMemorySessionStore::default();
-        let (id, token) = {
+        let id = {
             let mut store = LocalStore::load(&dir).unwrap();
             assert!(store.fresh_identity);
             store.adopt_identity_anchor(&creds).unwrap();
-            (
-                store.settings().device_id.clone(),
-                store.settings().device_token.clone(),
-            )
+            store.settings().device_id.clone()
         };
         assert_anchor(&creds, &id);
         // "Reinstall": appdata gone, credential store intact.
@@ -613,7 +469,6 @@ mod tests {
         let mut store = store;
         store.adopt_identity_anchor(&creds).unwrap();
         assert_eq!(store.settings().device_id, id, "old id restored");
-        assert_eq!(store.settings().device_token, token, "old token restored");
         let reloaded = LocalStore::load(&dir).unwrap();
         assert_eq!(reloaded.settings().device_id, id, "restored id persisted");
         std::fs::remove_dir_all(&dir).ok();
@@ -636,7 +491,6 @@ mod tests {
         // adopting must NOT overwrite this machine's anchor.
         let mut foreign = store.settings().clone();
         foreign.device_id = "1111111111111111".to_owned();
-        foreign.device_token = "2222".to_owned();
         write_json_atomic(&dir.join(SETTINGS_FILE), &foreign).unwrap();
         let mut store = LocalStore::load(&dir).unwrap();
         assert!(!store.fresh_identity);
@@ -653,7 +507,6 @@ mod tests {
             .expect("anchor saved");
         let anchor: AnchorDoc = serde_json::from_str(&blob).unwrap();
         assert_eq!(anchor.device_id, device_id);
-        assert!(!anchor.device_token.is_empty());
     }
 
     #[test]
