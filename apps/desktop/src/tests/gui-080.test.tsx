@@ -1,7 +1,8 @@
 /** 0.8.0 GUI tests: the top menu bar's open/pick behavior (the circle
- * toast and Add-machine item died with ADR-009). */
+ * toast and Add-machine item died with ADR-009; Diagnostics and "Trusted
+ * machines…" with ADR-020). */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MenuBar } from "../components/MenuBar";
 
 afterEach(cleanup);
@@ -17,7 +18,6 @@ describe("MenuBar (File / Config / Help)", () => {
         version="0.10.0"
         onOpenConfig={() => picks.config?.()}
         onAbout={picks.about ?? noop}
-        onDiagnostics={noop}
         onCheckForUpdates={picks.checkUpdates ?? noop}
         onQuit={picks.quit ?? noop}
       />,
@@ -43,7 +43,7 @@ describe("MenuBar (File / Config / Help)", () => {
   it("closes on click-outside", () => {
     renderBar();
     fireEvent.click(screen.getByRole("button", { name: "File" }));
-    expect(screen.getByRole("menuitem", { name: "Quit DeepFlux" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "Quit DeepClaw" })).toBeTruthy();
     fireEvent.mouseDown(document.body);
     expect(screen.queryByRole("menu")).toBeNull();
   });
@@ -61,7 +61,26 @@ describe("MenuBar (File / Config / Help)", () => {
     const quit = vi.fn();
     renderBar({ quit });
     fireEvent.click(screen.getByRole("button", { name: "File" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Quit DeepFlux" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Quit DeepClaw" }));
     expect(quit).toHaveBeenCalled();
+  });
+
+  it("offers no Diagnostics and no Trusted machines: both went with the engine (ADR-020)", () => {
+    // Each item's label (the first span — the second, when there is one,
+    // is the right-aligned hint).
+    const labels = (menu: HTMLElement) =>
+      within(menu).getAllByRole("menuitem").map((item) => item.querySelector("span")?.textContent);
+    renderBar();
+    fireEvent.click(screen.getByRole("button", { name: "Help" }));
+    expect(labels(screen.getByRole("menu"))).toEqual([
+      "About DeepClaw",
+      "Check for updates…",
+      "Open website",
+    ]);
+    expect(screen.queryByRole("menuitem", { name: /Diagnostics/ })).toBeNull();
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "Config" }));
+    expect(labels(screen.getByRole("menu"))).toEqual(["Settings…", "Advanced…"]);
+    expect(screen.queryByRole("menuitem", { name: /Trusted machines/ })).toBeNull();
   });
 });

@@ -7,14 +7,14 @@
  * mocked: the swarm state and the account verbs are set per test.
  *
  * Two doubles stand in for the Tauri event bridge. `@tauri-apps/api/event`
- * is mocked with a controllable bus — but vitest skips a manual mock while
- * an import of the same module is pending (its callstack guard), and
- * useEngine fires nine dynamic imports of it in one burst: the first gets
- * the mock, the other eight the REAL module. So each test also puts
- * Tauri's own test bridge on `window` (`mockIPC`, events on), which is all
- * the real `listen` needs. That object is also what App takes for "the
- * bridge is present", so a settled mount always reads as bridge present;
- * the no-bridge case is asserted on the first paint only.
+ * is mocked with a controllable bus — every listener the hooks install
+ * lands there, the lazily imported ones included (the notice line's and
+ * useSwarm's: no two of those imports are ever in flight at once, so
+ * vitest hands each the mock). Each test also puts Tauri's own test bridge
+ * on `window` (`mockIPC`, events on — all the real `listen` would need,
+ * should a lazy import ever miss the mock). That object is also what App
+ * takes for "the bridge is present", so a settled mount always reads as
+ * bridge present; the no-bridge case is asserted on the first paint only.
  *
  * jsdom does not perform a form's implicit submission on Enter (probed),
  * so "Enter submits" is covered through the form's submit event — the
@@ -68,9 +68,6 @@ vi.mock("../ipc", () => ({
     getSettings: vi.fn(async () => {
       throw new Error("no bridge");
     }),
-    engineStatus: vi.fn(async () => {
-      throw new Error("no bridge");
-    }),
     agentStatus: vi.fn(async () => {
       throw new Error("no bridge");
     }),
@@ -87,23 +84,12 @@ vi.mock("../ipc", () => ({
       throw new Error("no bridge");
     }),
     chatHistory: vi.fn(async () => []),
-    pairingsList: vi.fn(async () => []),
     swarmStatus: vi.fn(),
     accountLogin: vi.fn(async () => {}),
     accountSignup: vi.fn(async () => {}),
     accountLogout: vi.fn(async () => {}),
   },
-  EVENT: {
-    state: "engine://state",
-    consent: "engine://consent",
-    sessionEstablished: "engine://session-established",
-    sessionEnded: "engine://session-ended",
-    peer: "engine://peer",
-    caps: "engine://caps",
-    diagnostics: "engine://diagnostics",
-    error: "engine://error",
-    info: "engine://info",
-  },
+  EVENT: { info: "engine://info" },
   ASSISTANT_EVENT: {
     message: "assistant://message",
     tool: "assistant://tool",
@@ -182,7 +168,7 @@ describe("AccountGate (the card on its own)", () => {
 
   it("signed out: the brand, a Sign in heading, user name + password, one primary verb, the create switch", () => {
     card(notJoined);
-    expect(screen.getByRole("heading", { name: "DeepFlux" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "DeepClaw" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Sign in" })).toBeTruthy();
     const userName = screen.getByLabelText("User name");
     const password = screen.getByLabelText("Password");
@@ -345,7 +331,7 @@ describe("AccountGate (the card on its own)", () => {
   it("no state yet: the quiet card only says it is checking", () => {
     card(null);
     expect(screen.getByRole("status").textContent).toBe("Checking…");
-    expect(screen.getByRole("heading", { name: "DeepFlux" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "DeepClaw" })).toBeTruthy();
     expect(screen.queryByRole("button")).toBeNull();
     expect(screen.queryByLabelText("User name")).toBeNull();
   });
@@ -371,8 +357,7 @@ describe("App behind the gate", () => {
     expect(rail()).toBeNull();
     expect(screen.queryByRole("menubar", { name: "Application menu" })).toBeNull();
     expect(screen.queryByRole("button", { name: "File" })).toBeNull();
-    // The app's own inputs (connect box, assistant) are not on the page.
-    expect(screen.queryByLabelText("Connection code")).toBeNull();
+    // The app's own input (the assistant) is not on the page.
     expect(screen.queryByLabelText("Message the assistant")).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
   });
@@ -455,7 +440,7 @@ describe("App behind the gate", () => {
     expect(screen.getByRole("menubar", { name: "Application menu" })).toBeTruthy();
     expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
     expect(screen.queryByText("Checking…")).toBeNull();
-    // The app's hooks keep settling after unmount, and useEngine's late
+    // The app's hooks keep settling after unmount, and their late
     // listeners need the bridge object (file note) — put it back now that
     // the first paint is on record.
     view.unmount();

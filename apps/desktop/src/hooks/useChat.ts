@@ -1,7 +1,8 @@
 /**
  * useChat: conversation state for one machine (RD-022). Loads persisted
  * history, appends live `engine://chat` events for that machine, and sends
- * through `chat_send` (which routes in-session or via the sealed inbox).
+ * through `chat_send` (ADR-020: over the account's chat — the session wire
+ * and the sealed inbox are gone).
  *
  * ADR-019 step 4: a machine is named by its KEY — its device code, or the
  * installation id of one that shares no screen. The backend matches a key
@@ -93,10 +94,9 @@ export interface ChatBinding {
   lines: ChatLine[];
   sending: boolean;
   /** Send a line to this machine. `toAgent` addresses the peer's
-   * assistant (the AgentChat box): over a live session with that machine,
-   * or — for a machine of this room — as a direct message over the room's
-   * chat (ADR-019 step 3). For any other machine out of a session the
-   * backend refuses, and the reason is thrown. */
+   * assistant (the AgentChat box): as a direct message over the room's
+   * chat (ADR-019 step 3). A machine the chat does not reach is refused
+   * by the backend, and the reason is thrown. */
   send: (text: string, toAgent?: boolean) => Promise<void>;
   refresh: () => Promise<void>;
 }

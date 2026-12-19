@@ -41,9 +41,8 @@ vi.mock("../ipc", () => ({
     roomsState: vi.fn(),
     roomsSend: vi.fn(async () => {}),
     roomsRotate: vi.fn(async () => {}),
-    pairingsList: vi.fn(),
   },
-  EVENT: {},
+  EVENT: { info: "engine://info" },
   ASSISTANT_EVENT: "assistant://log",
   CHAT_EVENT: "engine://chat",
   UPDATE_EVENT: "update://state",
@@ -554,14 +553,8 @@ describe("MachinesRail human-chat entry (ADR-013 D4/P3)", () => {
     render(
       <MachinesRail
         machines={[]}
-        thisCode="0123456789abcdef"
         thisName={null}
-        hostState="Online"
-        sharing={false}
         onPick={() => {}}
-        onConnect={() => {}}
-        onShare={() => {}}
-        onStopShare={() => {}}
         {...over}
       />,
     );

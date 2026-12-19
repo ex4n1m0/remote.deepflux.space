@@ -1,30 +1,20 @@
 /**
  * IPC wrappers: typed Tauri `invoke` calls. The ONLY bridge between the
- * React tree and the Rust engine. Commands and payloads are metadata
+ * React tree and the Rust app. Commands and payloads are metadata
  * (strings/numbers) — frames never cross here (invariant 1).
  */
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AccountMachine,
-  DirectoryMachine,
-  EngineStatus,
   HumanRoomState,
   Identity,
-  MonitorInfo,
-  PairingInfo,
   Settings,
   SwarmState,
 } from "./types";
 
+/** ADR-020: the remote-control engine is gone — with it every engine event
+ * but the notice line, a plain information line (`{ message }`). */
 export const EVENT = {
-  state: "engine://state",
-  consent: "engine://consent",
-  sessionEstablished: "engine://session-established",
-  sessionEnded: "engine://session-ended",
-  peer: "engine://peer",
-  caps: "engine://caps",
-  diagnostics: "engine://diagnostics",
-  error: "engine://error",
   info: "engine://info",
 } as const;
 
@@ -109,41 +99,8 @@ export const api = {
   getSettings: (): Promise<Settings> => invoke("get_settings"),
   setSettings: (patch: Settings): Promise<Settings> => invoke("set_settings", { patch }),
 
-  engineStart: (): Promise<EngineStatus> => invoke("engine_start"),
-  engineStatus: (): Promise<EngineStatus> => invoke("engine_status"),
-
-  hostStart: (): Promise<void> => invoke("host_start"),
-  hostStop: (): Promise<void> => invoke("host_stop"),
-  controllerStart: (): Promise<void> => invoke("controller_start"),
-  controllerStop: (): Promise<void> => invoke("controller_stop"),
-
-  connect: (code: string, agent = false): Promise<void> =>
-    invoke("connect", { args: { code, agent } }),
-  cancelConnect: (): Promise<void> => invoke("cancel_connect"),
-  disconnect: (): Promise<void> => invoke("disconnect"),
-  // Attach the viewer to a live agent session (monitor what the agent
-  // does) — the same session, just the visual on top; the host streams
-  // again. viewer_hide detaches: chat-only, host streaming back off.
-  viewerShow: (): Promise<void> => invoke("viewer_show"),
-  viewerHide: (): Promise<void> => invoke("viewer_hide"),
-
-  consentAccept: (remember: boolean): Promise<void> => invoke("consent_accept", { remember }),
-  consentReject: (): Promise<void> => invoke("consent_reject"),
-
-  // Trusted machines (ADR-005 §5 revocation, wired by ADR-006; names +
-  // rename per ADR-009 — this list IS the machine list).
-  pairingsList: (): Promise<PairingInfo[]> => invoke("pairings_list"),
-  pairingRemove: (code: string): Promise<void> => invoke("pairing_remove", { code }),
-  pairingRename: (code: string, name: string): Promise<void> =>
-    invoke("pairing_rename", { code, name }),
-
-  // ADR-010 discovery list: the sealed circle directory, decrypted.
-  directoryMachines: (): Promise<DirectoryMachine[]> => invoke("directory_machines"),
-  directoryRefresh: (): Promise<void> => invoke("directory_refresh"),
-
-  // ADR-013 P2 account directory: the website account's machines (the
-  // connectable discovery source — replaces the circle directory rows in
-  // the rail).
+  // ADR-013 P2 account directory: the website account's machines — the
+  // rail's machine list (ADR-020: the pairing list is gone).
   accountDirectoryMachines: (): Promise<AccountMachine[]> => invoke("account_directory_machines"),
 
   // ADR-020 "Agent Listens": the person's per-machine switch on THIS machine
@@ -152,16 +109,6 @@ export const api = {
   agentListenList: (): Promise<string[]> => invoke("agent_listen_list"),
   agentListenSet: (key: string, on: boolean): Promise<string[]> =>
     invoke("agent_listen_set", { key, on }),
-
-  setQuality: (preset: string): Promise<void> =>
-    invoke("set_quality", { args: { preset } }),
-  selectMonitor: (monitorId: string): Promise<void> =>
-    invoke("select_monitor", { args: { monitor_id: monitorId } }),
-  listMonitors: (): Promise<{ host: MonitorInfo[]; peer: MonitorInfo[] }> =>
-    invoke("list_monitors"),
-
-  viewerSetScale: (scale: string): Promise<void> => invoke("viewer_set_scale", { scale }),
-  viewerToggleFullscreen: (): Promise<void> => invoke("viewer_toggle_fullscreen"),
 
   // In-app assistant (ADR-005). ADR-020: no configure call — the model key
   // and the model are the account server's, and the app never sees them.
@@ -182,32 +129,19 @@ export const api = {
   updateInstall: (): Promise<void> => invoke("update_install"),
   updateDismiss: (): Promise<void> => invoke("update_dismiss"),
 
-  // Machine chat + pairing (RD-022/RD-023).
+  // Machine chat (RD-022).
   chatSend: (code: string, text: string, agent: boolean): Promise<void> =>
     invoke("chat_send", { args: { code, text, agent } }),
   chatHistory: (code: string): Promise<ChatLine[]> => invoke("chat_history", { code }),
 
-  // Swarm enrollment (ADR-013): join shows the userCode via the state
-  // event; cancel abandons the poll; claimAnswer resolves the gate (a)
-  // account-claim prompt (Allow binds, Deny frees the code); leave drops
-  // the LOCAL membership (the website dashboard's revoke stays
-  // authoritative); rekey mints a fresh device identity (gate (d)
-  // recovery — new installation id, fresh enrollment).
-  swarmStatus: (): Promise<SwarmState> => invoke("swarm_status"),
-  swarmJoin: (): Promise<void> => invoke("swarm_join"),
-  swarmCancelJoin: (): Promise<void> => invoke("swarm_cancel_join"),
-  swarmClaimAnswer: (accept: boolean): Promise<void> => invoke("swarm_claim_answer", { accept }),
-  swarmRekey: (): Promise<string> => invoke("swarm_rekey"),
-  swarmLeave: (): Promise<void> => invoke("swarm_leave"),
-
   // Account sign-in (ADR-019): the window shows the sign-in card and
-  // nothing else until it succeeds. The pairing-code bindings above stay
-  // for the Rust side; the window no longer starts them. login/signup
-  // return once the sign-in thread is spawned — the outcome arrives as a
-  // swarm://state event (joined / failed / confirm_move), and a rejection
-  // here means an invalid field. The password crosses as a command
-  // argument and goes no further on this side: never stored, logged, or
-  // kept in state. logout leaves the account (state becomes not_joined).
+  // nothing else until it succeeds. login/signup return once the sign-in
+  // thread is spawned — the outcome arrives as a swarm://state event
+  // (joined / failed / confirm_move), and a rejection here means an invalid
+  // field. The password crosses as a command argument and goes no further
+  // on this side: never stored, logged, or kept in state. logout leaves the
+  // account (state becomes not_joined).
+  swarmStatus: (): Promise<SwarmState> => invoke("swarm_status"),
   accountLogin: (userName: string, password: string, moveOther: boolean): Promise<void> =>
     invoke("account_login", { userName, password, moveOther }),
   accountSignup: (userName: string, password: string, displayName: string): Promise<void> =>
@@ -223,8 +157,3 @@ export const api = {
   roomsSend: (text: string): Promise<void> => invoke("rooms_send", { text }),
   roomsRotate: (): Promise<void> => invoke("rooms_rotate"),
 };
-
-/** Normalize a pasted connection code (trim, lowercase). */
-export function normalizeCode(raw: string): string {
-  return raw.trim().toLowerCase();
-}

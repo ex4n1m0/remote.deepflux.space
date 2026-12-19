@@ -1,13 +1,11 @@
 /** Agent chat box: YOUR line to the peer machine's assistant, and its
- * replies — in its own box, separate from the human Conversation. It is
- * on a machine's page while a live session with that machine is ongoing,
- * and — for a machine of this room — whenever this machine's room chat
- * is up: the message then travels as a direct message between the two
- * chat nodes (ADR-019 step 3). A message that could not be sent says so
- * under the box, and the text comes back.
+ * replies — in its own box, separate from the human chat. It is on a
+ * machine's page whenever this machine's room chat is up: the message
+ * then travels as a direct message between the two chat nodes (ADR-019
+ * step 3; ADR-020: there is no screen session any more). A message that
+ * could not be sent says so under the box, and the text comes back.
  * Give the assistant instructions; it executes them ON that machine and
- * answers here. Attach the visual ("Show the screen" on the session
- * card) to watch what it does; closing that window returns here.
+ * answers here.
  *
  * ADR-019 step 4: the box also shows what the OTHER side's assistant asked
  * THIS machine's assistant, and its answer — said to be the assistants',

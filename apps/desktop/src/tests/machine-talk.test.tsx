@@ -1,14 +1,15 @@
 /** A talk with a machine's agent, on the machine's page (ADR-019 step 3,
- * jsdom + testing-library). A machine of THIS room answers its agent box
- * with no screen session: the message travels as a direct message between
- * the two chat nodes, over this machine's room chat. So the page of such a
- * machine shows the agent box whenever the room chat is up, one line while
- * it is not, and neither the session-only "Agent" verb nor the pairing-based
- * human conversation. A message that could not be sent says so under the
- * box and comes back. And the room pane never shows a line of another room
- * — a direct message is not the room's.
+ * jsdom + testing-library). A machine of the account answers its agent box
+ * over this machine's room chat: the message travels as a direct message
+ * between the two chat nodes. So the page of such a machine is its name and
+ * state, then the agent box whenever the room chat is up, and one line
+ * while it is not — and nothing else (ADR-020: the remote-control engine is
+ * gone, so no Control, no "Show screen", no Agent dial, no code). A message
+ * that could not be sent says so under the box and comes back. And the room
+ * pane never shows a line of another room — a direct message is not the
+ * room's.
  *
- * The doubles are the room-gate.test ones (see that file's note). */
+ * The doubles are the account-gate.test ones (see that file's note). */
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
@@ -25,7 +26,7 @@ import { api } from "../ipc";
 import type { ChatBinding } from "../hooks/useChat";
 import type { ChatLine } from "../ipc";
 import { useHumanRooms } from "../hooks/useHumanRooms";
-import type { AccountMachine, HumanRoomState, PairingInfo, SwarmState } from "../types";
+import type { AccountMachine, HumanRoomState, SwarmState } from "../types";
 
 // A controllable event bus (the human-rooms.test doctrine): every listener
 // the hooks install lands here, so a test can push a state the way the Rust
@@ -71,9 +72,6 @@ vi.mock("../ipc", () => ({
     getSettings: vi.fn(async () => {
       throw new Error("no bridge");
     }),
-    engineStatus: vi.fn(async () => {
-      throw new Error("no bridge");
-    }),
     agentStatus: vi.fn(async () => {
       throw new Error("no bridge");
     }),
@@ -93,23 +91,12 @@ vi.mock("../ipc", () => ({
     roomsRotate: vi.fn(async () => {}),
     chatHistory: vi.fn(async () => []),
     chatSend: vi.fn(async () => {}),
-    pairingsList: vi.fn(async () => []),
     swarmStatus: vi.fn(),
     accountLogin: vi.fn(async () => {}),
     accountSignup: vi.fn(async () => {}),
     accountLogout: vi.fn(async () => {}),
   },
-  EVENT: {
-    state: "engine://state",
-    consent: "engine://consent",
-    sessionEstablished: "engine://session-established",
-    sessionEnded: "engine://session-ended",
-    peer: "engine://peer",
-    caps: "engine://caps",
-    diagnostics: "engine://diagnostics",
-    error: "engine://error",
-    info: "engine://info",
-  },
+  EVENT: { info: "engine://info" },
   ASSISTANT_EVENT: {
     message: "assistant://message",
     tool: "assistant://tool",
@@ -201,31 +188,15 @@ const laptop: AccountMachine = {
 };
 
 describe("machineTalk — what a machine's page carries", () => {
-  const of = (inRoom: boolean | undefined, sessionLive: boolean, roomChatUp: boolean) =>
-    machineTalk({ inRoom, sessionLive, roomChatUp });
+  const of = (roomChatUp: boolean) => machineTalk({ roomChatUp });
 
-  it("a machine of this room: the agent box over the room's chat, with no session", () => {
-    expect(of(true, false, true)).toEqual({ kind: "agent", over: "room" });
+  it("this machine's room chat up: the agent box, over the room's chat", () => {
+    expect(of(true)).toEqual({ kind: "agent" });
   });
 
-  it("the same machine in a live session: the agent box rides the session", () => {
-    expect(of(true, true, true)).toEqual({ kind: "agent", over: "session" });
-    expect(of(true, true, false)).toEqual({ kind: "agent", over: "session" });
-  });
-
-  it("a machine of this room while this machine's room chat is not up: one line, and no human conversation", () => {
-    expect(of(true, false, false)).toEqual({ kind: "waiting" });
+  it("while this machine's room chat is not up: one line, and no box", () => {
+    expect(of(false)).toEqual({ kind: "waiting" });
     expect(TALK_WAITING).toBe("answers once this room's chat is up.");
-  });
-
-  it("a machine of this room that is PAIRED too (the usual case after one Control) is a machine of this room", () => {
-    expect(of(true, false, true)).toEqual({ kind: "agent", over: "room" });
-  });
-
-  it("any other machine: the human conversation, and the agent box only in a session", () => {
-    expect(of(false, false, true)).toEqual({ kind: "conversation" });
-    expect(of(undefined, false, true)).toEqual({ kind: "conversation" });
-    expect(of(false, true, false)).toEqual({ kind: "agent", over: "session" });
   });
 });
 
@@ -279,47 +250,47 @@ describe("AgentChat — a message that could not be sent", () => {
 describe("a machine's page in the app (ADR-019 step 3)", () => {
   const rail = () => screen.getByRole("navigation", { name: "Machines" });
   const agentBox = () => screen.queryByLabelText("Assistant on the remote machine");
-  const humanBox = () => screen.queryByLabelText("Chat message");
   const waitingLine = () => screen.queryByText(`LAPTOP ${TALK_WAITING}`);
 
-  /** Signed in, in a room, with LAPTOP in the room's machine list; its page is open. */
-  const roomApp = async (roomState: HumanRoomState = roomJoined) => {
+  /** Signed in, the account's chat up, with LAPTOP in the account's machine list. */
+  const accountApp = async (roomState: HumanRoomState = roomJoined, machines = [self, laptop]) => {
     vi.mocked(api.roomsState).mockResolvedValue(roomState);
-    vi.mocked(api.accountDirectoryMachines).mockResolvedValue([self, laptop]);
+    vi.mocked(api.accountDirectoryMachines).mockResolvedValue(machines);
     render(<App />);
     await screen.findByRole("heading", { name: "Human chat" });
     fireEvent.click(await within(rail()).findByRole("button", { name: "LAPTOP" }));
     await screen.findByRole("heading", { name: "LAPTOP" });
   };
+  const roomApp = async (roomState: HumanRoomState = roomJoined) => accountApp(roomState);
 
-  it("a machine of this room: its agent box is on its page with no session — no Agent verb, no human conversation", async () => {
+  it("a picked machine's page is its name and state, then its agent box — with no remote-control verb and no code (ADR-020)", async () => {
     await roomApp();
+    expect(screen.getByRole("heading", { name: "LAPTOP" })).toBeTruthy();
+    // Online: the account's list saw it now.
+    expect(screen.getByText("online")).toBeTruthy();
     expect(agentBox()).toBeTruthy();
     expect(screen.getByText("LAPTOP's assistant")).toBeTruthy();
     expect(screen.getByText("Tell LAPTOP's assistant what to do.")).toBeTruthy();
-    const actions = document.querySelector(".machine-actions") as HTMLElement;
-    // The session-only verb is gone: the box is right there. Control stays.
-    expect(within(actions).queryByRole("button", { name: "Agent" })).toBeNull();
-    expect(within(actions).getByRole("button", { name: "Control" })).toBeTruthy();
-    // People in a room talk in the room: no pairing-based conversation here.
-    expect(humanBox()).toBeNull();
+    // The engine's verbs are gone from the page…
+    expect(screen.queryByRole("button", { name: "Control" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Show screen" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Agent" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Forget/ })).toBeNull();
+    // …and so is everything that addressed a screen: no machine code, no
+    // copy chip, no "no screen" chip — not even an action block.
+    expect(document.querySelector(".machine-actions")).toBeNull();
+    expect(document.querySelector(".machine-head .code, .machine-head .code-chip")).toBeNull();
+    expect(screen.queryByLabelText("Copy machine code")).toBeNull();
+    expect(screen.queryByText("no screen")).toBeNull();
+    expect(screen.queryByText(laptop.signaling_device_id!)).toBeNull();
     expect(waitingLine()).toBeNull();
   });
 
-  it("a machine of this room that is paired too (after one Control) has the box with no session", async () => {
-    vi.mocked(api.pairingsList).mockResolvedValue([
-      { code: "11275e319b21a48c", created_ms: 1, pending_ack: false, role: "controller", name: "LAPTOP" },
-    ]);
-    try {
-      await roomApp();
-      expect(agentBox()).toBeTruthy();
-      expect(humanBox()).toBeNull();
-      const actions = document.querySelector(".machine-actions") as HTMLElement;
-      expect(within(actions).queryByRole("button", { name: "Agent" })).toBeNull();
-      expect(within(actions).getByRole("button", { name: "Control" })).toBeTruthy();
-    } finally {
-      vi.mocked(api.pairingsList).mockResolvedValue([]);
-    }
+  it("a machine the account has not seen for a while is said to be offline", async () => {
+    await accountApp(roomJoined, [self, { ...laptop, last_seen_at_ms: 1 }]);
+    expect(screen.getByText("offline")).toBeTruthy();
+    expect(screen.queryByText("online")).toBeNull();
+    expect(agentBox()).toBeTruthy();
   });
 
   it("typing in that box reaches chat_send with the agent flag — the direct message", async () => {
@@ -351,7 +322,6 @@ describe("a machine's page in the app (ADR-019 step 3)", () => {
   it("while this machine's room chat is not up, the page says so in one line and has no box", async () => {
     await roomApp({ ...roomJoined, room: null, status: "connecting" });
     expect(agentBox()).toBeNull();
-    expect(humanBox()).toBeNull();
     const line = waitingLine();
     expect(line).toHaveProperty("tagName", "P");
     expect(line?.getAttribute("role")).toBe("status");
@@ -368,10 +338,10 @@ describe("a machine's page in the app (ADR-019 step 3)", () => {
 });
 
 // ADR-019 step 4 — the owner's ruling of 2026-12-12: sharing is about the
-// screen only. A machine of this room that shares no screen is a machine of
-// the room like any other: one row, a page with the agent box, and no
-// Control. It is addressed by its installation id.
-describe("a machine of this room that shares no screen (ADR-019 step 4)", () => {
+// screen only. A machine of this account that the account's list names no
+// code for is a machine of the account like any other: one row, and a page
+// with the agent box. It is addressed by its installation id.
+describe("a machine of this account that the list names no code for (ADR-019 step 4)", () => {
   const rail = () => screen.getByRole("navigation", { name: "Machines" });
   const agentBox = () => screen.queryByLabelText("Assistant on the remote machine");
   /** Its key: an installation id with an L in it — base58 keeps its case. */
@@ -388,12 +358,11 @@ describe("a machine of this room that shares no screen (ADR-019 step 4)", () => 
     fireEvent.change(input, { target: { value: text } });
     fireEvent.keyDown(input, { key: "Enter" });
   };
-  /** Signed in, in the room, with STUDY-PC in the room's machine list; its
-   * page is opened from the rail. */
-  const open = async (pairings: PairingInfo[] = []) => {
+  /** Signed in, the account's chat up, with STUDY-PC in the account's
+   * machine list; its page is opened from the rail. */
+  const open = async () => {
     vi.mocked(api.roomsState).mockResolvedValue(roomJoined);
     vi.mocked(api.accountDirectoryMachines).mockResolvedValue([self, bare]);
-    vi.mocked(api.pairingsList).mockResolvedValue(pairings);
     render(<App />);
     await screen.findByRole("heading", { name: "Human chat" });
     fireEvent.click(await within(rail()).findByRole("button", { name: "STUDY-PC" }));
@@ -405,18 +374,18 @@ describe("a machine of this room that shares no screen (ADR-019 step 4)", () => 
     vi.mocked(api.chatSend).mockReset().mockResolvedValue(undefined);
   });
 
-  it("has a row and a page with the agent box — and no Control and no code", async () => {
+  it("has a row and a page with the agent box — and no Control, no Forget and no code", async () => {
     await open();
     expect(within(rail()).getByText("STUDY-PC")).toBeTruthy();
     expect(within(rail()).queryByRole("button", { name: "Control STUDY-PC" })).toBeNull();
+    expect(within(rail()).queryByRole("button", { name: /^Forget/ })).toBeNull();
     expect(agentBox()).toBeTruthy();
     expect(screen.getByText("STUDY-PC's assistant")).toBeTruthy();
-    // In place of the code chip: said that it shares no screen.
-    expect(screen.getByText("no screen")).toBeTruthy();
+    // ADR-020: nothing on the page speaks of screens — no code chip, and
+    // not the "no screen" chip that stood in its place either.
     expect(document.querySelector(".machine-head .code-chip")).toBeNull();
-    const actions = document.querySelector(".machine-actions") as HTMLElement;
-    expect(within(actions).queryByRole("button", { name: "Control" })).toBeNull();
-    expect(within(actions).queryByRole("button", { name: "Agent" })).toBeNull();
+    expect(screen.queryByText("no screen")).toBeNull();
+    expect(document.querySelector(".machine-actions")).toBeNull();
   });
 
   it("its talk goes by its installation id, as the machine spells it", async () => {
@@ -425,29 +394,6 @@ describe("a machine of this room that shares no screen (ADR-019 step 4)", () => 
     type("what is your uptime");
     await waitFor(() => expect(api.chatSend).toHaveBeenCalledWith(key, "what is your uptime", true));
     expect(within(agentBox()!).queryByRole("alert")).toBeNull();
-  });
-
-  it("a machine that STOPPED sharing keeps its pairing's row: one row, trusted, no Control, Forget kept", async () => {
-    await open([
-      {
-        code: "11275e319b21a48c",
-        created_ms: 1,
-        pending_ack: false,
-        role: "controller",
-        name: "STUDY-PC",
-        account_installation: key,
-      },
-    ]);
-    expect(await within(rail()).findAllByRole("button", { name: "STUDY-PC" })).toHaveLength(1);
-    expect(within(rail()).queryByRole("button", { name: "Control STUDY-PC" })).toBeNull();
-    expect(rail().querySelector(".trusted-shield")).toBeTruthy();
-    // …and said to share no screen: the assistant is the way to it.
-    expect(rail().querySelector('.dir-tag[title^="Shares no screen"]')).toBeTruthy();
-    // The code it no longer shares is not shown; the pairing can still be forgotten.
-    expect(document.querySelector(".machine-head .code-chip")).toBeNull();
-    expect(within(rail()).queryByText("11275e319b21a48c")).toBeNull();
-    expect(screen.getByRole("button", { name: "Forget STUDY-PC" })).toBeTruthy();
-    expect(agentBox()).toBeTruthy();
   });
 
   it("their assistant's ask to ours is in the box, said to be the assistant's; our own ask is never shown twice", async () => {

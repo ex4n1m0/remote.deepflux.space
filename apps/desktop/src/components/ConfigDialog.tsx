@@ -1,16 +1,14 @@
 /** Config modal (0.8.0 GUI restructure): everything configurable, one
- * place, opened from the Config menu. Reuses the existing sections
- * (SettingsPanel, TrustedMachinesSection); ADR-013 adds the account
- * section. ADR-020: the Assistant section is gone — the one model key and
- * the model are the account server's and never reach the app, so there is
- * nothing for a user to configure here. Esc and the backdrop close it. */
+ * place, opened from the Config menu. Two sections (ADR-020): the settings
+ * form (SettingsPanel) and the account section (ADR-013). The trusted
+ * machines section went with the pairing list. Esc and the backdrop close
+ * it. */
 import { useEffect, useRef } from "react";
-import { SettingsPanel } from "./IdentityCard";
-import { TrustedMachinesSection } from "./TrustedMachines";
+import { SettingsPanel } from "./SettingsPanel";
 import { SWARM_DASHBOARD_URL, swarmStatusLine } from "../state/swarm";
 import type { Settings, SwarmState } from "../types";
 
-export type ConfigSection = "settings" | "trusted" | "swarm";
+export type ConfigSection = "settings" | "swarm";
 
 export interface ConfigDialogProps {
   open: boolean;
@@ -18,7 +16,6 @@ export interface ConfigDialogProps {
   settings: Settings | null;
   onSaveSettings: (patch: Settings) => Promise<Settings | null>;
   version: string | null;
-  onRevokedTrusted: () => void;
   /** ADR-013 / ADR-019: account membership state + the sign-out verb. */
   swarm: SwarmState | null;
   onSignOut: () => void;
@@ -27,7 +24,6 @@ export interface ConfigDialogProps {
 
 const SECTION_IDS: Array<{ id: ConfigSection; label: string }> = [
   { id: "settings", label: "Settings" },
-  { id: "trusted", label: "Trusted machines" },
   { id: "swarm", label: "Advanced" },
 ];
 
@@ -37,7 +33,6 @@ export function ConfigDialog({
   settings,
   onSaveSettings,
   version,
-  onRevokedTrusted,
   swarm,
   onSignOut,
   onClose,
@@ -115,9 +110,6 @@ export function ConfigDialog({
               version={version}
               initiallyOpen
             />
-          </section>
-          <section id={sectionAnchor("trusted")}>
-            <TrustedMachinesSection onRevoked={onRevokedTrusted} />
           </section>
           <section id={sectionAnchor("swarm")}>
             <SwarmSection state={swarm} onSignOut={onSignOut} />

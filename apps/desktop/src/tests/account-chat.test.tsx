@@ -54,9 +54,6 @@ vi.mock("../ipc", () => ({
     getSettings: vi.fn(async () => {
       throw new Error("no bridge");
     }),
-    engineStatus: vi.fn(async () => {
-      throw new Error("no bridge");
-    }),
     agentStatus: vi.fn(async () => {
       throw new Error("no bridge");
     }),
@@ -75,23 +72,12 @@ vi.mock("../ipc", () => ({
     roomsSend: vi.fn(async () => {}),
     roomsRotate: vi.fn(async () => {}),
     chatHistory: vi.fn(async () => []),
-    pairingsList: vi.fn(async () => []),
     swarmStatus: vi.fn(),
     accountLogin: vi.fn(async () => {}),
     accountSignup: vi.fn(async () => {}),
     accountLogout: vi.fn(async () => {}),
   },
-  EVENT: {
-    state: "engine://state",
-    consent: "engine://consent",
-    sessionEstablished: "engine://session-established",
-    sessionEnded: "engine://session-ended",
-    peer: "engine://peer",
-    caps: "engine://caps",
-    diagnostics: "engine://diagnostics",
-    error: "engine://error",
-    info: "engine://info",
-  },
+  EVENT: { info: "engine://info" },
   ASSISTANT_EVENT: {
     message: "assistant://message",
     tool: "assistant://tool",
@@ -284,19 +270,26 @@ describe("the account's chat opens with the sign-in (ADR-020)", () => {
 
   it("picking a machine in the rail leaves the chat for that machine's page", async () => {
     vi.mocked(api.roomsState).mockResolvedValue(roomJoined);
-    vi.mocked(api.pairingsList).mockResolvedValue([
+    vi.mocked(api.accountDirectoryMachines).mockResolvedValue([
       {
-        code: "0123456789abcdef",
-        created_ms: 1,
-        pending_ack: false,
-        role: "host",
-        name: "MOMS-PC",
+        installation_id: "7Qz2yBhrVbYhAKYbSGGtQpEAxaY1eLoRgu8w1qWqBnFM1",
+        label: "ZRTZ3080",
+        last_seen_at_ms: 1,
+        signaling_device_id: "02375c66e2ac993d",
+        is_self: true,
+      },
+      {
+        installation_id: "LeAMpVF5rNPLbCkWdKJhYtgxXsUeZaQvRfMEnIcDpSq",
+        label: "MOMS-PC",
+        last_seen_at_ms: 1,
+        signaling_device_id: "0123456789abcdef",
+        is_self: false,
       },
     ]);
     render(<App />);
     await screen.findByRole("heading", { name: "Human chat" });
     // The rail row is the machine's name.
-    fireEvent.click(screen.getByRole("button", { name: "MOMS-PC" }));
+    fireEvent.click(await screen.findByRole("button", { name: "MOMS-PC" }));
     expect(chatHeading()).toBeNull();
     expect(screen.getByRole("heading", { name: "MOMS-PC" })).toBeTruthy();
   });
@@ -357,10 +350,57 @@ describe("the account's chat opens with the sign-in (ADR-020)", () => {
     expect(screen.queryByText("Checking…")).toBeNull();
     expect(chatHeading()).toBeNull();
     expect(screen.getByRole("heading", { name: "Pick a machine" })).toBeTruthy();
-    // The app's hooks keep settling after unmount, and useEngine's late
+    // The app's hooks keep settling after unmount, and their late
     // listeners need the bridge object (the account-gate.test note) — put
     // it back now that the first paint is on record.
     view.unmount();
     installBridge();
+  });
+});
+
+/** ADR-020: of the old engine's events one is left — `engine://info`, a
+ * plain notice from Rust (a room change the account server takes later, an
+ * account problem). The app shows its message as the info line under the
+ * header. */
+describe("the notice line (engine://info)", () => {
+  const rail = () => screen.queryByRole("navigation", { name: "Machines" });
+  const infoLine = () => document.querySelector(".info-line");
+  /** useSwarm's listener is armed once its post-listen re-pull ran. */
+  const swarmListenerArmed = () => waitFor(() => expect(api.swarmStatus).toHaveBeenCalledTimes(2));
+  const pushSwarm = (state: SwarmState) => {
+    act(() => emit("swarm://state", state));
+  };
+  const NOTICE = "The account server takes this room change a little later.";
+  /** Signed in, the chat up, the notice listener armed. */
+  const openApp = async () => {
+    vi.mocked(api.roomsState).mockResolvedValue(roomJoined);
+    render(<App />);
+    await screen.findByRole("heading", { name: "Human chat" });
+    await waitFor(() => expect(listeners.has("engine://info")).toBe(true));
+  };
+
+  it("the app listens for engine://info and shows its message as the info line", async () => {
+    await openApp();
+    // Nothing is said before Rust says something.
+    expect(infoLine()).toBeNull();
+    act(() => emit("engine://info", { message: NOTICE }));
+    expect(infoLine()?.textContent).toBe(NOTICE);
+    // One line: the newest notice takes the place of the one before it.
+    act(() => emit("engine://info", { message: "The account server took the room change." }));
+    expect(document.querySelectorAll(".info-line")).toHaveLength(1);
+    expect(infoLine()?.textContent).toBe("The account server took the room change.");
+  });
+
+  it("the last account's notice does not come back with the next sign-in", async () => {
+    await openApp();
+    await swarmListenerArmed();
+    act(() => emit("engine://info", { message: NOTICE }));
+    expect(infoLine()).toBeTruthy();
+    pushSwarm(notJoined);
+    await screen.findByRole("heading", { name: "Sign in" });
+    pushSwarm(joined);
+    await waitFor(() => expect(rail()).toBeTruthy());
+    expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
+    expect(infoLine()).toBeNull();
   });
 });

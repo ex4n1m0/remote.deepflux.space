@@ -7,16 +7,17 @@ import type { AssistantBinding } from "../hooks/useAssistant";
 import { Icon } from "./Icon";
 import type { IconName } from "./Icon";
 
-/** One-tap tasks: each says exactly what will happen. */
+/** One-tap tasks: each says exactly what will happen, and each names a
+ * thing the assistant can really do (ADR-020: connecting to a machine and
+ * sharing a screen are gone). */
 const STARTERS: ReadonlyArray<{ icon: IconName; text: string }> = [
-  { icon: "monitor", text: "Connect me to another machine" },
-  { icon: "share", text: "Share this screen" },
   { icon: "bot", text: "Tell another machine's assistant what to do" },
+  { icon: "terminal", text: "Show me what's running on this machine" },
+  { icon: "file", text: "Find a file for me" },
   { icon: "sparkle", text: "What can you do here?" },
 ];
 
 const THIS_SCREEN = "this screen";
-const OTHER_SCREEN = "the other screen";
 
 /** What a tool call reads as in the log: a line icon and a plain-English
  * verb. The raw tool name and its result stay on the row's tooltip. An
@@ -37,26 +38,6 @@ export function toolLine(name: string): { icon: IconName; label: string } {
       return { icon: "keyboard", label: "Presses a key on this machine" };
     case "local_wait":
       return { icon: "clock", label: "Waits" };
-    case "screenshot":
-      return { icon: "eye", label: `Looks at ${OTHER_SCREEN}` };
-    case "click":
-      return { icon: "pointer", label: `Clicks on ${OTHER_SCREEN}` };
-    case "scroll":
-      return { icon: "wheel", label: `Scrolls ${OTHER_SCREEN}` };
-    case "type_text":
-      return { icon: "keyboard", label: "Types on the other machine" };
-    case "press_key":
-      return { icon: "keyboard", label: "Presses a key on the other machine" };
-    case "connect":
-      return { icon: "monitor", label: "Connects to a machine" };
-    case "wait_connected":
-      return { icon: "clock", label: "Waits for the connection" };
-    case "disconnect":
-      return { icon: "x", label: "Disconnects" };
-    case "host_start":
-      return { icon: "share", label: "Starts sharing this screen" };
-    case "host_stop":
-      return { icon: "stop", label: "Stops sharing this screen" };
     case "chat_send":
       return { icon: "send", label: "Sends a message" };
     case "chat_wait":

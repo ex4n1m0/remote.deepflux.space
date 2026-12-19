@@ -3,7 +3,7 @@ name = "remote-desktop-app"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "P2P Remote Desktop product shell (M4, RD-011/RD-012)"
+description = "DeepClaw — the agent app: sign in, see your machines, talk to your agent (ADR-020)"
 default-run = "remote-desktop-app"
 
 [lints]

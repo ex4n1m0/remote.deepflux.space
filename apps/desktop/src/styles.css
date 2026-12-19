@@ -112,10 +112,6 @@ body {
   }
 }
 
-.chip-label {
-  color: var(--muted);
-}
-
 .grid {
   display: grid;
   grid-template-columns: 1fr 1fr 1fr;
@@ -321,110 +317,10 @@ input:focus {
   border-color: var(--line);
 }
 
-.consent {
-  border: 1px solid var(--warn);
-  border-radius: 10px;
-  padding: 12px;
-  margin: 10px 0;
-  background: rgba(251, 191, 36, 0.06);
-}
-
-.controls-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 12px;
-}
-
-fieldset {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 8px 10px;
-  margin: 0;
-}
-
-legend {
-  color: var(--muted);
-  font-size: 12px;
-  padding: 0 4px;
-}
-
-.radio {
-  flex-direction: row;
-  align-items: center;
-  gap: 8px;
-  color: var(--text);
-}
-
 .info-line {
   color: var(--muted);
   font-size: 12px;
   margin: 6px 0;
-}
-
-.diag {
-  position: fixed;
-  right: 16px;
-  top: 72px;
-  width: 360px;
-  max-height: 70vh;
-  overflow: auto;
-  background: rgba(11, 17, 32, 0.95);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 10px 12px;
-  z-index: 10;
-}
-
-.diag h3 {
-  margin: 0 0 6px;
-  font-size: 13px;
-}
-
-.diag-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12px;
-  font-family: Consolas, monospace;
-}
-
-.diag-table th,
-.diag-table td {
-  text-align: left;
-  padding: 2px 6px 2px 0;
-  border-bottom: 1px solid var(--line);
-}
-
-.diag-table td.num,
-.diag-table th.num {
-  text-align: right;
-}
-
-.diag-kv {
-  margin: 8px 0 0;
-  font-size: 12px;
-}
-
-.diag-kv div {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.diag-kv dt {
-  color: var(--muted);
-}
-
-.diag-kv dd {
-  margin: 0;
-  font-family: Consolas, monospace;
-}
-
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
 }
 
 /* ── Agent-first workspace (ADR-005): rail · center · assistant ─────── */
@@ -476,16 +372,6 @@ legend {
   margin: -4px 0 6px;
   padding: 0 4px;
   font-size: 11px;
-}
-
-.rail-add {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  margin-bottom: 8px;
 }
 
 .rail-list {
@@ -553,26 +439,11 @@ legend {
   background: var(--line);
 }
 
-.rail-row .dot.unknown {
-  background: transparent;
-  border: 1px solid var(--muted);
-}
-
 .rail-name {
   flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.rail-connect {
-  visibility: hidden;
-  font-size: 11px;
-}
-
-.rail-row:hover .rail-connect,
-.rail-row.active .rail-connect {
-  visibility: visible;
 }
 
 .rail-this {
@@ -594,7 +465,7 @@ legend {
   font-size: 11px;
 }
 
-/* Center: selected machine / session */
+/* Center: the account's chat, or the selected machine */
 .center {
   min-height: 0;
   overflow-y: auto;
@@ -634,45 +505,6 @@ legend {
 
 .machine-head .dot.off {
   background: var(--line);
-}
-
-.machine-head .dot.unknown {
-  background: transparent;
-  border: 1px solid var(--muted);
-}
-
-.machine-control {
-  flex: none;
-}
-
-.machine-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
-}
-
-.machine-remove-confirm {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-/* The pinned session card reads as the active thing: accent border while
- * a request is pending, calm while the session is live. */
-.session-card {
-  margin-bottom: 0;
-}
-
-.session-card.connecting {
-  border-color: var(--accent);
-}
-
-.center-card {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 12px;
 }
 
 /* Right: assistant panel */
@@ -928,7 +760,7 @@ legend {
   background: #b91c1c0f;
 }
 
-/* ── Agent chat box (session-gated): the peer machine's assistant ──── */
+/* ── Agent chat box: the other machine's assistant, on its page ──────── */
 
 .agent-box {
   flex: 0 1 auto;
@@ -947,24 +779,6 @@ legend {
 .agent-box-title {
   font-weight: 600;
   font-size: 13px;
-}
-
-/* The Agent connect verb on the machine page — secondary to Control. */
-.machine-agent {
-  border: 1px solid var(--line);
-  background: var(--panel-2);
-  border-radius: 8px;
-  padding: 8px 14px;
-  cursor: pointer;
-}
-
-.machine-agent:hover:not(:disabled) {
-  border-color: #1d4ed8;
-}
-
-.machine-agent:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
 }
 
 .conversation-compose {
@@ -1202,34 +1016,6 @@ button.link {
   transition: width 0.3s ease;
 }
 
-/* ADR-009 rail additions: the connect box's verb row, the pending-pairing
- * hint, the trusted shield, and the two-part row (open + Control). */
-.rail-add .row {
-  display: flex;
-  gap: 6px;
-}
-
-.rail-group-hint {
-  font-size: 11px;
-  color: var(--muted);
-  padding: 10px 8px 2px;
-  cursor: default;
-  user-select: none;
-}
-
-.trusted-shield {
-  color: var(--good);
-  font-size: 12px;
-  flex: none;
-}
-
-/* ADR-010 discovery tag: found via the circle directory, not paired yet. */
-.dir-tag {
-  color: var(--muted, #8a8f98);
-  font-size: 12px;
-  flex: none;
-}
-
 .rail-row-wrap {
   display: flex;
   align-items: center;
@@ -1239,10 +1025,6 @@ button.link {
 .rail-row-wrap .rail-row {
   flex: 1;
   min-width: 0;
-}
-
-.rail-row-wrap.pending .rail-name {
-  color: var(--muted);
 }
 
 /* ── Account sign-in gate (ADR-019; the pairing-code join modal is gone) ── */
@@ -1433,12 +1215,6 @@ button > .icon:only-child {
   font-weight: 600;
 }
 
-.rail-connect {
-  padding: 5px 7px;
-  display: inline-flex;
-  align-items: center;
-}
-
 /* ADR-020 "Agent Listens": always visible on a machine's row — it is the
  * way to let prompts reach that machine. A toggle in the plain sense: one
  * name, pressed = listening. */
@@ -1456,13 +1232,7 @@ button > .icon:only-child {
   color: var(--good);
 }
 
-.trusted-shield,
-.dir-tag {
-  display: inline-flex;
-  align-items: center;
-}
-
-/* The machine page's one status line: dot, word, code, copy. */
+/* The machine page's one status line: dot, word. */
 .machine-head .machine-meta {
   flex-wrap: wrap;
   gap: 8px;
@@ -1495,23 +1265,4 @@ button > .icon:only-child {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-
-/* A code shown as a pill that copies itself when clicked. */
-.code-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 8px 2px 2px;
-}
-
-.code-chip .code {
-  background: transparent;
-  border: 0;
-  padding: 1px 4px;
-}
-
-/* An unknown presence shows as the hollow dot alone — no word for it. */
-.machine-meta .dot.unknown + .code-chip {
-  margin-left: 0;
 }

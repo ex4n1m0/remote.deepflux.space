@@ -285,7 +285,7 @@ pub fn run() {
 
 fn setup_tray(app: tauri::AppHandle) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
-    let open = MenuItem::with_id(&app, "open", "Open DeepFlux", true, None::<&str>)?;
+    let open = MenuItem::with_id(&app, "open", "Open DeepClaw", true, None::<&str>)?;
     let quit = MenuItem::with_id(&app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(&app, &[&open, &quit])?;
     let tray = tauri::tray::TrayIconBuilder::with_id("main")
@@ -305,6 +305,6 @@ fn setup_tray(app: tauri::AppHandle) -> tauri::Result<()> {
             _ => {}
         })
         .build(&app)?;
-    tray.set_tooltip(Some("DeepFlux — remote desktop host"))?;
+    tray.set_tooltip(Some("DeepClaw — your agent on this machine"))?;
     Ok(())
 }

@@ -85,7 +85,7 @@ export function AccountGate({
       <div className="gate-card">
         <div className="brand">
           <img className="brand-mark" src={mark} alt="" width="28" height="28" />
-          <h1>DeepFlux</h1>
+          <h1>DeepClaw</h1>
         </div>
         {state === null ? (
           <p className="muted" role="status">

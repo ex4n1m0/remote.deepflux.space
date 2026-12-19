@@ -20,14 +20,8 @@ afterEach(() => {
 const row = (over: Partial<MachineRow> = {}): MachineRow => ({
   key: "laptop",
   name: "Laptop",
-  code: null,
   online: true,
   active: false,
-  trusted: false,
-  pending: false,
-  fromDirectory: true,
-  inRoom: true,
-  pairingCode: null,
   installation: "install-laptop",
   ...over,
 });
@@ -39,14 +33,8 @@ function rail(machines: MachineRow[], listening: ReadonlySet<string> = new Set()
   render(
     <MachinesRail
       machines={machines}
-      thisCode="0000000000000000"
       thisName="This PC"
-      hostState="Idle"
-      sharing={false}
       onPick={() => {}}
-      onConnect={() => {}}
-      onShare={() => {}}
-      onStopShare={() => {}}
       listening={listening}
       onToggleListen={wired ? onToggleListen : undefined}
     />,
@@ -96,11 +84,6 @@ describe("Agent Listens (ADR-020)", () => {
     expect(onToggle).toHaveBeenLastCalledWith("desk", false);
     fireEvent.click(all[0]!);
     expect(onToggle).toHaveBeenLastCalledWith("laptop", true);
-  });
-
-  it("a machine paired outside the account has no switch: nothing can ask it", () => {
-    rail([row({ key: "11275e319b21a48c", code: "11275e319b21a48c", installation: null })]);
-    expect(switches()).toHaveLength(0);
   });
 
   it("without the verb nothing is drawn — other callers of the rail are unchanged", () => {

@@ -1,7 +1,7 @@
 /** ADR-008 update-banner tests: the visible states render the right
- * verbs, the verbs fire the right callbacks, session-live disables the
- * install, and the quiet idle renders nothing. Pure presentational — no
- * bridge mocking needed. */
+ * verbs, the verbs fire the right callbacks, and the quiet idle renders
+ * nothing. Pure presentational — no bridge mocking needed. ADR-020: there
+ * is no remote session any more, so nothing holds the install back. */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { UpdateBanner, updateErrorTitle } from "../components/UpdateBanner";
@@ -28,7 +28,6 @@ function banner(s: UpdateState, extra: Partial<Parameters<typeof UpdateBanner>[0
   return render(
     <UpdateBanner
       state={s}
-      sessionLive={false}
       onUpdate={noop}
       onInstall={noop}
       onRetry={noop}
@@ -46,7 +45,7 @@ describe("UpdateBanner (ADR-008)", () => {
 
   it("updated: the one-shot post-update confirmation names the version", () => {
     banner(state({ status: "updated", latest_version: "0.15.0" }));
-    expect(screen.getByText(/DeepFlux was updated to 0\.15\.0/)).toBeTruthy();
+    expect(screen.getByText(/DeepClaw was updated to 0\.15\.0/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "OK" })).toBeTruthy();
   });
 
@@ -68,7 +67,7 @@ describe("UpdateBanner (ADR-008)", () => {
     const onUpdate = vi.fn();
     const onDismiss = vi.fn();
     banner(state({ status: "available" }), { onUpdate, onDismiss });
-    expect(screen.getByText(/DeepFlux 0\.9\.0 is available/)).toBeTruthy();
+    expect(screen.getByText(/DeepClaw 0\.9\.0 is available/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Update now" }));
     expect(onUpdate).toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Not now" }));
@@ -82,22 +81,23 @@ describe("UpdateBanner (ADR-008)", () => {
     expect(screen.getByText("42%")).toBeTruthy();
   });
 
-  it("ready: names the cost (closes DeepFlux), installs, Not now dismisses", () => {
+  it("ready: names the cost (closes DeepClaw), installs, Not now dismisses", () => {
     const onInstall = vi.fn();
     const onDismiss = vi.fn();
     banner(state({ status: "ready" }), { onInstall, onDismiss });
-    expect(screen.getByText(/closes DeepFlux for a moment/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /Restart & update/i }));
+    expect(screen.getByText(/closes DeepClaw for a moment/)).toBeTruthy();
+    const button = screen.getByRole("button", { name: /Restart & update/i }) as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+    fireEvent.click(button);
     expect(onInstall).toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Not now" }));
     expect(onDismiss).toHaveBeenCalled();
   });
 
-  it("ready during a live session: install disabled with the reason", () => {
-    banner(state({ status: "ready" }), { sessionLive: true });
-    const button = screen.getByRole("button", { name: /Restart & update/i }) as HTMLButtonElement;
-    expect(button.disabled).toBe(true);
-    expect(screen.getByText(/Finish the remote session first/)).toBeTruthy();
+  it("ready: nothing holds the install back — no remote session exists any more (ADR-020)", () => {
+    banner(state({ status: "ready" }));
+    expect(screen.queryByText(/Finish the remote session first/)).toBeNull();
+    expect(screen.queryByText(/remote session/i)).toBeNull();
   });
 
   it("installing renders the closing line; error retries by stage", () => {

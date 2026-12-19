@@ -1,8 +1,7 @@
 /** Account directory hook (ADR-013 P2): pulls `account_directory_machines`,
  * refreshes on the `app://account-directory` push (the swarm heartbeat
- * thread's 30 s tracker poll). Pull is authoritative, push is convenience —
- * the `useEngine` doctrine. Empty until the machine joins an account (the
- * rail then shows the trusted pairings only). */
+ * thread's 30 s tracker poll). Pull is authoritative, push is convenience.
+ * Empty until the machine joins an account — and so is the rail. */
 
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
