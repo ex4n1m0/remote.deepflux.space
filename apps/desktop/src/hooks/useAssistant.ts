@@ -1,9 +1,9 @@
 /**
  * useAssistant: the in-app agent chat binding (ADR-005). Listens to the
  * `assistant://*` events the Rust worker emits, exposes the message log
- * (user / assistant / tool cards), busy state, provider status, and the
- * send/configure/reset actions. The API key is never held here — it goes
- * straight to the Rust side (Credential Manager).
+ * (user / assistant / tool cards), busy state, readiness, and the
+ * send/reset actions. ADR-020: the one model key lives on the account
+ * server, never in the app — `configured` means "signed in to an account".
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ASSISTANT_EVENT } from "../ipc";
@@ -18,8 +18,6 @@ export type AssistantMessage =
 export interface AssistantStatus {
   configured: boolean;
   busy: boolean;
-  base_url: string;
-  model: string;
 }
 
 /** A pending human-confirmation request from the assistant. */
@@ -37,9 +35,6 @@ export interface AssistantBinding {
   /** Answer the pending confirmation card (Allow / Always allow / Deny). */
   answerConfirm: (allow: boolean, remember: boolean) => Promise<void>;
   send: (text: string) => Promise<void>;
-  /** Resolves false when the configure call failed (the Config section
-   * shows its own feedback; errors still land in the chat log). */
-  configure: (args: { apiKey?: string; baseUrl?: string; model?: string }) => Promise<boolean>;
   reset: () => Promise<void>;
 }
 
@@ -130,20 +125,6 @@ export function useAssistant(): AssistantBinding {
     [push],
   );
 
-  const configure = useCallback(
-    async (args: { apiKey?: string; baseUrl?: string; model?: string }) => {
-      try {
-        await api.agentConfigure(args);
-      } catch (e) {
-        push({ kind: "error", message: e instanceof Error ? e.message : String(e) });
-        return false;
-      }
-      await refreshStatus();
-      return true;
-    },
-    [push, refreshStatus],
-  );
-
   const reset = useCallback(async () => {
     try {
       await api.agentReset();
@@ -175,7 +156,6 @@ export function useAssistant(): AssistantBinding {
     confirm,
     answerConfirm,
     send,
-    configure,
     reset,
   };
 }

@@ -8,7 +8,8 @@ repository = "modelswarm"
 rust-version = "1.85"
 
 [dependencies]
-modelswarm-types = { path = "../modelswarm-types" }
+# ADR-020: modelswarm-types was removed with the ModelSwarm crates; the
+# canonical-JSON implementation it hosted moved into src/canonical.rs.
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.10"

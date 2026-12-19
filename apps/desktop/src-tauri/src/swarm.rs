@@ -1,28 +1,29 @@
-//! Swarm enrollment, app side (ADR-013 P1): the tracker-side account
-//! system already owns users, device-code enrollment and machine binding;
-//! this module is the app's half. One persistent Ed25519 device identity
-//! (the `machine-identity` anchor precedent: seed in the Windows
-//! Credential Manager, so it survives reinstalls), a "Join a swarm" flow
-//! (`/auth/device/start` → 8-char userCode for the website dashboard →
-//! `/auth/device/complete` polling), the resulting session (bearer in the
-//! Credential Manager, never in settings/IPC), and a liveness heartbeat.
+//! The account service, app side (ADR-013 P1; ADR-019; ADR-020 cut): the
+//! tracker-side account system owns users and machine binding; this module
+//! is the app's half. One persistent Ed25519 device identity (the
+//! `machine-identity` anchor precedent: seed in the Windows Credential
+//! Manager, so it survives reinstalls), the sign-in session (bearer in the
+//! Credential Manager, never in settings/IPC), and a liveness heartbeat
+//! that also polls the account directory and reports the machine's room.
 //!
-//! Wire discipline: the `deviceCode` and the session bearer live in Rust
-//! state + credstore ONLY — they never cross IPC (the ipc_surface walk
-//! asserts this). Background work follows the directory/chat poller
-//! pattern: named std::thread loops with an AtomicBool cancel flag plus a
-//! cycle counter, so a stale poller can never overwrite a newer join's
-//! state.
+//! Wire discipline: the session bearer lives in Rust state + credstore
+//! ONLY — it never crosses IPC (the ipc_surface walk asserts this).
+//! Background work follows the directory/chat poller pattern: named
+//! std::thread loops with a cycle counter, so a stale poller can never
+//! overwrite a newer sign-in's state.
 //!
-//! Sign-in (ADR-019, 2026-11-29) is the way into an account now: the user
+//! Sign-in (ADR-019, 2026-11-29) is the way into an account: the user
 //! types the account's user name + password in the window, this module proves
 //! both sides to the tracker in one signed request (`/auth/device/login`:
 //! the password in a body signed by the device key), and the machine joins
 //! the account by itself — no pairing code, nothing on the website. The
 //! password is a command argument held on the sign-in thread's stack for
-//! the one request; it is never stored, logged, or put in a state. The
-//! pairing-code flow below it stays for a session that already came from
-//! it.
+//! the one request; it is never stored, logged, or put in a state.
+//!
+//! ADR-020 (Deeparzak): the ModelSwarm pairing-code join flow
+//! (`swarm_join`/`swarm_leave`/`swarm_rekey`, the `/auth/device/complete`
+//! poll and the claim handshake) was removed; the account sign-in above is
+//! the only way in. The file keeps its name for this pass.
 
 use std::io::Read as _;
 use std::sync::Mutex;
@@ -53,16 +54,6 @@ const SEED_USER: &str = "swarm-device-seed";
 /// `x-msp-session` header).
 const SESSION_USER: &str = "swarm-session";
 
-/// Join-poll cadence. The tracker's enroll rate bucket is 10 req/min per
-/// IP, SHARED between `/start` and every `/complete` poll — a faster poll
-/// self-trips it. 10 s = start + ~5 polls/min, safely under the bucket
-/// even single-instance.
-const JOIN_POLL_PERIOD: Duration = Duration::from_secs(10);
-
-/// How often the join thread checks for the user's ConfirmClaim answer
-/// ([`SwarmService::claim_answer`]) — short, so the Allow/Deny click feels
-/// immediate while staying a poll (no new sync primitives on the UI path).
-const CLAIM_ANSWER_POLL: Duration = Duration::from_millis(400);
 /// Heartbeat cadence (liveness only — the tracker needs "machine is up").
 /// Account-directory poll cadence (the heartbeat rides every other tick —
 /// the P1 60 s liveness cadence is unchanged).
@@ -183,14 +174,27 @@ fn account_key_for(password: &str, user_name: &str) -> [u8; 32] {
     key
 }
 
-/// ADR-019 (2026-11-30): the account key of the saved session — what the room
-/// word is stretched with (`human_chat`). None when nobody is signed in, or
-/// the session has no key; then there is no room.
+/// ADR-019 (2026-11-30): the account key of the saved session — what the
+/// account's room is stretched from (`human_chat::account_room_id`). None
+/// when nobody is signed in, or the session has no key; then there is no
+/// room.
 pub(crate) fn saved_account_key() -> Option<[u8; 32]> {
     load_session(&crate::credstore::WindowsCredStore)?
         .account_key
         .as_deref()
         .and_then(parse_hex32)
+}
+
+/// ADR-020: whether a session is saved on this machine. `None` when the
+/// credential store could not say (its read failed) — which is NOT "nobody
+/// is signed in": the chat's start must not be skipped for the rest of the
+/// run over one failed read ([`crate::human_chat`] has no join by hand any
+/// more, only the sign-in and its own retries).
+pub(crate) fn session_saved() -> Option<bool> {
+    crate::credstore::WindowsCredStore
+        .load(SESSION_USER)
+        .ok()
+        .map(|blob| blob.is_some())
 }
 
 /// ADR-019 (2026-11-30): what a chat node signs with — this installation's
@@ -442,33 +446,6 @@ impl SwarmIdentity {
         Ok(Self { identity: fresh })
     }
 
-    /// Gate (d) recovery: OVERWRITE the stored seed with a fresh one. The
-    /// returned identity has a new installation id — the old one is dead
-    /// locally the moment this returns (its server row must be revoked on
-    /// the dashboard). Caller must also clear the session.
-    pub fn rekey(creds: &dyn SessionStore) -> Result<Self, String> {
-        let fresh = InstallationIdentity::generate();
-        creds
-            .save(SEED_USER, &hex_lower(&fresh.to_bytes()))
-            .map_err(|e| format!("swarm rekey: {e}"))?;
-        Ok(Self { identity: fresh })
-    }
-
-    /// ADR-013 P2: the controller-side account-proof signer handed to the
-    /// engine at connect (the private key stays inside the closure — and
-    /// inside this process's Credential Manager).
-    pub fn account_prover(&self) -> node_runtime::account_proof::AccountProver {
-        let signing = self.identity.clone();
-        node_runtime::account_proof::AccountProver::new(
-            self.installation_id(),
-            self.pub_key_b58(),
-            std::sync::Arc::new(move |domain: &str| {
-                let signature = signing.sign_raw(domain.as_bytes());
-                Ok(hex_lower(&signature.to_bytes()))
-            }),
-        )
-    }
-
     /// base58(SHA-256(pubkey)) — the enrollment wire identity.
     pub fn installation_id(&self) -> String {
         self.identity.installation_id()
@@ -478,38 +455,6 @@ impl SwarmIdentity {
     pub fn pub_key_b58(&self) -> String {
         self.identity.pub_key_b58()
     }
-}
-
-/// The account-proof signer for a connect THIS machine starts, when it is
-/// signed in (ADR-013 P2; ADR-019 made it the way agents reach account
-/// machines): a host of the same account that knows this installation in
-/// its directory accepts the request with no prompt. Every connect path
-/// uses it — the window's command, the assistant's `connect` tool, the
-/// `--mcp` bridge. None when not signed in (the field stays absent, as on
-/// pre-P2 controllers).
-pub fn account_prover(
-    app: &AppHandle,
-) -> Option<std::sync::Arc<node_runtime::account_proof::AccountProver>> {
-    let services = app.state::<crate::commands::AppServices>();
-    let prover = match services.swarm.current() {
-        SwarmState::Joined { .. } => {
-            SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore)
-                .ok()
-                .map(|identity| std::sync::Arc::new(identity.account_prover()))
-        }
-        _ => None,
-    };
-    // One line per connect: whether the request will carry the account
-    // proof is otherwise invisible on a real machine.
-    eprintln!(
-        "[connect] the account proof is {}",
-        if prover.is_some() {
-            "attached"
-        } else {
-            "not attached — this machine is not signed in"
-        }
-    );
-    prover
 }
 
 /// The tracker session mirror stored under [`SESSION_USER`]. `Debug`
@@ -726,20 +671,6 @@ pub enum SwarmState {
     NotJoined,
     /// A sign-in (or account creation + sign-in) request is in flight.
     SigningIn,
-    /// Pairing code shown; the user approves on the website dashboard.
-    Joining {
-        user_code: String,
-        expires_at_ms: u64,
-    },
-    /// An account claimed this machine's pairing code (gate (a) handshake):
-    /// the dashboard approve no longer binds directly — the person AT this
-    /// machine decides. `claimed_by` is the tracker's masked claimer (its user name).
-    /// `swarm_claim_answer` resolves it (Allow → binding + enrollment;
-    /// Deny → the code returns to pending for the right owner).
-    ConfirmClaim {
-        claimed_by: String,
-        expires_at_ms: u64,
-    },
     /// This computer is active under ANOTHER account; `owner` is the
     /// tracker's masked name for it. Signing in again with "move" answers
     /// it; the window asks first.
@@ -763,22 +694,16 @@ pub enum SwarmState {
     },
 }
 
-/// Managed state + lifecycle flags for the join/heartbeat threads.
+/// Managed state + lifecycle flags for the sign-in/heartbeat threads.
 pub struct SwarmService {
     state: Mutex<SwarmState>,
-    /// Cancels an in-flight join poller (checked every tick).
-    join_cancel: AtomicBool,
-    /// The user's answer to a pending [`SwarmState::ConfirmClaim`] — set by
-    /// `swarm_claim_answer`, drained by the join thread (which owns the
-    /// deviceCode, so only it can POST the confirm). `None` = no answer yet.
-    claim_answer: Mutex<Option<bool>>,
     /// The tracker-side sign-out still in flight, if any (ADR-019). A
     /// sign-in waits for it: the tracker's logout is unconditional, and one
     /// that lands after a fresh sign-in would revoke the new binding
     /// (security review, N5).
     sign_out: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// ADR-019: the heartbeat loop's wake-up for a saved or cleared room
-    /// word ([`room_word_changed`]) — the latest cycle's sender.
+    /// ADR-019: the heartbeat loop's wake-up for a tick at once (the
+    /// chat identity said or gone) — the latest cycle's sender.
     room_wake: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     /// Monotonic lifecycle counter: every begin (join / startup restore /
     /// cancel / leave) bumps it, and poller/heartbeat state writes are
@@ -791,8 +716,6 @@ impl Default for SwarmService {
     fn default() -> Self {
         Self {
             state: Mutex::new(SwarmState::NotJoined),
-            join_cancel: AtomicBool::new(false),
-            claim_answer: Mutex::new(None),
             sign_out: Mutex::new(None),
             room_wake: Mutex::new(None),
             cycle: AtomicU64::new(0),
@@ -801,31 +724,10 @@ impl Default for SwarmService {
 }
 
 impl SwarmService {
-    /// Begin a new lifecycle (a join attempt or the startup restore).
+    /// Begin a new lifecycle (a sign-in attempt or the startup restore).
     /// Returns the cycle token every later state write must carry.
     fn begin_cycle(&self) -> u64 {
-        let cycle = self.cycle.fetch_add(1, Ordering::SeqCst) + 1;
-        self.join_cancel.store(false, Ordering::SeqCst);
-        *self.claim_answer.lock().expect("swarm claim answer") = None;
-        cycle
-    }
-
-    /// Record the user's answer to a pending claim prompt (the join thread
-    /// drains it on its next tick). True iff a ConfirmClaim is on screen.
-    fn answer_claim(&self, accept: bool) -> bool {
-        let mut guard = self.claim_answer.lock().expect("swarm claim answer");
-        match *self.state.lock().expect("swarm state") {
-            SwarmState::ConfirmClaim { .. } => {
-                *guard = Some(accept);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Take the pending claim answer, if any (join thread only).
-    fn take_claim_answer(&self) -> Option<bool> {
-        self.claim_answer.lock().expect("swarm claim answer").take()
+        self.cycle.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// Apply `next` only while `cycle` is still current. Returns the new
@@ -847,20 +749,6 @@ impl SwarmService {
     fn cycle_current(&self, cycle: u64) -> bool {
         let _guard = self.state.lock().expect("swarm state");
         self.cycle.load(Ordering::SeqCst) == cycle
-    }
-
-    /// Cancel any in-flight join: bumps the cycle (a late start/poll
-    /// result for the old cycle is discarded by [`Self::try_apply`]) and
-    /// returns to NotJoined — an established membership (Joined) is NOT
-    /// touched; leaving is `swarm_leave`'s job. Returns the DTO to emit.
-    fn cancel_local(&self) -> SwarmState {
-        let mut guard = self.state.lock().expect("swarm state");
-        self.cycle.fetch_add(1, Ordering::SeqCst);
-        self.join_cancel.store(true, Ordering::SeqCst);
-        if !matches!(*guard, SwarmState::Joined { .. }) {
-            *guard = SwarmState::NotJoined;
-        }
-        guard.clone()
     }
 
     pub fn current(&self) -> SwarmState {
@@ -886,12 +774,6 @@ fn apply_state(app: &AppHandle, cycle: u64, next: SwarmState) -> bool {
 // ---------------------------------------------------------------------------
 // Pure decisions (watchdog style — unit-tested with synthetic clocks)
 // ---------------------------------------------------------------------------
-
-/// True when the pairing-code window is over (the tracker's deviceCode
-/// TTL; a poll past this point can only ever answer 401).
-fn join_expired(expires_at_ms: u64, now_ms: u64) -> bool {
-    now_ms >= expires_at_ms
-}
 
 /// Decision of one heartbeat tick. `http_status` is `None` on a transport
 /// error (offline / timeout) — one bad network tick never drops a healthy
@@ -922,79 +804,6 @@ fn heartbeat_decision(
         Some(200..=299) => HeartbeatDecision::Keep,
         Some(401) | Some(404) => HeartbeatDecision::NeedsRejoin,
         _ => HeartbeatDecision::Retry,
-    }
-}
-
-/// Classification of one `/auth/device/complete` poll. 2xx never reaches
-/// [`complete_outcome`] (ureq only returns Ok for success — the caller
-/// parses that body directly); this classifies the ERROR statuses, body
-/// included (the tracker answers `{error:{code,message,retryable}}`).
-#[derive(Clone, PartialEq, Eq)]
-enum CompleteOutcome {
-    /// 200 — the dashboard approved; carry the session.
-    Approved { token: String, expires_at_ms: u64 },
-    /// 200 with `{status:"claim_pending"}` — an account claimed the code;
-    /// surface the masked claimer and wait for this machine's answer.
-    ClaimPending { claimed_by: String },
-    /// 403 — awaiting the user's approval; keep polling.
-    Pending,
-    /// 429 / 5xx / transport error — the enroll rate bucket tripped or the
-    /// server/network blipped; keep polling until the join window ends.
-    Retry,
-    /// 401 (unknown/expired code), a stale timestamp, or any other 4xx —
-    /// retrying cannot change the answer; stop and say why.
-    Denied(String),
-}
-
-/// `Debug` redacts the session bearer (invariant-6 discipline).
-impl core::fmt::Debug for CompleteOutcome {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Approved {
-                token: _,
-                expires_at_ms,
-            } => f
-                .debug_struct("Approved")
-                .field("token", &"<redacted>")
-                .field("expires_at_ms", expires_at_ms)
-                .finish(),
-            Self::ClaimPending { claimed_by } => f
-                .debug_struct("ClaimPending")
-                .field("claimed_by", claimed_by)
-                .finish(),
-            Self::Pending => f.write_str("Pending"),
-            Self::Retry => f.write_str("Retry"),
-            Self::Denied(reason) => f.debug_tuple("Denied").field(reason).finish(),
-        }
-    }
-}
-
-/// True when a tracker error body parses and its `error.code` equals
-/// `code` (e.g. `stale_timestamp`) — the body decides some 400s.
-fn tracker_error_code_is(body: &str, code: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .as_ref()
-        .and_then(|value| value.get("error"))
-        .and_then(|error| error.get("code"))
-        .and_then(serde_json::Value::as_str)
-        == Some(code)
-}
-
-fn complete_outcome(status: u16, body: &str) -> CompleteOutcome {
-    match status {
-        403 => CompleteOutcome::Pending,
-        401 => CompleteOutcome::Denied(
-            "The pairing code wasn't recognized — it may have expired. Start again.".to_owned(),
-        ),
-        429 => CompleteOutcome::Retry,
-        500..=599 => CompleteOutcome::Retry,
-        // A stale envelope timestamp means THIS machine's clock is off —
-        // polling cannot fix it, but the user can.
-        400 if tracker_error_code_is(body, "stale_timestamp") => CompleteOutcome::Denied(
-            "This PC's clock is off, so the tracker rejected the request as too old — sync your computer's time and try again.".to_owned(),
-        ),
-        other => CompleteOutcome::Denied(format!("swarm enroll: HTTP {other}")),
     }
 }
 
@@ -1179,28 +988,10 @@ fn signup_outcome(status: u16, body: &str) -> SignupOutcome {
 }
 
 // ---------------------------------------------------------------------------
-// Tracker client (thin; schannel TLS via the node-runtime connector, and
+// Tracker client (thin; schannel TLS via the crate::http connector, and
 // redirects DISABLED — the MSP1 Authorization header must never be
 // re-sent cross-host by a 3xx)
 // ---------------------------------------------------------------------------
-
-struct StartReply {
-    /// SECRET (256-bit hex) — Rust state only, never IPC.
-    device_code: String,
-    user_code: String,
-    expires_at_ms: u64,
-}
-
-/// `Debug` redacts the deviceCode (it is the enrollment bearer).
-impl core::fmt::Debug for StartReply {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("StartReply")
-            .field("device_code", &"<redacted>")
-            .field("user_code", &self.user_code)
-            .field("expires_at_ms", &self.expires_at_ms)
-            .finish()
-    }
-}
 
 /// A chat identity as the account server takes it (its heartbeat schema):
 /// a libp2p Ed25519 peer id — `12D3KooW` and 44 base58 characters (no 0,
@@ -1248,8 +1039,8 @@ impl TrackerClient {
             base: tracker_url().trim_end_matches('/').to_owned(),
             chat_identity: None,
             // Same schannel connector + timeout + UA as
-            // `node_runtime::http::https_agent` (the workspace TLS rule),
-            // built here because enrollment must also pin `redirects(0)`:
+            // `crate::http::https_agent` (the workspace TLS rule),
+            // built here because the account client must also pin `redirects(0)`:
             // a 3xx must surface as an error, never be followed with the
             // MSP1 Authorization header re-sent to another host.
             agent: ureq::AgentBuilder::new()
@@ -1264,8 +1055,12 @@ impl TrackerClient {
     }
 
     /// POST /api/v1/auth/device/start — plain JSON (unsigned; the
-    /// "enroll" rate bucket on the server).
-    fn device_start(&self, identity: &SwarmIdentity) -> Result<StartReply, String> {
+    /// "enroll" rate bucket on the server). Introduces this machine's key
+    /// to the tracker (the sign-in envelope is verified against the key
+    /// registered here). ADR-020: the reply's deviceCode/userCode/expiry
+    /// belonged to the pairing-code join — the sign-in needs only the
+    /// success/failure.
+    fn device_start(&self, identity: &SwarmIdentity) -> Result<(), String> {
         let body = canonical_json(&json!({
             "installationId": identity.installation_id(),
             "pubKey": identity.pub_key_b58(),
@@ -1281,125 +1076,11 @@ impl TrackerClient {
         if resp.status() != 200 {
             return Err(format!("swarm enroll: HTTP {}", resp.status()));
         }
-        let value: serde_json::Value = resp
-            .into_json()
-            .map_err(|e| format!("swarm enroll: bad reply: {e}"))?;
-        let field = |name: &str| -> Result<String, String> {
-            value
-                .get(name)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-                .ok_or_else(|| format!("swarm enroll: reply missing {name}"))
-        };
-        let expires_at_ms = parse_iso_ms(&field("expiresAt")?)
-            .ok_or_else(|| "swarm enroll: reply expiresAt is not an ISO timestamp".to_owned())?;
-        Ok(StartReply {
-            device_code: field("deviceCode")?,
-            user_code: field("userCode")?,
-            expires_at_ms,
-        })
-    }
-
-    /// POST /api/v1/auth/device/complete — MSP1-signed (no session yet:
-    /// the tracker's `sessionRequired: false` for this route). Transport
-    /// errors are surfaced as `Err` — the poller treats them as Retry.
-    fn device_complete(
-        &self,
-        identity: &SwarmIdentity,
-        device_code: &str,
-    ) -> Result<CompleteOutcome, String> {
-        let path = "/api/v1/auth/device/complete";
-        let body = canonical_json(&json!({ "deviceCode": device_code }))
-            .ok_or_else(|| "swarm enroll: canonical body".to_owned())?;
-        let auth = msp1_authorization(&identity.identity, "POST", path, &body)?;
-        let resp = self
-            .agent
-            .post(&format!("{}{path}", self.base))
-            .set("content-type", "application/json")
-            .set("authorization", &auth)
-            .send_string(&body);
-        match resp {
-            Ok(resp) if resp.status() == 200 => {
-                let value: serde_json::Value = resp
-                    .into_json()
-                    .map_err(|e| format!("swarm enroll: bad reply: {e}"))?;
-                // Gate (a) handshake: a claimed-but-unconfirmed code answers
-                // claim_pending INSTEAD of a session — the claimer's masked
-                // user name (masked) rides along for the ConfirmClaim prompt.
-                if value.get("status").and_then(|v| v.as_str()) == Some("claim_pending") {
-                    let claimed_by = value
-                        .get("claimedBy")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_owned)
-                        .ok_or_else(|| {
-                            "swarm enroll: claim_pending without claimedBy".to_owned()
-                        })?;
-                    return Ok(CompleteOutcome::ClaimPending { claimed_by });
-                }
-                let token = value
-                    .get("token")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-                    .ok_or_else(|| "swarm enroll: reply missing token".to_owned())?;
-                let expires_at_ms = parse_iso_ms(
-                    value
-                        .get("expiresAt")
-                        .and_then(|v| v.as_str())
-                        .ok_or("swarm enroll: reply missing expiresAt")?,
-                )
-                .ok_or_else(|| {
-                    "swarm enroll: reply expiresAt is not an ISO timestamp".to_owned()
-                })?;
-                Ok(CompleteOutcome::Approved {
-                    token,
-                    expires_at_ms,
-                })
-            }
-            Ok(resp) => Err(format!("swarm enroll: HTTP {}", resp.status())),
-            Err(ureq::Error::Status(status, resp)) => {
-                // The body decides: 400 stale_timestamp is THIS machine's
-                // clock, not a bad code.
-                let body = read_error_body(resp);
-                Ok(complete_outcome(status, &body))
-            }
-            Err(e) => Err(format!("swarm enroll: {e}")),
-        }
-    }
-
-    /// POST /api/v1/auth/device/claim-confirm — MSP1-signed exactly like
-    /// `device_complete` (no session yet). `accept` answers a pending
-    /// account claim: the tracker binds on accept and frees the code on
-    /// deny. Returns the HTTP status; the caller treats anything but 200
-    /// as "keep polling" (a transient failure resolves on the next
-    /// complete poll either way).
-    fn claim_confirm(
-        &self,
-        identity: &SwarmIdentity,
-        device_code: &str,
-        accept: bool,
-    ) -> Result<u16, String> {
-        let path = "/api/v1/auth/device/claim-confirm";
-        let body = canonical_json(&json!({ "deviceCode": device_code, "accept": accept }))
-            .ok_or_else(|| "swarm enroll: canonical body".to_owned())?;
-        let auth = msp1_authorization(&identity.identity, "POST", path, &body)?;
-        match self
-            .agent
-            .post(&format!("{}{path}", self.base))
-            .set("content-type", "application/json")
-            .set("authorization", &auth)
-            .send_string(&body)
-        {
-            Ok(_) => Ok(200),
-            Err(ureq::Error::Status(status, _)) => Ok(status),
-            Err(e) => Err(format!("swarm enroll: {e}")),
-        }
+        Ok(())
     }
 
     /// POST /api/v1/auth/device/login (ADR-019 / tracker ADR-046) —
-    /// MSP1-signed exactly like `device_complete` (no session yet): the
+    /// MSP1-signed (no session yet): the
     /// account's user name + password ride in a body signed by the device key,
     /// and the tracker binds this installation to the account in the same
     /// request. `move_other` is the user's confirmed answer to an
@@ -1801,106 +1482,6 @@ pub fn swarm_status(app: AppHandle) -> CmdResult<SwarmState> {
     Ok(app.state::<crate::commands::AppServices>().swarm.current())
 }
 
-/// Start the join flow: mint a cycle, hand the work to the join thread,
-/// return immediately. The command itself does NO network I/O — a sync
-/// Tauri command runs on the WebView dispatch thread, and the start POST
-/// can take up to the 15 s timeout.
-#[tauri::command]
-pub fn swarm_join(app: AppHandle) -> CmdResult<()> {
-    let cycle = {
-        let services = app.state::<crate::commands::AppServices>();
-        services.swarm.begin_cycle()
-    };
-    spawn_join(app, cycle)
-}
-
-/// Abandon an in-flight join (the modal's Cancel). Works in every join
-/// phase — including while the start POST is still in flight: the cycle
-/// bump makes the join thread's late result a no-op.
-#[tauri::command]
-pub fn swarm_cancel_join(app: AppHandle) -> CmdResult<()> {
-    let dto = app
-        .state::<crate::commands::AppServices>()
-        .swarm
-        .cancel_local();
-    let _ = app.emit(crate::commands::events::SWARM, dto);
-    Ok(())
-}
-
-/// Leave the swarm locally. NOTE: this clears the local membership (state
-/// + the credstore session) only — the DASHBOARD-side revoke remains
-/// authoritative for the account binding. The server keeps this machine's
-/// row until the account owner revokes it there; local leave just stops
-/// the app from presenting (and heartbeating) a session it no longer wants.
-#[tauri::command]
-pub fn swarm_leave(app: AppHandle) -> CmdResult<()> {
-    let dto = {
-        let services = app.state::<crate::commands::AppServices>();
-        let swarm = &services.swarm;
-        let mut guard = swarm.state.lock().expect("swarm state");
-        swarm.cycle.fetch_add(1, Ordering::SeqCst);
-        swarm.join_cancel.store(true, Ordering::SeqCst);
-        *guard = SwarmState::NotJoined;
-        guard.clone()
-    };
-    clear_session(&crate::credstore::WindowsCredStore);
-    // The account ended for this machine: its trust and its chat end with
-    // it, as on every other way out (review, 2026-11-30).
-    forget_account_trust(&app);
-    // No membership, no account view (security review finding 2).
-    app.state::<crate::commands::AppServices>()
-        .account_directory
-        .clear();
-    let _ = app.emit(crate::commands::events::SWARM, dto);
-    Ok(())
-}
-
-/// Answer a pending account claim ([`SwarmState::ConfirmClaim`]): the join
-/// thread picks the answer up and POSTs the signed confirm (only it holds
-/// the deviceCode). Errors when no claim prompt is on screen.
-#[tauri::command]
-pub fn swarm_claim_answer(app: AppHandle, accept: bool) -> CmdResult<()> {
-    let services = app.state::<crate::commands::AppServices>();
-    if !services.swarm.answer_claim(accept) {
-        return Err("no claim is waiting for an answer".to_owned());
-    }
-    Ok(())
-}
-
-/// Gate (d) re-key: mint a FRESH Ed25519 device seed (new installation id)
-/// and drop the local session. The old identity is gone for good — its
-/// server row dies with the dashboard-side revoke (heartbeats already
-/// stopped here), and the new identity must enroll from scratch (fresh
-/// pairing code, fresh claim confirm, fresh consent on every other
-/// machine). This is the owner's recovery path when the never-rotating
-/// seed is suspected stolen: docs/security/device-seed-theft.md.
-#[tauri::command]
-pub fn swarm_rekey(app: AppHandle) -> CmdResult<String> {
-    let dto = {
-        let services = app.state::<crate::commands::AppServices>();
-        let swarm = &services.swarm;
-        let mut guard = swarm.state.lock().expect("swarm state");
-        swarm.cycle.fetch_add(1, Ordering::SeqCst);
-        swarm.join_cancel.store(true, Ordering::SeqCst);
-        *guard = SwarmState::NotJoined;
-        guard.clone()
-    };
-    // Mint the new seed FIRST (security review note): a credstore failure
-    // then leaves everything untouched instead of a cleared session with
-    // the suspected-stolen identity still installed.
-    let identity = SwarmIdentity::rekey(&crate::credstore::WindowsCredStore)?;
-    clear_session(&crate::credstore::WindowsCredStore);
-    // The account ended for this machine: its trust and its chat end with
-    // it (review, 2026-11-30).
-    forget_account_trust(&app);
-    // The old identity's account view is dead (finding 2).
-    app.state::<crate::commands::AppServices>()
-        .account_directory
-        .clear();
-    let _ = app.emit(crate::commands::events::SWARM, dto);
-    Ok(identity.installation_id())
-}
-
 // ---------------------------------------------------------------------------
 // Sign-in / sign-out (ADR-019)
 // ---------------------------------------------------------------------------
@@ -2002,13 +1583,11 @@ pub fn account_logout(app: AppHandle) -> CmdResult<()> {
         let swarm = &services.swarm;
         let mut guard = swarm.state.lock().expect("swarm state");
         swarm.cycle.fetch_add(1, Ordering::SeqCst);
-        swarm.join_cancel.store(true, Ordering::SeqCst);
         *guard = SwarmState::NotJoined;
         guard.clone()
     };
-    // Credstore I/O and file changes after the state lock drops (the
-    // swarm_leave ordering). The token is read before it is cleared — only
-    // to end it on the tracker.
+    // Credstore I/O and file changes after the state lock drops. The token
+    // is read before it is cleared — only to end it on the tracker.
     let session = load_session(&crate::credstore::WindowsCredStore);
     clear_session(&crate::credstore::WindowsCredStore);
     let forgotten = forget_account_trust(&app);
@@ -2054,7 +1633,7 @@ pub fn account_logout(app: AppHandle) -> CmdResult<()> {
 /// them again with the new account's machines. Returns how many there were.
 fn forget_account_trust(app: &AppHandle) -> usize {
     // ADR-019 (2026-11-30): the room is the account's — its chat ends with
-    // the account. The word stays saved: a sign-in joins it again.
+    // the account. A sign-in starts it again.
     crate::human_chat::suspend_room(app);
     let codes: Vec<String> = crate::chat::pairings(app)
         .into_iter()
@@ -2083,6 +1662,90 @@ fn wait_for_sign_out(app: &AppHandle) {
     if let Some(worker) = pending {
         let _ = worker.join();
     }
+}
+
+// ---------------------------------------------------------------------------
+// The agent's model call (ADR-020): the account server's proxy
+// ---------------------------------------------------------------------------
+
+/// ADR-020: the assistant's one model call — the account server's proxy,
+/// signed like every account request (MSP1 device signature + session).
+/// `body_json` MUST be the EXACT string sent over the wire (the signature's
+/// digest is over it): `{messages, tools, max_tokens}` — no model, key or
+/// provider URL; the server injects those and its strict schema rejects
+/// them from the client. On 2xx the upstream completion JSON passes
+/// through (`choices[0].message` is the app's read). Runs on the assistant
+/// worker thread — never on the UI thread (55 s, the server's cap).
+pub fn agent_completions(body_json: &str) -> Result<serde_json::Value, String> {
+    const PATH: &str = "/api/v1/account/agent/completions";
+    let identity = SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore)
+        .map_err(|e| format!("agent model call: {e}"))?;
+    let session = load_session(&crate::credstore::WindowsCredStore)
+        .ok_or_else(|| "not signed in to an account".to_owned())?;
+    let auth = msp1_authorization(&identity.identity, "POST", PATH, body_json)?;
+    let url = format!("{}{PATH}", tracker_url().trim_end_matches('/'));
+    let agent = crate::http::https_agent(Duration::from_secs(55), "deeparzak-agent");
+    match agent
+        .post(&url)
+        .set("authorization", &auth)
+        .set("x-msp-session", &session.token)
+        .set("Content-Type", "application/json")
+        .send_string(body_json)
+    {
+        Ok(resp) => resp
+            .into_json::<serde_json::Value>()
+            .map_err(|e| format!("agent model call: unreadable reply: {e}")),
+        Err(ureq::Error::Status(status, resp)) => {
+            Err(agent_completion_error(status, &read_error_body(resp)))
+        }
+        Err(e) => Err(format!("agent model call: {e}")),
+    }
+}
+
+/// The proxy's error fields: the tracker's `{error:{code,message}}` shape
+/// and a flat `{error:"code",message:"…"}` both read (the proxy answers
+/// through the tracker's error pipeline).
+fn proxy_error_fields(body: &str) -> (Option<String>, String) {
+    let value = serde_json::from_str::<serde_json::Value>(body).ok();
+    let error = value.as_ref().and_then(|v| v.get("error"));
+    let code = error
+        .and_then(|e| e.get("code"))
+        .and_then(|c| c.as_str())
+        .or_else(|| error.and_then(|e| e.as_str()))
+        .map(str::to_owned);
+    let message = value
+        .as_ref()
+        .and_then(|v| v.get("message"))
+        .and_then(|m| m.as_str())
+        .or_else(|| {
+            error
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+        })
+        .unwrap_or_default()
+        .to_owned();
+    (code, message)
+}
+
+/// The user-facing failure of one proxy model call: the status mapped to
+/// what it means for the user, with the server's own code/message when it
+/// sent one. Pure for unit tests.
+fn agent_completion_error(status: u16, body: &str) -> String {
+    let (code, message) = proxy_error_fields(body);
+    let headline = match status {
+        401 => "sign in again",
+        429 => "daily model allowance reached",
+        503 => "the model is not configured on the server",
+        502 => "the model upstream failed",
+        _ => "the account server refused the model call",
+    };
+    let detail = match (code.as_deref(), message.as_str()) {
+        (Some(code), "") => format!(" — {code}"),
+        (Some(code), message) => format!(" — {code}: {message}"),
+        (None, "") => String::new(),
+        (None, message) => format!(" — {message}"),
+    };
+    format!("{headline} (HTTP {status}){detail}")
 }
 
 /// Whether a heartbeat thread of `cycle` still owns the account: the cycle
@@ -2219,11 +1882,11 @@ fn spawn_sign_in(
                             if move_other {
                                 forget_account_trust(&app);
                             }
-                            // ADR-019 (2026-11-30): the room belongs to the
-                            // account — a saved word joins its chat again,
-                            // under this account's key (the first join of a
-                            // kit, or a machine that just moved, needs it).
-                            crate::human_chat::rejoin_saved_room(&app);
+                            // ADR-019 (2026-11-30), ADR-020: the room belongs
+                            // to the account — its chat starts under this
+                            // account's key (the first join of a kit, or a
+                            // machine that just moved, needs it).
+                            crate::human_chat::join_account_room(&app);
                             let _ = spawn_heartbeat(app, identity, cycle);
                         }
                         Approval::Stale(orphan) => {
@@ -2322,11 +1985,11 @@ enum Approval {
     SaveFailed(String),
 }
 
-/// Handle one Approved `/complete` outcome for the credstore + state:
-/// cycle currency is checked BEFORE the session is written (a stale
-/// poller must not resurrect a session the user just cleared), and a
-/// cycle that goes stale between that check and the apply gets a
-/// compensating clear of the just-written session.
+/// Handle one approved sign-in for the credstore + state: cycle currency
+/// is checked BEFORE the session is written (a stale worker must not
+/// resurrect a session the user just cleared), and a cycle that goes stale
+/// between that check and the apply gets a compensating clear of the
+/// just-written session.
 fn complete_approved(
     swarm: &SwarmService,
     creds: &dyn SessionStore,
@@ -2358,185 +2021,6 @@ fn complete_approved(
     }
 }
 
-/// The join worker: identity + start POST + the approval poll, all off
-/// the UI thread. The deviceCode never leaves this thread's stack.
-/// Returns Err only when the thread itself could not spawn.
-fn spawn_join(app: AppHandle, cycle: u64) -> CmdResult<()> {
-    std::thread::Builder::new()
-        .name("swarm-join".into())
-        .spawn(move || {
-            let identity = match SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore)
-            {
-                Ok(identity) => identity,
-                Err(reason) => {
-                    apply_state(&app, cycle, SwarmState::Failed { reason });
-                    return;
-                }
-            };
-            let client = TrackerClient::new();
-            let start = match client.device_start(&identity) {
-                Ok(start) => start,
-                Err(reason) => {
-                    apply_state(&app, cycle, SwarmState::Failed { reason });
-                    return;
-                }
-            };
-            // Cancelled while the start POST was in flight: the cycle
-            // bump already returned the user to NotJoined — stand down.
-            let user_code = start.user_code.clone();
-            if !apply_state(
-                &app,
-                cycle,
-                SwarmState::Joining {
-                    user_code: start.user_code,
-                    expires_at_ms: start.expires_at_ms,
-                },
-            ) {
-                return;
-            }
-            let device_code = start.device_code; // never leaves this thread
-            let expires_at_ms = start.expires_at_ms;
-            loop {
-                std::thread::sleep(JOIN_POLL_PERIOD);
-                {
-                    let services = app.state::<crate::commands::AppServices>();
-                    if services.swarm.join_cancel.load(Ordering::SeqCst)
-                        || services.swarm.cycle.load(Ordering::SeqCst) != cycle
-                    {
-                        return;
-                    }
-                }
-                if join_expired(expires_at_ms, now_ms()) {
-                    apply_state(
-                        &app,
-                        cycle,
-                        SwarmState::Failed {
-                            reason:
-                                "The pairing code expired before it was approved — start again."
-                                    .to_owned(),
-                        },
-                    );
-                    return;
-                }
-                match client.device_complete(&identity, &device_code) {
-                    Ok(CompleteOutcome::Approved {
-                        token,
-                        expires_at_ms: session_expires,
-                    }) => {
-                        let outcome = {
-                            let services = app.state::<crate::commands::AppServices>();
-                            complete_approved(
-                                &services.swarm,
-                                &crate::credstore::WindowsCredStore,
-                                cycle,
-                                identity.installation_id(),
-                                SessionDoc {
-                                    v: 1,
-                                    token,
-                                    expires_at_ms: session_expires,
-                                    account: None,
-                                    account_key: None,
-                                },
-                            )
-                        };
-                        match outcome {
-                            Approval::Applied(dto) => {
-                                let _ = app.emit(crate::commands::events::SWARM, dto);
-                                let _ = spawn_heartbeat(app, identity, cycle);
-                            }
-                            Approval::Stale(orphan) => {
-                                // Like the sign-in worker: the tracker minted
-                                // this session after a sign-out won here.
-                                eprintln!(
-                                    "[swarm] the enrolment finished after a sign-out — leaving \
-                                     the account again on the server"
-                                );
-                                sign_out_or_keep(
-                                    &crate::credstore::WindowsCredStore,
-                                    &orphan.token,
-                                    client.device_logout(&identity, &orphan.token),
-                                );
-                            }
-                            Approval::SaveFailed(reason) => {
-                                apply_state(&app, cycle, SwarmState::Failed { reason });
-                            }
-                        }
-                        return;
-                    }
-                    Ok(CompleteOutcome::ClaimPending { claimed_by }) => {
-                        // Gate (a): the machine asks its own user before any
-                        // account binding sticks. Show the claimer and wait.
-                        if !apply_state(
-                            &app,
-                            cycle,
-                            SwarmState::ConfirmClaim {
-                                claimed_by,
-                                expires_at_ms,
-                            },
-                        ) {
-                            return;
-                        }
-                        let accept = loop {
-                            std::thread::sleep(CLAIM_ANSWER_POLL);
-                            let services = app.state::<crate::commands::AppServices>();
-                            if services.swarm.join_cancel.load(Ordering::SeqCst)
-                                || services.swarm.cycle.load(Ordering::SeqCst) != cycle
-                            {
-                                return;
-                            }
-                            if let Some(answer) = services.swarm.take_claim_answer() {
-                                break answer;
-                            }
-                            if join_expired(expires_at_ms, now_ms()) {
-                                apply_state(
-                                    &app,
-                                    cycle,
-                                    SwarmState::Failed {
-                                        reason: "The pairing code expired before the claim was \
-                                                 confirmed — start again."
-                                            .to_owned(),
-                                    },
-                                );
-                                return;
-                            }
-                        };
-                        // Best-effort confirm: on a transport blip the next
-                        // complete poll re-reports claim_pending and the
-                        // prompt waits for another click.
-                        let _ = client.claim_confirm(&identity, &device_code, accept);
-                        if !accept {
-                            // Denied: the code is pending again — back to the
-                            // pairing-code screen for the right owner (a
-                            // deny can repeat — the next claim may be
-                            // someone else's).
-                            if !apply_state(
-                                &app,
-                                cycle,
-                                SwarmState::Joining {
-                                    user_code: user_code.clone(),
-                                    expires_at_ms,
-                                },
-                            ) {
-                                return;
-                            }
-                        }
-                        continue;
-                    }
-                    // Pending (403), rate-limited (429), server errors
-                    // (5xx), and transport blips all keep polling until
-                    // the join-window expiry above stops the loop.
-                    Ok(CompleteOutcome::Pending | CompleteOutcome::Retry) | Err(_) => continue,
-                    Ok(CompleteOutcome::Denied(reason)) => {
-                        apply_state(&app, cycle, SwarmState::Failed { reason });
-                        return;
-                    }
-                }
-            }
-        })
-        .map_err(|e| format!("swarm enroll: couldn't start the join task: {e}"))
-        .map(|_| ())
-}
-
 /// Heartbeat every 60 s while Joined (every other 30 s tick), the account
 /// directory poll on each tick (ADR-013 P2 — the rail's discovery source
 /// and the host-side consent-membership cache, so its freshness bounds how
@@ -2558,9 +2042,9 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
             // with the first directory read.
             let mut tick: u32 = 1;
             let mut first_tick = true;
-            // ADR-019: (the saved room word, its room id) derived last, and
-            // the tick at which the tracker last refused the room field.
-            let mut room_cache: Option<(Option<String>, Option<String>)> = None;
+            // ADR-019: (the account key, its room id) derived last, and the
+            // tick at which the tracker last refused the room field.
+            let mut room_cache: Option<(Option<[u8; 32]>, Option<String>)> = None;
             let mut room_refused_at: Option<u32> = None;
             // ADR-019 (2026-11-30): said once while the tracker leaves a room
             // move for later.
@@ -2570,8 +2054,8 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
             // it refuses the WHOLE heartbeat — its schema is strict).
             let mut chat_cache: Option<Option<(String, String)>> = None;
             let mut chat_refused_at: Option<u32> = None;
-            // ADR-019: saving or clearing the room word (human_chat) sends
-            // here; the tick then reports the room at once.
+            // ADR-019 step 3: this machine's chat identity becoming known or
+            // gone (human_chat) sends here; the tick then says it at once.
             let (room_wake_tx, room_wake_rx) = std::sync::mpsc::channel::<()>();
             app.state::<crate::commands::AppServices>()
                 .swarm
@@ -2583,8 +2067,8 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                 if first_tick {
                     first_tick = false;
                 } else {
-                    // ADR-019: a room word saved or cleared wakes the tick
-                    // at once; anything else waits the poll period.
+                    // ADR-019 step 3: a chat identity said or gone wakes the
+                    // tick at once; anything else waits the poll period.
                     let _ = room_wake_rx.recv_timeout(DIRECTORY_POLL_PERIOD);
                 }
                 tick = tick.wrapping_add(1);
@@ -2622,9 +2106,9 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             // ADR-019: only a session that came from the
                             // sign-in carries account trust to end.
                             let from_sign_in = session.account.is_some();
-                            // ADR-019 (2026-11-30): the key the room word is
-                            // stretched with; read again every tick, like the
-                            // token — it belongs to this session.
+                            // ADR-019 (2026-11-30): the key the account's room
+                            // is stretched from; read again every tick, like
+                            // the token — it belongs to this session.
                             let account_key = session
                                 .account_key
                                 .as_deref()
@@ -2652,42 +2136,30 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                         _ => return, // superseded by a newer cycle's state
                     }
                 };
-                // ADR-019: the room follows the saved word, read every tick
-                // (a settings read; the id costs one Argon2id, so it is
-                // derived when the word changes, not every minute).
-                let room_word = crate::human_chat::saved_room_word(&app);
-                let room_changed = room_cache.as_ref().map(|(word, _)| word) != Some(&room_word);
+                // ADR-019, ADR-020: the room is the account's own — one fixed
+                // word through the pinned derivation
+                // (`human_chat::account_room_id`) — so it follows the account
+                // key and nothing else. The id costs one Argon2id, so it is
+                // derived when the key changes, not every minute.
+                let room_changed = room_cache.as_ref().map(|(key, _)| *key) != Some(account_key);
                 if room_changed {
-                    // ADR-019 (2026-11-30): the word opens a room only inside
-                    // its account — it is stretched with the account key. A
-                    // word without a key (the session is not from the
-                    // sign-in) opens none.
-                    let room_id = match (room_word.as_deref(), account_key) {
-                        (Some(word), Some(key)) => {
-                            Some(crate::human_chat::room_id_for_word(word, &key))
-                        }
-                        (Some(_), None) => {
-                            eprintln!(
-                                "[swarm] a room word is saved, but this session has no account \
-                                 key — this machine is in no room"
-                            );
-                            None
-                        }
-                        (None, _) => None,
-                    };
+                    // ADR-019 (2026-11-30): the room is opened only inside its
+                    // account — the word is stretched with the account key. No
+                    // key (nobody signed in) opens none.
+                    let room_id = account_key.map(|key| crate::human_chat::account_room_id(&key));
                     eprintln!(
                         "[swarm] this machine's room: {}",
                         room_id.as_deref().unwrap_or("none")
                     );
-                    room_cache = Some((room_word, room_id));
-                    // A new word gets its chance again on a tracker that
-                    // refused the field before, and it is a new request
-                    // to the tracker: the window is told again if this
-                    // one has to wait.
+                    room_cache = Some((account_key, room_id));
+                    // A new room gets its chance again on a tracker that
+                    // refused the field before, and it is a new request to
+                    // the tracker: the window is told again if this one has
+                    // to wait.
                     room_refused_at = None;
                     room_move_deferred = false;
                 }
-                let in_room = room_cache.as_ref().is_some_and(|(word, _)| word.is_some());
+                let in_room = room_cache.as_ref().is_some_and(|(_, id)| id.is_some());
                 // A tracker that refused the field gets the heartbeat without
                 // it for a while (the machines are not grouped there); then it
                 // is tried again ([`ROOM_RETRY_TICKS`]).
@@ -2701,10 +2173,10 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                         }
                     };
                 // Heartbeat every other tick (60 s, the P1 cadence) — and at
-                // once when the room word changed. It goes out BEFORE the
-                // directory read of its tick, so that read never follows a
-                // room the tracker has not heard yet: a machine that just
-                // typed its word sees its room on the same tick.
+                // once when the account (so the room) changed. It goes out
+                // BEFORE the directory read of its tick, so that read never
+                // follows a room the tracker has not heard yet: a machine
+                // that just signed in is in its room on the same tick.
                 // ADR-019 step 3: the chat identity goes out as soon as it is
                 // known (or gone), and then with every heartbeat; a tracker
                 // that refused it gets it again after a while ([`ROOM_RETRY_TICKS`]).
@@ -2797,7 +2269,7 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                     if reply.and_then(|reply| reply.room_accepted) == Some(true)
                         && crate::human_chat::room_is_deferred(&app)
                     {
-                        crate::human_chat::rejoin_saved_room(&app);
+                        crate::human_chat::join_account_room(&app);
                     }
                     let status = reply.as_ref().map(|reply| reply.status);
                     let decision = heartbeat_decision(status, session_expires, now_ms());
@@ -2954,25 +2426,9 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
     }
 }
 
-/// ADR-019: the room word was saved or cleared — the heartbeat loop
-/// wakes to report the room at once instead of at its next tick. No
-/// loop is running (not signed in): nothing to wake.
-pub(crate) fn room_word_changed(app: &AppHandle) {
-    // The list of the PREVIOUS room must not vouch a Join for the new one
-    // (ADR-019): the chat node can be up in the new room a second later,
-    // and the list is read only every thirty seconds. It goes now, and the
-    // woken loop reads the new room's list at once (security review).
-    app.state::<crate::commands::AppServices>()
-        .account_directory
-        .clear();
-    wake_heartbeat(app);
-}
-
-/// Wake the heartbeat loop for a tick at once — and nothing else changes
-/// (the room word's own wake, which also drops the machine list, is
-/// [`room_word_changed`]). ADR-019 step 3: used when this machine's chat
-/// identity becomes known, or its chat node goes, so it is said — or no
-/// longer said — at once.
+/// Wake the heartbeat loop for a tick at once — and nothing else changes.
+/// ADR-019 step 3: used when this machine's chat identity becomes known, or
+/// its chat node goes, so it is said — or no longer said — at once.
 pub(crate) fn wake_heartbeat(app: &AppHandle) {
     let services = app.state::<crate::commands::AppServices>();
     if let Some(wake) = services.swarm.room_wake.lock().expect("room wake").as_ref() {
@@ -3576,13 +3032,6 @@ mod tests {
         assert_eq!(text, recanonical);
     }
 
-    #[test]
-    fn join_expiry_follows_the_clock() {
-        assert!(!join_expired(1_000, 999));
-        assert!(join_expired(1_000, 1_000)); // boundary counts as expired
-        assert!(join_expired(1_000, 2_000));
-    }
-
     // -- sign-in (ADR-019): the account server's answers --------------------
 
     #[test]
@@ -3723,6 +3172,44 @@ mod tests {
             SignupOutcome::Denied(
                 "The account server answered HTTP 500 to the sign-up.".to_owned()
             )
+        );
+    }
+
+    /// ADR-020: the model proxy's refusals reach the person in words that say
+    /// what to do, with the server's own code and message when it sent them.
+    #[test]
+    fn a_proxy_refusal_says_what_it_means() {
+        // The tracker's error shape: {error:{code,message}}.
+        let limited = agent_completion_error(
+            429,
+            r#"{"error":{"code":"rate_limited","message":"daily agent allowance exhausted; retry after UTC midnight","retryable":true}}"#,
+        );
+        assert!(
+            limited.starts_with("daily model allowance reached (HTTP 429)"),
+            "{limited}"
+        );
+        assert!(limited.contains("rate_limited"), "{limited}");
+        assert!(
+            limited.contains("retry after UTC midnight"),
+            "the server's own sentence is kept: {limited}"
+        );
+        // No body at all: the status alone names the reason.
+        assert_eq!(
+            agent_completion_error(503, ""),
+            "the model is not configured on the server (HTTP 503)"
+        );
+        // The flat shape {error:"code",message:"…"} reads the same way.
+        assert_eq!(
+            agent_completion_error(
+                401,
+                r#"{"error":"unauthorized","message":"session token invalid"}"#
+            ),
+            "sign in again (HTTP 401) — unauthorized: session token invalid"
+        );
+        // A status the map does not know is still a plain sentence.
+        assert_eq!(
+            agent_completion_error(418, ""),
+            "the account server refused the model call (HTTP 418)"
         );
     }
 
@@ -3951,39 +3438,6 @@ mod tests {
             "another 400 is not about rooms"
         );
         unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
-    }
-
-    /// The app's real prover (identity from the seed store) makes a proof
-    /// that the host-side check accepts for the same request fields — the
-    /// live test of 2026-11-29 found the check failing on real machines, and
-    /// nothing connected the two sides in a test before.
-    #[test]
-    fn the_app_account_prover_makes_a_proof_the_host_accepts() {
-        let creds = InMemorySessionStore::default();
-        let identity = SwarmIdentity::load_or_create(&creds).unwrap();
-        let prover = identity.account_prover();
-        let now = now_ms();
-        let proof = prover
-            .prove(
-                "0123456789abcdef",
-                "fedcba9876543210",
-                "sess-1",
-                "msg-1",
-                now,
-            )
-            .expect("the signer works");
-        assert_eq!(proof.installation_id, identity.installation_id());
-        assert!(
-            node_runtime::account_proof::verify_account_proof(
-                Some(&proof),
-                "0123456789abcdef",
-                "fedcba9876543210",
-                "sess-1",
-                "msg-1",
-                now,
-            ),
-            "the same fields must verify"
-        );
     }
 
     #[test]
@@ -4423,57 +3877,6 @@ mod tests {
     }
 
     #[test]
-    fn complete_outcome_classifies_the_frozen_statuses() {
-        let body = |code: &str| format!(r#"{{"error":{{"code":"{code}","message":"x"}}}}"#);
-        // 403 pending; 401 terminal with the pairing-code copy.
-        assert!(matches!(
-            complete_outcome(403, &body("pending")),
-            CompleteOutcome::Pending
-        ));
-        match complete_outcome(401, &body("unauthorized")) {
-            CompleteOutcome::Denied(reason) => assert!(reason.contains("pairing code")),
-            other => panic!("401 must be terminal, got {other:?}"),
-        }
-        // 429 (the shared enroll bucket) and 5xx retry — the poller keeps
-        // going until the join window expires.
-        assert!(matches!(
-            complete_outcome(429, &body("rate_limited")),
-            CompleteOutcome::Retry
-        ));
-        assert!(matches!(
-            complete_outcome(500, &body("internal")),
-            CompleteOutcome::Retry
-        ));
-        assert!(matches!(
-            complete_outcome(503, &body("unavailable")),
-            CompleteOutcome::Retry
-        ));
-        // 400 stale_timestamp is THIS machine's clock — terminal, with
-        // copy that names the actual cause.
-        match complete_outcome(400, &body("stale_timestamp")) {
-            CompleteOutcome::Denied(reason) => {
-                assert!(reason.to_lowercase().contains("clock"), "got {reason:?}")
-            }
-            other => panic!("stale_timestamp must be terminal, got {other:?}"),
-        }
-        // Any other 4xx is terminal-generic.
-        assert!(matches!(
-            complete_outcome(400, &body("invalid_body")),
-            CompleteOutcome::Denied(_)
-        ));
-        assert!(matches!(
-            complete_outcome(404, "{}"),
-            CompleteOutcome::Denied(_)
-        ));
-        // The body is only trusted for the code comparison — garbage
-        // bodies never crash the classifier.
-        assert!(matches!(
-            complete_outcome(400, "not json"),
-            CompleteOutcome::Denied(_)
-        ));
-    }
-
-    #[test]
     fn tracker_url_gate_allows_https_loopback_and_debug_only() {
         // Release-build rules (the pure decision; tracker_url itself sees
         // this build's cfg!(debug_assertions)).
@@ -4500,89 +3903,6 @@ mod tests {
         // Authority parsing: userinfo and ports stripped, path ignored.
         assert!(is_loopback_host(authority_host("127.0.0.1:9/x?y")));
         assert!(is_loopback_host(authority_host("user@LOCALHOST:80/")));
-    }
-
-    #[test]
-    fn start_reply_and_complete_outcome_debug_redact_secrets() {
-        let start = StartReply {
-            device_code: "d".repeat(64),
-            user_code: "AB2CDEFG".to_owned(),
-            expires_at_ms: 1,
-        };
-        let dbg = format!("{start:?}");
-        assert!(dbg.contains("<redacted>"));
-        assert!(!dbg.contains("dddd"));
-        assert!(dbg.contains("AB2CDEFG"), "the userCode is display-safe");
-
-        let approved = CompleteOutcome::Approved {
-            token: "t".repeat(64),
-            expires_at_ms: 1,
-        };
-        let dbg = format!("{approved:?}");
-        assert!(dbg.contains("<redacted>"));
-        assert!(!dbg.contains("tttt"));
-        // Panics in earlier match arms printed these via Debug — make sure
-        // the non-secret variants still render.
-        assert_eq!(format!("{:?}", CompleteOutcome::Pending), "Pending");
-        assert_eq!(format!("{:?}", CompleteOutcome::Retry), "Retry");
-    }
-
-    /// Cancel while the start POST is still in flight: the cycle bump
-    /// must discard the join thread's late result (the old
-    /// swarm_cancel_join no-op'd in this window and the Joining state
-    /// landed afterwards anyway).
-    #[test]
-    fn cancel_during_start_discards_the_late_result() {
-        let service = SwarmService::default();
-        let join_cycle = service.begin_cycle(); // swarm_join spawns, start in flight
-        // User cancels now — before any Joining state existed.
-        let dto = service.cancel_local();
-        assert!(matches!(dto, SwarmState::NotJoined));
-        // The start POST succeeds late; the thread tries to apply Joining.
-        assert!(
-            service
-                .try_apply(
-                    join_cycle,
-                    SwarmState::Joining {
-                        user_code: "AB2CDEFG".to_owned(),
-                        expires_at_ms: 1,
-                    }
-                )
-                .is_none(),
-            "a stale cycle must not apply Joining"
-        );
-        assert!(matches!(service.current(), SwarmState::NotJoined));
-        // Cancel also stands down an in-flight approval poll...
-        let join2 = service.begin_cycle();
-        assert!(
-            service
-                .try_apply(
-                    join2,
-                    SwarmState::Joining {
-                        user_code: "AB2CDEFG".to_owned(),
-                        expires_at_ms: u64::MAX,
-                    }
-                )
-                .is_some()
-        );
-        let dto = service.cancel_local();
-        assert!(matches!(dto, SwarmState::NotJoined));
-        // ...but never tears down an established membership.
-        let joined_cycle = service.begin_cycle();
-        assert!(
-            service
-                .try_apply(
-                    joined_cycle,
-                    SwarmState::Joined {
-                        installation_id: "9ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2".to_owned(),
-                        session_expires_at_ms: u64::MAX,
-                        account: None,
-                    }
-                )
-                .is_some()
-        );
-        let dto = service.cancel_local();
-        assert!(matches!(dto, SwarmState::Joined { .. }), "cancel ≠ leave");
     }
 
     /// A stale approval must not write the session credstore entry (the
@@ -4770,6 +4090,9 @@ mod tests {
         )
     }
 
+    /// ADR-020: the `/complete` poll leg went with the pairing-code join;
+    /// this contract now covers the two routes the account service still
+    /// calls — the key-introducing `start` and the heartbeat.
     #[test]
     fn wire_contract_against_a_stub_tracker() {
         let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
@@ -4778,37 +4101,14 @@ mod tests {
         let captured: std::sync::Arc<Mutex<Vec<CapturedRequest>>> = Default::default();
         let sink = captured.clone();
 
-        // start → 200 userCode; complete: 403 pending → 429 (enroll bucket)
-        // → 503 → transport drop → 200 token; heartbeat → 200 seenAt. The
-        // retryable middle answers must not stop the sequence.
+        // start → 200 userCode; heartbeat → 200 seenAt.
         std::thread::spawn(move || {
             let start = http_response(
                 "200 OK",
                 r#"{"deviceCode":"882c895e6a1d4f7bb1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4","userCode":"AB2CDEFG","verifyUrl":"https://modelswarm.deepflux.space/account","expiresAt":"2030-01-01T00:00:00.000Z"}"#,
             );
-            let pending = http_response("403 Forbidden", r#"{"error":{"code":"pending"}}"#);
-            let limited = http_response(
-                "429 Too Many Requests",
-                r#"{"error":{"code":"rate_limited","retryable":true}}"#,
-            );
-            let unavailable = http_response(
-                "503 Service Unavailable",
-                r#"{"error":{"code":"internal","retryable":true}}"#,
-            );
-            let approved = http_response(
-                "200 OK",
-                r#"{"token":"77aa11223344556677889900aabbccddeeff00112233445566778899aabbccdd","expiresAt":"2030-01-01T00:00:00.000Z"}"#,
-            );
             let heartbeat = http_response("200 OK", r#"{"seenAt":"2026-11-19T00:00:00.000Z"}"#);
-            let script: [Option<&str>; 7] = [
-                Some(&start),
-                Some(&pending),
-                Some(&limited),
-                Some(&unavailable),
-                None, // transport drop
-                Some(&approved),
-                Some(&heartbeat),
-            ];
+            let script: [Option<&str>; 2] = [Some(&start), Some(&heartbeat)];
             for response in script {
                 let Ok((stream, _)) = listener.accept() else {
                     return;
@@ -4828,63 +4128,17 @@ mod tests {
         );
 
         // -- start ----------------------------------------------------------
-        let start = client.device_start(&identity).unwrap();
-        assert_eq!(start.user_code, "AB2CDEFG");
-        assert_eq!(start.user_code.len(), 8);
-        assert!(
-            start.expires_at_ms > now_ms(),
-            "stub expiry is in the future"
-        );
-
-        // -- complete: pending, rate-limited, unavailable, dropped — then
-        //    approved. The retryable answers surface as Retry/Err, not as
-        //    terminal failures.
-        assert_eq!(
-            client
-                .device_complete(&identity, &start.device_code)
-                .unwrap(),
-            CompleteOutcome::Pending
-        );
-        assert_eq!(
-            client
-                .device_complete(&identity, &start.device_code)
-                .unwrap(),
-            CompleteOutcome::Retry,
-            "429 must classify as Retry"
-        );
-        assert_eq!(
-            client
-                .device_complete(&identity, &start.device_code)
-                .unwrap(),
-            CompleteOutcome::Retry,
-            "5xx must classify as Retry"
-        );
-        assert!(
-            client
-                .device_complete(&identity, &start.device_code)
-                .is_err(),
-            "a transport drop surfaces as Err for the poller to retry"
-        );
-        let token = match client
-            .device_complete(&identity, &start.device_code)
-            .unwrap()
-        {
-            CompleteOutcome::Approved {
-                token,
-                expires_at_ms,
-            } => {
-                assert!(expires_at_ms > now_ms());
-                token
-            }
-            other => panic!("expected approval, got {other:?}"),
-        };
+        client
+            .device_start(&identity)
+            .expect("start introduces the key");
 
         // -- heartbeat -------------------------------------------------------
+        let token = "77aa11223344556677889900aabbccddeeff00112233445566778899aabbccdd";
         assert_eq!(
             client
                 .heartbeat_reply(
                     &identity,
-                    &token,
+                    token,
                     Some("0123456789abcdef"),
                     "Test Rig",
                     RoomField::NoRoom
@@ -4897,30 +4151,12 @@ mod tests {
         unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
 
         // -- captured-wire assertions ----------------------------------------
-        let requests = recorded(&captured, 7);
-        let (
-            start_req,
-            complete_pending,
-            _limited,
-            _unavailable,
-            _dropped,
-            complete_ok,
-            heartbeat_req,
-        ) = (
-            &requests[0],
-            &requests[1],
-            &requests[2],
-            &requests[3],
-            &requests[4],
-            &requests[5],
-            &requests[6],
-        );
+        let requests = recorded(&captured, 2);
+        let (start_req, heartbeat_req) = (&requests[0], &requests[1]);
 
         // Exact paths.
         assert_eq!(start_req.method, "POST");
         assert_eq!(start_req.path, "/api/v1/auth/device/start");
-        assert_eq!(complete_pending.path, "/api/v1/auth/device/complete");
-        assert_eq!(complete_ok.path, "/api/v1/auth/device/complete");
         assert_eq!(
             heartbeat_req.path,
             format!(
@@ -4938,11 +4174,6 @@ mod tests {
             }))
             .unwrap()
         );
-        assert_eq!(
-            complete_ok.body,
-            format!("{{\"deviceCode\":\"{}\"}}", start.device_code)
-        );
-        assert_eq!(complete_pending.body, complete_ok.body);
         // P2: the heartbeat carries the contact mapping (canonical order), and
         // ADR-019: the room — `null` here, the machine is in none.
         assert_eq!(
@@ -4956,407 +4187,27 @@ mod tests {
         // start is PLAIN JSON: no Authorization envelope on it.
         assert_eq!(start_req.header("authorization"), None);
 
-        // complete/heartbeat carry the MSP1 header; decode and verify the
+        // The heartbeat carries the MSP1 header; decode and verify the
         // envelope exactly as the tracker's decodeAuthorization does.
-        for (request, path) in [
-            (complete_ok, "/api/v1/auth/device/complete"),
-            (heartbeat_req, heartbeat_req.path.as_str()),
-        ] {
-            let auth = request.header("authorization").unwrap();
-            let encoded = auth.strip_prefix("MSP1 ").expect("MSP1 prefix");
-            let decoded = URL_SAFE_NO_PAD.decode(encoded).unwrap();
-            let envelope: SignedEnvelope =
-                serde_json::from_str(&String::from_utf8(decoded).unwrap()).unwrap();
-            assert_eq!(envelope.method, "POST");
-            assert_eq!(envelope.path, path);
-            assert_eq!(envelope.installation_id, identity.installation_id());
-            assert!(envelope.verify(&identity.identity.verifying_key()));
-            assert_eq!(
-                envelope.body_digest,
-                format!(
-                    "sha256:{}",
-                    hex_lower(&Sha256::digest(request.body.as_bytes()))
-                )
-            );
-        }
+        let auth = heartbeat_req.header("authorization").unwrap();
+        let encoded = auth.strip_prefix("MSP1 ").expect("MSP1 prefix");
+        let decoded = URL_SAFE_NO_PAD.decode(encoded).unwrap();
+        let envelope: SignedEnvelope =
+            serde_json::from_str(&String::from_utf8(decoded).unwrap()).unwrap();
+        assert_eq!(envelope.method, "POST");
+        assert_eq!(envelope.path, heartbeat_req.path);
+        assert_eq!(envelope.installation_id, identity.installation_id());
+        assert!(envelope.verify(&identity.identity.verifying_key()));
+        assert_eq!(
+            envelope.body_digest,
+            format!(
+                "sha256:{}",
+                hex_lower(&Sha256::digest(heartbeat_req.body.as_bytes()))
+            )
+        );
 
         // The session rides ONLY on the heartbeat's x-msp-session header.
-        assert_eq!(complete_ok.header("x-msp-session"), None);
-        assert_eq!(heartbeat_req.header("x-msp-session"), Some(token.as_str()));
-    }
-
-    /// 401 on /complete is terminal with the pairing-code copy (unknown or
-    /// expired device code — the dashboard never approved).
-    #[test]
-    fn complete_401_is_terminal() {
-        let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let denied = http_response("401 Unauthorized", r#"{"error":{"code":"unauthorized"}}"#);
-            for _ in 0..1 {
-                let Ok((stream, _)) = listener.accept() else {
-                    return;
-                };
-                serve_exchange(stream, Some(&denied));
-            }
-        });
-        unsafe { std::env::set_var("DEEPFLUX_TRACKER_URL", format!("http://{addr}")) };
-        let identity = SwarmIdentity::load_or_create(&InMemorySessionStore::default()).unwrap();
-        let client = TrackerClient::new();
-        match client
-            .device_complete(&identity, "00".repeat(32).as_str())
-            .unwrap()
-        {
-            CompleteOutcome::Denied(reason) => {
-                assert!(reason.contains("pairing code"), "got {reason:?}");
-            }
-            other => panic!("401 must be terminal, got {other:?}"),
-        }
-        unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
-    }
-
-    /// 400 stale_timestamp is terminal with the clock copy — the tracker's
-    /// body decides, not the bare status.
-    #[test]
-    fn complete_400_stale_timestamp_names_the_clock() {
-        let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let stale = http_response(
-                "400 Bad Request",
-                r#"{"error":{"code":"stale_timestamp","message":"envelope ts outside the ±120 s replay window"}}"#,
-            );
-            for _ in 0..1 {
-                let Ok((stream, _)) = listener.accept() else {
-                    return;
-                };
-                serve_exchange(stream, Some(&stale));
-            }
-        });
-        unsafe { std::env::set_var("DEEPFLUX_TRACKER_URL", format!("http://{addr}")) };
-        let identity = SwarmIdentity::load_or_create(&InMemorySessionStore::default()).unwrap();
-        let client = TrackerClient::new();
-        match client
-            .device_complete(&identity, "00".repeat(32).as_str())
-            .unwrap()
-        {
-            CompleteOutcome::Denied(reason) => {
-                assert!(reason.to_lowercase().contains("clock"), "got {reason:?}");
-            }
-            other => panic!("stale_timestamp must be terminal, got {other:?}"),
-        }
-        unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
-    }
-
-    /// LIVE P2 smoke (loopback): the full account flow against a REAL
-    /// Next.js tracker - run the dev server with
-    /// `ACCOUNT_SIGNUP_OPEN=1 MSP_RATE_ENROLL_PER_IP=60 npm run dev
-    /// -- --port 3210` (memory store; no DATABASE_URL) and then
-    /// `DEEPFLUX_P2_LIVE_TRACKER=http://127.0.0.1:3210 cargo test ...
-    /// p2_account_flow -- --nocapture`. Skipped without the env var -
-    /// this is the runtime pass the unit suites cannot be (real route
-    /// wiring, cookies, the claim UX data flow end to end).
-    #[test]
-    fn p2_account_flow_against_a_live_tracker() {
-        let Ok(base) = std::env::var("DEEPFLUX_P2_LIVE_TRACKER") else {
-            eprintln!("SKIP p2 live smoke: DEEPFLUX_P2_LIVE_TRACKER not set");
-            return;
-        };
-        let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
-        unsafe { std::env::set_var("DEEPFLUX_TRACKER_URL", &base) };
-
-        let identity_a = SwarmIdentity {
-            identity: modelswarm_identity::InstallationIdentity::generate(),
-        };
-        let identity_b = SwarmIdentity {
-            identity: modelswarm_identity::InstallationIdentity::generate(),
-        };
-        let client = TrackerClient::new();
-
-        // The website half of the ceremony (the dashboard user): signup ->
-        // msw_session cookie, then the claim/revoke verbs with that cookie.
-        let web = |method: &str,
-                   path: &str,
-                   body: Option<&str>,
-                   cookie: Option<&str>|
-         -> (u16, String, String) {
-            let mut request = client.agent.request(method, &format!("{base}{path}"));
-            request = request.set("content-type", "application/json");
-            if let Some(cookie) = cookie {
-                request = request.set("cookie", &format!("msw_session={cookie}"));
-            }
-            let result = match body {
-                Some(body) => request.send_string(body),
-                None => request.call(),
-            };
-            match result {
-                Ok(resp) => {
-                    let status = resp.status();
-                    let set_cookie = resp.header("set-cookie").unwrap_or_default().to_owned();
-                    let mut text = String::new();
-                    use std::io::Read as _;
-                    let _ = resp.into_reader().take(8192).read_to_string(&mut text);
-                    (status, text, set_cookie)
-                }
-                Err(ureq::Error::Status(status, resp)) => {
-                    let mut text = String::new();
-                    let _ = resp.into_reader().take(8192).read_to_string(&mut text);
-                    (status, text, String::new())
-                }
-                Err(e) => panic!("p2 smoke: {method} {path}: {e}"),
-            }
-        };
-        let json_field = |text: &str, field: &str| -> String {
-            serde_json::from_str::<serde_json::Value>(text)
-                .ok()
-                .and_then(|v| v.get(field).and_then(|f| f.as_str()).map(str::to_owned))
-                .unwrap_or_default()
-        };
-
-        // -- the website account ------------------------------------------
-        let tag = now_ms();
-        let user_name = format!("p2smoke-{tag}");
-        let (status, _, set_cookie) = web(
-            "POST",
-            "/api/v1/account/signup",
-            Some(&format!(
-                "{{\"userName\":\"{user_name}\",\"password\":\"correct-horse-battery\",\"displayName\":\"P2 Smoke\"}}"
-            )),
-            None,
-        );
-        assert_eq!(status, 201, "signup failed");
-        let cookie = set_cookie
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .strip_prefix("msw_session=")
-            .expect("signup set-cookie carries msw_session")
-            .to_owned();
-        assert!(cookie.bytes().all(|b| b.is_ascii_hexdigit()) && cookie.len() == 64);
-
-        // -- machine A enrolls; the account claims; A confirms ------------
-        let start_a = client.device_start(&identity_a).expect("A start");
-        let (status, body, _) = web(
-            "POST",
-            "/api/v1/account/devices/approve",
-            Some(&format!(
-                "{{\"userCode\":\"{}\",\"label\":\"Smoke A\"}}",
-                start_a.user_code
-            )),
-            Some(&cookie),
-        );
-        assert_eq!(status, 202, "claim A failed: {body}");
-        assert_eq!(json_field(&body, "status"), "claim_pending");
-        match client
-            .device_complete(&identity_a, &start_a.device_code)
-            .unwrap()
-        {
-            CompleteOutcome::ClaimPending { claimed_by } => {
-                // The masked claimer: first char + *** (maskName).
-                assert_eq!(claimed_by, "p***", "mask");
-            }
-            other => panic!("A complete must be claim_pending, got {other:?}"),
-        }
-        assert_eq!(
-            client
-                .claim_confirm(&identity_a, &start_a.device_code, true)
-                .unwrap(),
-            200
-        );
-        let token_a = match client
-            .device_complete(&identity_a, &start_a.device_code)
-            .unwrap()
-        {
-            CompleteOutcome::Approved { token, .. } => token,
-            other => panic!("A complete must be approved, got {other:?}"),
-        };
-
-        // -- machine B: same handshake -------------------------------------
-        let start_b = client.device_start(&identity_b).expect("B start");
-        let (status, body, _) = web(
-            "POST",
-            "/api/v1/account/devices/approve",
-            Some(&format!(
-                "{{\"userCode\":\"{}\",\"label\":\"Smoke B\"}}",
-                start_b.user_code
-            )),
-            Some(&cookie),
-        );
-        assert_eq!(status, 202, "claim B failed: {body}");
-        match client
-            .device_complete(&identity_b, &start_b.device_code)
-            .unwrap()
-        {
-            CompleteOutcome::ClaimPending { .. } => {}
-            other => panic!("B complete must be claim_pending, got {other:?}"),
-        }
-        assert_eq!(
-            client
-                .claim_confirm(&identity_b, &start_b.device_code, true)
-                .unwrap(),
-            200
-        );
-        let token_b = match client
-            .device_complete(&identity_b, &start_b.device_code)
-            .unwrap()
-        {
-            CompleteOutcome::Approved { token, .. } => token,
-            other => panic!("B complete must be approved, got {other:?}"),
-        };
-
-        // -- liveness + the signaling mapping + the room (ADR-019: a tracker
-        // without rooms answers 400 to the field) --------------------------
-        let sig_a = "a1b2c3d4e5f60718";
-        let sig_b = "b1a2c3d4e5f60718";
-        let room = "ab".repeat(16);
-        assert_eq!(
-            client
-                .heartbeat_reply(
-                    &identity_a,
-                    &token_a,
-                    Some(sig_a),
-                    "Smoke A",
-                    RoomField::Id(&room)
-                )
-                .unwrap()
-                .status,
-            200
-        );
-        assert_eq!(
-            client
-                .heartbeat_reply(
-                    &identity_b,
-                    &token_b,
-                    Some(sig_b),
-                    "Smoke B",
-                    RoomField::Id(&room)
-                )
-                .unwrap()
-                .status,
-            200
-        );
-
-        // -- the directory: B sees the account, A controllable -------------
-        let directory = client
-            .account_directory(&identity_b, &token_b)
-            .expect("directory");
-        let row_a = directory
-            .iter()
-            .find(|m| m.installation_id == identity_a.installation_id())
-            .expect("A in directory");
-        assert_eq!(row_a.signaling_device_id.as_deref(), Some(sig_a));
-        assert_eq!(row_a.label.as_deref(), Some("Smoke A"));
-        assert!(row_a.last_seen_at_ms.is_some(), "heartbeat touched A's row");
-        assert!(
-            directory
-                .iter()
-                .any(|m| m.installation_id == identity_b.installation_id())
-        );
-
-        // -- ADR-019: rooms. Both machines named one room, so each sees the
-        // other. A leaving the room takes it out of B's list, and A — in no
-        // room — sees nobody; back in, it is listed again.
-        let list_a = client
-            .account_directory(&identity_a, &token_a)
-            .expect("A's directory");
-        assert!(
-            list_a
-                .iter()
-                .any(|m| m.installation_id == identity_b.installation_id()),
-            "A sees B: same room"
-        );
-        assert_eq!(
-            client
-                .heartbeat_reply(
-                    &identity_a,
-                    &token_a,
-                    Some(sig_a),
-                    "Smoke A",
-                    RoomField::NoRoom
-                )
-                .unwrap()
-                .status,
-            200
-        );
-        let list_b = client
-            .account_directory(&identity_b, &token_b)
-            .expect("B's directory");
-        assert!(
-            !list_b
-                .iter()
-                .any(|m| m.installation_id == identity_a.installation_id()),
-            "A left the room: B does not see it"
-        );
-        assert!(
-            client
-                .account_directory(&identity_a, &token_a)
-                .expect("A's directory, no room")
-                .is_empty(),
-            "a machine in no room sees nobody"
-        );
-        assert_eq!(
-            client
-                .heartbeat_reply(
-                    &identity_a,
-                    &token_a,
-                    Some(sig_a),
-                    "Smoke A",
-                    RoomField::Id(&room)
-                )
-                .unwrap()
-                .status,
-            200
-        );
-        let list_b = client
-            .account_directory(&identity_b, &token_b)
-            .expect("B's directory again");
-        assert!(
-            list_b
-                .iter()
-                .any(|m| m.installation_id == identity_a.installation_id()),
-            "A is back in the room"
-        );
-
-        // -- dashboard revoke A: the directory drops it, A's liveness dies --
-        let (status, body, _) = web(
-            "POST",
-            &format!(
-                "/api/v1/account/machines/{}/revoke",
-                identity_a.installation_id()
-            ),
-            Some("{}"),
-            Some(&cookie),
-        );
-        assert_eq!(status, 200, "revoke A failed: {body}");
-        assert_eq!(
-            client
-                .heartbeat_reply(
-                    &identity_a,
-                    &token_a,
-                    Some(sig_a),
-                    "Smoke A",
-                    RoomField::Id(&room)
-                )
-                .unwrap()
-                .status,
-            404
-        );
-        let directory = client
-            .account_directory(&identity_b, &token_b)
-            .expect("directory after revoke");
-        assert!(
-            !directory
-                .iter()
-                .any(|m| m.installation_id == identity_a.installation_id()),
-            "revoked A must leave the directory"
-        );
-
-        eprintln!(
-            "p2 live smoke OK: claim handshake, directory mapping, and revoke all verified against {base}"
-        );
-        unsafe { std::env::remove_var("DEEPFLUX_P2_LIVE_TRACKER") };
-        unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
+        assert_eq!(start_req.header("x-msp-session"), None);
+        assert_eq!(heartbeat_req.header("x-msp-session"), Some(token));
     }
 }

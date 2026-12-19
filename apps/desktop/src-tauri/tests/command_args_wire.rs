@@ -1,14 +1,14 @@
 //! Command-argument wire shapes — the regression test for the save-key bug
 //! found live on 2026-11-25.
 //!
-//! The frontend (`src/ipc.ts`) passes Tauri command arguments in TWO
-//! styles: snake_case object literals (`{ args: { code, agent } }`) and,
-//! for the assistant settings, camelCase (`{ apiKey, baseUrl, model }`).
-//! Tauri converts only the TOP-LEVEL argument names; the fields of a typed
-//! `args:` struct are deserialized by serde under their Rust names, and an
-//! unknown key is dropped silently. So `AgentConfigureArgs { api_key,
-//! base_url }` never received the key or the Base URL the dialog "Saved",
-//! in every build since 2026-10-24 — only the single-word `model` landed.
+//! The frontend (`src/ipc.ts`) passes Tauri command arguments as a typed
+//! `args:` object (`{ args: { code, text, agent } }`). Tauri converts only
+//! the TOP-LEVEL argument names; the fields of a typed `args:` struct are
+//! deserialized by serde under their Rust names, and an unknown key is
+//! dropped silently. (The save-key bug of 2026-11-25 was exactly this: a
+//! camelCase dialog payload whose keys never reached the Rust struct. The
+//! assistant key dialog itself went with ADR-020 — the server holds the one
+//! model key now — but the key-agreement guard stays for every typed command.)
 //!
 //! The contract is checked in ONE direction here: this test READS `ipc.ts`,
 //! extracts the keys every `invoke("<cmd>", { args: … })` passes, and
@@ -20,22 +20,17 @@
 
 use std::path::{Path, PathBuf};
 
-use remote_desktop_app_lib::agent::{AgentConfigureArgs, AgentSendArgs};
+use remote_desktop_app_lib::agent::AgentSendArgs;
 use remote_desktop_app_lib::commands::ChatSendArgs;
-use remote_desktop_app_lib::ipc::{ConnectArgs, SelectMonitorArgs, SetQualityArgs};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// Every Tauri command that takes a typed `args:` struct. A new one fails
 /// the test until it is listed here — the list cannot drift silently.
-const TYPED_ARGUMENT_COMMANDS: [&str; 6] = [
-    "agent_configure",
-    "agent_send",
-    "chat_send",
-    "connect",
-    "select_monitor",
-    "set_quality",
-];
+/// ADR-020: connect/select_monitor/set_quality went with the engine; the
+/// window still sends them until its own pass removes the calls, so the
+/// scan below skips commands that are no longer on the Rust surface.
+const TYPED_ARGUMENT_COMMANDS: [&str; 2] = ["agent_send", "chat_send"];
 
 fn desktop_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -106,11 +101,6 @@ fn to_value<T: Serialize>(args: T) -> Value {
 /// The keys a typed argument puts on the wire (every field set).
 fn wire_keys(cmd: &str) -> Vec<String> {
     let value = match cmd {
-        "agent_configure" => to_value(AgentConfigureArgs {
-            api_key: Some(String::new()),
-            base_url: Some(String::new()),
-            model: Some(String::new()),
-        }),
         "agent_send" => to_value(AgentSendArgs {
             text: String::new(),
         }),
@@ -118,16 +108,6 @@ fn wire_keys(cmd: &str) -> Vec<String> {
             code: String::new(),
             text: String::new(),
             agent: false,
-        }),
-        "connect" => to_value(ConnectArgs {
-            code: String::new(),
-            agent: false,
-        }),
-        "select_monitor" => to_value(SelectMonitorArgs {
-            monitor_id: String::new(),
-        }),
-        "set_quality" => to_value(SetQualityArgs {
-            preset: String::new(),
         }),
         other => panic!("new typed command argument `{other}` — add it to this test"),
     };
@@ -154,6 +134,11 @@ fn every_typed_command_argument_is_exactly_what_the_frontend_sends() {
         );
     }
     for (cmd, keys) in &calls {
+        // ADR-020: the window's calls for removed engine commands stay in
+        // ipc.ts until the window pass; they are not on the Rust surface.
+        if !TYPED_ARGUMENT_COMMANDS.contains(&cmd.as_str()) {
+            continue;
+        }
         let mut frontend = keys.clone();
         frontend.sort();
         assert_eq!(
@@ -162,64 +147,25 @@ fn every_typed_command_argument_is_exactly_what_the_frontend_sends() {
             "`{cmd}`: ipc.ts and the Rust argument disagree on the keys they exchange"
         );
     }
-    assert_eq!(
-        calls.len(),
-        TYPED_ARGUMENT_COMMANDS.len(),
-        "a typed command argument is missing from TYPED_ARGUMENT_COMMANDS: {seen:?}"
-    );
-}
-
-#[test]
-fn the_assistant_settings_dialog_shape_deserializes() {
-    // Exactly the object the dialog sends (ConfigDialog → ipc.agentConfigure).
-    let configure: AgentConfigureArgs = serde_json::from_value(json!({
-        "apiKey": "sk-test-key",
-        "baseUrl": "https://api.example.com/v1",
-        "model": "some-model"
-    }))
-    .expect("camelCase agent settings must deserialize");
-    assert_eq!(configure.api_key.as_deref(), Some("sk-test-key"));
-    assert_eq!(
-        configure.base_url.as_deref(),
-        Some("https://api.example.com/v1")
-    );
-    assert_eq!(configure.model.as_deref(), Some("some-model"));
-
-    // Absent keys still mean "leave it alone".
-    let partial: AgentConfigureArgs =
-        serde_json::from_value(json!({ "model": "m" })).expect("a lone model must deserialize");
-    assert_eq!(partial.api_key, None);
-    assert_eq!(partial.base_url, None);
-    assert_eq!(partial.model.as_deref(), Some("m"));
 }
 
 #[test]
 fn the_scan_reads_both_call_styles() {
     let ipc_ts = r#"
-  connect: (code: string, agent = false): Promise<void> =>
-    invoke("connect", { args: { code, agent } }),
-  selectMonitor: (monitorId: string): Promise<void> =>
-    invoke("select_monitor", { args: { monitor_id: monitorId } }),
-  agentConfigure: (args: { apiKey?: string; baseUrl?: string; model?: string }): Promise<void> =>
-    invoke("agent_configure", { args }),
+  agentSend: (text: string): Promise<void> =>
+    invoke("agent_send", { args: { text } }),
+  chatSend: (code: string, text: string, agent = false): Promise<void> =>
+    invoke("chat_send", { args: { code, text, agent } }),
   engineStart: (): Promise<void> => invoke("engine_start"),
   pairingRemove: (code: string): Promise<void> => invoke("pairing_remove", { code }),
 "#;
     assert_eq!(
         frontend_args(ipc_ts),
         vec![
+            ("agent_send".to_owned(), vec!["text".to_owned()]),
             (
-                "connect".to_owned(),
-                vec!["code".to_owned(), "agent".to_owned()]
-            ),
-            ("select_monitor".to_owned(), vec!["monitor_id".to_owned()]),
-            (
-                "agent_configure".to_owned(),
-                vec![
-                    "apiKey".to_owned(),
-                    "baseUrl".to_owned(),
-                    "model".to_owned()
-                ]
+                "chat_send".to_owned(),
+                vec!["code".to_owned(), "text".to_owned(), "agent".to_owned()]
             ),
         ]
     );

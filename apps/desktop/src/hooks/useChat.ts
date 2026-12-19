@@ -1,61 +1,134 @@
 /**
  * useChat: conversation state for one machine (RD-022). Loads persisted
- * history, appends live `engine://chat` events for that peer, and sends
- * through `chat_send` (which routes in-session or via the sealed inbox).
+ * history, appends live `engine://chat` events for that machine, and sends
+ * through `chat_send` (ADR-020: over the account's chat — the session wire
+ * and the sealed inbox are gone).
+ *
+ * ADR-019 step 4: a machine is named by its KEY — its device code, or the
+ * installation id of one that shares no screen. The backend matches a key
+ * without regard to case and keeps the conversation under the lower-cased
+ * one, so the event's `peer` (always lower-cased) is compared that way.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, CHAT_EVENT } from "../ipc";
 import type { ChatLine } from "../ipc";
 import { listen } from "@tauri-apps/api/event";
 
+/** What the backend sends with `engine://chat`. */
+export interface ChatEventPayload {
+  peer: string;
+  sender: string;
+  body: string;
+  id: number;
+  ts_ms: number;
+  /** Present on a line THIS machine sent: `sender` is then the stored word
+   * (`to-agent`…). An arrival carries the wire's word and gets `peer-`. */
+  own?: boolean;
+}
+
+/** One event as a stored line. */
+export function lineOf(payload: ChatEventPayload): ChatLine {
+  return {
+    id: payload.id,
+    ts_ms: payload.ts_ms,
+    sender: payload.own === true ? payload.sender : `peer-${payload.sender}`,
+    body: payload.body,
+  };
+}
+
+/** The id of the copy the box keeps while its line is on its way: negative,
+ * so it is never the id of a line the backend kept (a review finding of
+ * step 4: dated by the millisecond, such a copy could land on one). */
+let OPTIMISTIC_SEQ = 0;
+const nextOptimisticId = () => --OPTIMISTIC_SEQ;
+
+/** Where in `lines` is the copy that a line takes the place of: among the
+ * ids of those copies (`typed`), the first that `matches`; null for none. */
+function typedAt(
+  lines: ChatLine[],
+  typed: number[],
+  matches: (copy: ChatLine) => boolean,
+): number | null {
+  for (const id of typed) {
+    const at = lines.findIndex((l) => l.id === id);
+    if (at >= 0 && matches(lines[at])) return at;
+  }
+  return null;
+}
+
+/** Fold one arrived line into the list (pure): a line kept by id stays as it
+ * is; this machine's own line (`own`) takes the place of the copy the box
+ * typed — one of `typed`, the ids of those copies, and only one with the
+ * same sender and text; anything else is a line of its own. Never by text
+ * alone: two identical sends are two lines (a review finding of step 4: the
+ * second took the first's place). A copy that says MORE than the kept line
+ * is still its copy — the backend kept less of the text than was typed (a
+ * review of step 4) — but a copy that says exactly the text wins. */
+export function withLine(
+  lines: ChatLine[],
+  payload: ChatEventPayload,
+  typed: number[] = [],
+): ChatLine[] {
+  if (lines.some((l) => l.id === payload.id)) return lines;
+  const line = lineOf(payload);
+  if (payload.own === true) {
+    const same = (copy: ChatLine) => copy.sender === line.sender && copy.body === line.body;
+    const cut = (copy: ChatLine) =>
+      copy.sender === line.sender && line.body !== "" && copy.body.startsWith(line.body);
+    const at = typedAt(lines, typed, same) ?? typedAt(lines, typed, cut);
+    if (at !== null) {
+      const next = lines.slice();
+      next[at] = line;
+      return next;
+    }
+  }
+  return [...lines, line];
+}
+
+/** Whether an event is of the machine `key` names (either spelling). */
+export function isOfMachine(payload: ChatEventPayload, key: string): boolean {
+  return payload.peer.toLowerCase() === key.trim().toLowerCase();
+}
+
 export interface ChatBinding {
   lines: ChatLine[];
   sending: boolean;
   /** Send a line to this machine. `toAgent` addresses the peer's
-   * assistant (the AgentChat box): over a live session with that machine,
-   * or — for a machine of this room — as a direct message over the room's
-   * chat (ADR-019 step 3). For any other machine out of a session the
-   * backend refuses, and the reason is thrown. */
+   * assistant (the AgentChat box): as a direct message over the room's
+   * chat (ADR-019 step 3). A machine the chat does not reach is refused
+   * by the backend, and the reason is thrown. */
   send: (text: string, toAgent?: boolean) => Promise<void>;
   refresh: () => Promise<void>;
 }
 
-export function useChat(code: string | null): ChatBinding {
+export function useChat(key: string | null): ChatBinding {
   const [lines, setLines] = useState<ChatLine[]>([]);
   const [sending, setSending] = useState(false);
-  const codeRef = useRef(code);
-  codeRef.current = code;
+  const keyRef = useRef(key);
+  keyRef.current = key;
+  // The ids of the copies this box typed that may still be on their way (the
+  // last few: a copy that was replaced is in no list any more).
+  const typedRef = useRef<number[]>([]);
 
   const refresh = useCallback(async () => {
-    if (!code) {
+    typedRef.current = [];
+    if (!key) {
       setLines([]);
       return;
     }
     try {
-      setLines(await api.chatHistory(code));
+      setLines(await api.chatHistory(key));
     } catch {
       setLines([]);
     }
-  }, [code]);
+  }, [key]);
 
   useEffect(() => {
     void refresh();
     const unbind = listen(CHAT_EVENT, (event) => {
-      const payload = event.payload as { peer: string; sender: string; body: string; id: number; ts_ms: number };
-      if (codeRef.current && payload.peer === codeRef.current) {
-        setLines((prev) =>
-          prev.some((l) => l.id === payload.id)
-            ? prev
-            : [
-                ...prev,
-                {
-                  id: payload.id,
-                  ts_ms: payload.ts_ms,
-                  sender: `peer-${payload.sender}`,
-                  body: payload.body,
-                },
-              ],
-        );
+      const payload = event.payload as ChatEventPayload;
+      if (keyRef.current && isOfMachine(payload, keyRef.current)) {
+        setLines((prev) => withLine(prev, payload, typedRef.current));
       }
     });
     return () => {
@@ -66,24 +139,27 @@ export function useChat(code: string | null): ChatBinding {
   const send = useCallback(
     async (text: string, toAgent = false) => {
       const trimmed = text.trim();
-      if (!trimmed || !code || sending) return;
+      if (!trimmed || !key || sending) return;
       setSending(true);
       const sender = toAgent ? "to-agent" : "user";
+      // The copy is kept BEFORE the line goes: the backend tells the window
+      // about its own line while the command runs, so the copy is there to
+      // take its place — and two identical sends keep a copy each.
+      const id = nextOptimisticId();
+      typedRef.current = [...typedRef.current.slice(-7), id];
+      setLines((prev) => [...prev, { id, ts_ms: Date.now(), sender, body: trimmed }]);
       try {
-        await api.chatSend(code, trimmed, toAgent);
-        setLines((prev) =>
-          prev.some((l) => l.body === trimmed && l.sender === sender)
-            ? prev
-            : [
-                ...prev,
-                { id: Date.now(), ts_ms: Date.now(), sender, body: trimmed },
-              ],
-        );
+        await api.chatSend(key, trimmed, toAgent);
+      } catch (err) {
+        // It did not go: the copy goes with it. What the backend kept of the
+        // try — an ask, and the line that says it was not sent — stays.
+        setLines((prev) => prev.filter((l) => l.id !== id));
+        throw err;
       } finally {
         setSending(false);
       }
     },
-    [code, sending],
+    [key, sending],
   );
 
   return { lines, sending, send, refresh };

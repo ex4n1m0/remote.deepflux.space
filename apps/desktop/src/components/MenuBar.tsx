@@ -1,8 +1,8 @@
 /** Top menu bar (0.8.0 GUI restructure): File / Config / Help. Everything
  * configurable moves off the main surface into these menus — the workspace
- * keeps only machines, chat, sessions, and the assistant. In-app HTML (not
- * a native OS menu) so it matches the shell's styling; no extra Tauri
- * permissions. Click-outside and Esc close; items are real buttons. */
+ * keeps only machines, chat, and the assistant. In-app HTML (not a native
+ * OS menu) so it matches the shell's styling; no extra Tauri permissions.
+ * Click-outside and Esc close; items are real buttons. */
 import { useEffect, useRef, useState } from "react";
 import type { ConfigSection } from "./ConfigDialog";
 
@@ -11,7 +11,7 @@ export type MenuId = "file" | "config" | "help";
 export interface MenuItemDef {
   id: string;
   label: string;
-  /** Right-aligned hint (shortcut, e.g. "Ctrl+Shift+D"). */
+  /** Right-aligned hint (shortcut). */
   hint?: string;
   onPick: () => void;
 }
@@ -20,7 +20,6 @@ export interface MenuBarProps {
   version: string | null;
   onOpenConfig: (section: ConfigSection) => void;
   onAbout: () => void;
-  onDiagnostics: () => void;
   /** ADR-008: force an update check now (Help menu). */
   onCheckForUpdates: () => void;
   onQuit: () => void;
@@ -32,7 +31,6 @@ export function MenuBar({
   version,
   onOpenConfig,
   onAbout,
-  onDiagnostics,
   onCheckForUpdates,
   onQuit,
 }: MenuBarProps) {
@@ -92,17 +90,17 @@ export function MenuBar({
 
   return (
     <div className="menu-bar" ref={barRef} role="menubar" aria-label="Application menu">
-      {menu("file", "File", [{ id: "quit", label: "Quit DeepFlux", onPick: onQuit }])}
+      {menu("file", "File", [{ id: "quit", label: "Quit Deeparzak", onPick: onQuit }])}
       {menu("config", "Config", [
+        // ADR-020: the pairing list is gone — with it "Trusted machines…".
         { id: "settings", label: "Settings…", onPick: () => onOpenConfig("settings") },
-        { id: "trusted", label: "Trusted machines…", onPick: () => onOpenConfig("trusted") },
-        { id: "assistant", label: "Assistant…", onPick: () => onOpenConfig("assistant") },
         { id: "swarm", label: "Advanced…", onPick: () => onOpenConfig("swarm") },
       ])}
       {menu("help", "Help", [
+        // ADR-020: the remote-control engine is gone — with it Diagnostics.
         {
           id: "about",
-          label: "About DeepFlux",
+          label: "About Deeparzak",
           hint: version ? `v${version}` : undefined,
           onPick: onAbout,
         },
@@ -111,7 +109,6 @@ export function MenuBar({
           label: "Check for updates…",
           onPick: onCheckForUpdates,
         },
-        { id: "diag", label: "Diagnostics", hint: "Ctrl+Shift+D", onPick: onDiagnostics },
         { id: "site", label: "Open website", onPick: () => void openSite() },
       ])}
     </div>

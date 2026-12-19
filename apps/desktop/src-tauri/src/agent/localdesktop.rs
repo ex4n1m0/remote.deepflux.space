@@ -6,12 +6,12 @@
 //!
 //! What lives here:
 //! * **See** — a GDI copy of the primary monitor into a top-down DIB,
-//!   turned into a JPEG by the pure helpers in `node_runtime::screenshot`
-//!   (same 1600 px long edge and quality as the remote screenshot).
-//! * **Act** — the SAME `input_windows::SendInputSink` the host role uses
-//!   for remote control (invariant 7: injection stays behind the narrow
-//!   trait; coordinate mapping, held-state tracking and release-all are the
-//!   product's, not a second implementation). A fresh sink per tool call,
+//!   turned into a JPEG by the pure helpers in [`crate::image`]
+//!   (1600 px long edge, quality 80).
+//! * **Act** — `input_windows::SendInputSink` (invariant 7: injection stays
+//!   behind the narrow trait; coordinate mapping, held-state tracking and
+//!   release-all are the product's, not a second implementation). A fresh
+//!   sink per tool call,
 //!   wrapped in a drop guard that releases anything still held, so a step
 //!   that fails half-way cannot leave a modifier or a button down.
 //! * **Stay out of its own app** — the guards in [`mouse_refusal`] and
@@ -29,9 +29,10 @@ use std::ffi::c_void;
 use std::fmt;
 use std::time::Duration;
 
-use input_windows::{InputSink, MonitorRect, SendInputSink};
-use node_runtime::screenshot::{bgra_to_rgb, encode_jpeg, resize_rgb_bilinear, scale_dims};
-use protocol::wire::{AllKeysUpTrigger, ButtonState, InputEvent, MouseButton};
+use crate::image::{bgra_to_rgb, encode_jpeg, resize_rgb_bilinear, scale_dims};
+use input_windows::{
+    AllKeysUpTrigger, ButtonState, InputEvent, InputSink, MonitorRect, MouseButton, SendInputSink,
+};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,

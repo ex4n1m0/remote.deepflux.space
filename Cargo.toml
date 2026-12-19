@@ -1,68 +1,20 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/protocol",
-    "crates/session",
-    "crates/diagnostics",
-    "crates/frame-surface",
-    "crates/capture-windows",
-    "crates/codec-windows",
-    "crates/transport-webrtc",
     "crates/input-windows",
-    "crates/render-windows",
-    "crates/node-runtime",
     # M4 product shell (RD-011/RD-012). Its dependency pins (tauri tree)
     # live in apps/desktop/src-tauri/Cargo.toml; the integrator
     # consolidates them into [workspace.dependencies] later.
     "apps/desktop/src-tauri",
-    # ModelSwarm crates imported at the pinned MSP v0.2.42 (ADR-013, D1;
-    # source: MSP repo commit 16995d3). They keep their own edition 2021 /
-    # version 0.2.42 and their inline MSP lint tables (unsafe_code forbid,
-    # clippy all deny) instead of inheriting this workspace's tables, so
-    # Remote's existing lint posture is unchanged. Fixture tree
-    # protocol/vectors/ is copied alongside (referenced by tests and
-    # compile-time include_str!).
-    "crates/modelswarm-types",
+    # ADR-020 (DeepClaw): the remote-desktop engine crates and the ModelSwarm
+    # merge were removed. Of the fifteen modelswarm-* crates imported at the
+    # pinned MSP v0.2.42 (ADR-013), only modelswarm-identity stays — the
+    # account system's Ed25519 installation identity + signed-envelope /
+    # timestamp helpers. It keeps its own edition 2021 / version 0.2.42 and
+    # inline MSP lint tables (unsafe_code forbid, clippy all deny). The
+    # canonical-JSON implementation it used from modelswarm-types moved into
+    # its src/canonical.rs (verbatim) when types was removed.
     "crates/modelswarm-identity",
-    "crates/modelswarm-transport",
-    "crates/modelswarm-eligibility",
-    "crates/modelswarm-runtime",
-    "crates/modelswarm-scheduler",
-    "crates/modelswarm-session",
-    "crates/modelswarm-speculation",
-    "crates/modelswarm-store",
-    "crates/modelswarm-gateway",
-    "crates/modelswarm-telemetry",
-    "crates/modelswarm-winjob",
-    "crates/modelswarm-resource",
-    # MSP composition crates imported for P4 (ADR-013; source pin 16995d3,
-    # MSP v0.2.42 — unchanged from the pin at import). modelswarm-node is the
-    # engine/serving/remote/executor/catalog wiring the leaf crates lacked;
-    # tracker-api + dns are its deps. Same MSP-import style: own edition 2021 /
-    # version 0.2.42 / inline MSP lint tables. Recorded deviations: (1)
-    # tracker-api/dns/node pull reqwest 0.12 rustls-tls + DoH (the app's stated
-    # posture is schannel/ureq; rustls coexists as a separate crate graph);
-    # (2) protocol/keys/hub-public.hex copied verbatim from the pin — it MUST
-    # match the staging tracker's MSP_HUB_SEED, a verification that needs VM
-    # access not available here (gap recorded, key not re-minted/weakened).
-    # (3) node's chat-wall suite (tests/advisory_chat_wall.rs, ADR-037) is
-    # RE-POINTED at this repo's consumer, not relaxed: the dependency-graph
-    # pin names remote-desktop-app as node's only dependent, the
-    # one-transport-site scan walks the app crate in place of MSP's dropped
-    # desktop shell, and the chat-scope leg asserts the app-wide
-    # no-advisory-surface property. There the name `AssistantState` is
-    # excluded (the app has its own unrelated type of that name) — the
-    # module path `modelswarm_node::advisory` stays forbidden and node
-    # re-exports nothing at its root, so that opens no route. The original
-    # bare-word and provider ("DeepSeek") clauses are not transplanted.
-    # Fixture tree copied to the workspace root for node's/tracker-api's
-    # include_str!: runtime-pins.json, protocol/keys/hub-public.hex,
-    # protocol/advisory-egress-v1.json, protocol/advisory-clamp-table-v1.json
-    # (protocol/vectors/ already here from the P1 import). All unchanged from
-    # the pin; already rustfmt-clean under the workspace toolchain.
-    "crates/modelswarm-node",
-    "crates/modelswarm-tracker-api",
-    "crates/modelswarm-dns",
     # OnlyHumans protocol ported at the pinned v1.2.0 (ADR-013, D4; source:
     # OnlyHumans-app repo tag v1.2.0, commit 427ec0a — the standalone product
     # is untouched). Verbatim mechanical pin, MSP-import style: keeps its own
@@ -132,10 +84,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.15.3"
+version = "0.16.0"
 edition = "2024"
-# 1.88, not 1.85: the transport dep tree (rtc 0.21) uses let-chains, raising
-# the effective MSRV above edition-2024's floor. Toolchain is 1.98.1.
+# 1.88, not 1.85: edition-2024 let-chains (the app shell and onlyhumans-core)
+# raise the effective MSRV above edition-2024's floor. Toolchain is 1.98.1.
 rust-version = "1.88"
 
 [workspace.lints.rust]
@@ -147,48 +99,27 @@ all = "warn"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-bincode = "1.3"
 windows = "=0.62.2"
-# Transport stack (ADR-002): exact pins; upgrades are deliberate patches with
-# the M2 rig re-run. `rtc` is a direct dep because RTP/H264/Marshal types are
-# not re-exported by `webrtc`.
-webrtc = "=0.21.0"
-rtc = "=0.21.0"
 tokio = { version = "=1.53.1", features = ["rt-multi-thread", "time", "sync", "io-std"] }
-bytes = "=1.12.1"
-async-trait = "=0.1.92"
-openh264 = "=0.9.8"
-# Agent frame tap (ADR-004, RD-016): JPEG encoding of readback screenshots
-# in `node-runtime::screenshot`. Pure Rust, no build tooling.
+# Agent screenshots (ADR-004, RD-016; ADR-020: lifted into the app crate's
+# src/image.rs): JPEG encoding of the own-screen capture. Pure Rust, no
+# build tooling.
 image = { version = "=0.25.6", default-features = false, features = ["jpeg"] }
-# MCP image content (ADR-004, RD-018): base64 of screenshot JPEGs.
+# Base64 (MCP image content, the account envelope header).
 base64 = "=0.22.1"
-# M3 remote signaling client (`node-runtime::signaling_remote`): WebSocket
-# primary + HTTP polling fallback against the Vercel service. native-tls =
-# schannel on Windows (no extra build tooling), matching the workspace's
-# exact-pin policy for the transport-adjacent tree.
-tungstenite = { version = "=0.26.2", features = ["native-tls"] }
+# native-tls = schannel on Windows (no extra build tooling), matching the
+# workspace's exact-pin policy for the TLS-adjacent tree.
 native-tls = "=0.2.14"
 ureq = { version = "=2.12.1", default-features = false, features = ["native-tls", "gzip", "json"] }
-# Device-token entropy for the signaling client (safe API; keeps the
-# node-runtime free of new `unsafe` beyond the AGENTS.md sanctioned list).
+# CSPRNG for device ids (safe API).
 getrandom = "=0.3.3"
-# AES-256-GCM envelope crypto (chat sealing; RustCrypto leaf crate,
-# pure-safe, no extra build tooling).
-aes-gcm = "0.10"
-hex = "0.4"
-# ADR-006: pairing-proof HMAC (node-runtime::pairing_proof) and the
-# circle-id SHA-256 derivation (node-runtime::directory). RustCrypto leaf
-# crates, pure-safe.
+# ADR-008 updater: SHA-256 verification of the staged installer; the account
+# service's body digests (swarm.rs).
 sha2 = "0.10"
-hmac = "0.12"
-
-# M6 F59 fork pins (see ADR-002 "M6 fork" section): local, patched copies of
-# the exact upstream versions. `[patch.crates-io]` applies workspace-wide.
-[patch.crates-io]
-rtc = { path = "fork/rtc" }
 
 # Every crate in this workspace:
 #   [package] version/edition/rust-version from workspace.package,
 #   lints.workspace = true,
 #   dependencies only via `workspace = true`.
+# (modelswarm-identity and onlyhumans-core keep their own pinned tables —
+# the MSP-import style, documented at their members entries above.)

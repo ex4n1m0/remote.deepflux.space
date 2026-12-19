@@ -7,22 +7,23 @@
  * mocked: the swarm state and the account verbs are set per test.
  *
  * Two doubles stand in for the Tauri event bridge. `@tauri-apps/api/event`
- * is mocked with a controllable bus — but vitest skips a manual mock while
- * an import of the same module is pending (its callstack guard), and
- * useEngine fires nine dynamic imports of it in one burst: the first gets
- * the mock, the other eight the REAL module. So each test also puts
- * Tauri's own test bridge on `window` (`mockIPC`, events on), which is all
- * the real `listen` needs. That object is also what App takes for "the
- * bridge is present", so a settled mount always reads as bridge present;
- * the no-bridge case is asserted on the first paint only.
+ * is mocked with a controllable bus — every listener the hooks install
+ * lands there, the lazily imported ones included (the notice line's and
+ * useSwarm's: no two of those imports are ever in flight at once, so
+ * vitest hands each the mock). Each test also puts Tauri's own test bridge
+ * on `window` (`mockIPC`, events on — all the real `listen` would need,
+ * should a lazy import ever miss the mock). That object is also what App
+ * takes for "the bridge is present", so a settled mount always reads as
+ * bridge present; the no-bridge case is asserted on the first paint only.
  *
  * jsdom does not perform a form's implicit submission on Enter (probed),
  * so "Enter submits" is covered through the form's submit event — the
  * same handler the browser's Enter path fires.
  *
- * Since the room word (ADR-019 step 2) the app opens only on a saved room
- * word as well: the tests here that need the open app give the machine one
- * (`inRoom`). The room gate's own tests are in room-gate.test.tsx. */
+ * ADR-020: there is no room gate any more — a room is the account's own —
+ * so the sign-in state alone opens the app; the tests here that need the
+ * open app give the machine its account's room (`inRoom`). The chat view's
+ * own tests are in account-chat.test.tsx. */
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -67,12 +68,12 @@ vi.mock("../ipc", () => ({
     getSettings: vi.fn(async () => {
       throw new Error("no bridge");
     }),
-    engineStatus: vi.fn(async () => {
-      throw new Error("no bridge");
-    }),
     agentStatus: vi.fn(async () => {
       throw new Error("no bridge");
     }),
+    // ADR-020 "Agent Listens": no machine listens unless a test says so.
+    agentListenList: vi.fn(async () => []),
+    agentListenSet: vi.fn(async () => []),
     accountDirectoryMachines: vi.fn(async () => {
       throw new Error("no bridge");
     }),
@@ -83,23 +84,12 @@ vi.mock("../ipc", () => ({
       throw new Error("no bridge");
     }),
     chatHistory: vi.fn(async () => []),
-    pairingsList: vi.fn(async () => []),
     swarmStatus: vi.fn(),
     accountLogin: vi.fn(async () => {}),
     accountSignup: vi.fn(async () => {}),
     accountLogout: vi.fn(async () => {}),
   },
-  EVENT: {
-    state: "engine://state",
-    consent: "engine://consent",
-    sessionEstablished: "engine://session-established",
-    sessionEnded: "engine://session-ended",
-    peer: "engine://peer",
-    caps: "engine://caps",
-    diagnostics: "engine://diagnostics",
-    error: "engine://error",
-    info: "engine://info",
-  },
+  EVENT: { info: "engine://info" },
   ASSISTANT_EVENT: {
     message: "assistant://message",
     tool: "assistant://tool",
@@ -127,8 +117,9 @@ const joined: SwarmState = {
 };
 const otherAccount: SwarmState = { status: "confirm_move", owner: "a***@example.com" };
 
-/** ADR-019: the machine has a room word saved — the room gate behind the
- * sign-in gate is open, so the sign-in state alone decides here. */
+/** ADR-020: the machine's account has its room — as the Rust side reports
+ * it from the sign-in on (no gate any more: the sign-in state alone
+ * decides here). */
 const roomSet: HumanRoomState = {
   joined: false,
   room: null,
@@ -177,7 +168,7 @@ describe("AccountGate (the card on its own)", () => {
 
   it("signed out: the brand, a Sign in heading, user name + password, one primary verb, the create switch", () => {
     card(notJoined);
-    expect(screen.getByRole("heading", { name: "DeepFlux" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Deeparzak" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Sign in" })).toBeTruthy();
     const userName = screen.getByLabelText("User name");
     const password = screen.getByLabelText("Password");
@@ -340,7 +331,7 @@ describe("AccountGate (the card on its own)", () => {
   it("no state yet: the quiet card only says it is checking", () => {
     card(null);
     expect(screen.getByRole("status").textContent).toBe("Checking…");
-    expect(screen.getByRole("heading", { name: "DeepFlux" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Deeparzak" })).toBeTruthy();
     expect(screen.queryByRole("button")).toBeNull();
     expect(screen.queryByLabelText("User name")).toBeNull();
   });
@@ -366,8 +357,7 @@ describe("App behind the gate", () => {
     expect(rail()).toBeNull();
     expect(screen.queryByRole("menubar", { name: "Application menu" })).toBeNull();
     expect(screen.queryByRole("button", { name: "File" })).toBeNull();
-    // The app's own inputs (connect box, assistant) are not on the page.
-    expect(screen.queryByLabelText("Connection code")).toBeNull();
+    // The app's own input (the assistant) is not on the page.
     expect(screen.queryByLabelText("Message the assistant")).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
   });
@@ -427,9 +417,9 @@ describe("App behind the gate", () => {
     expect(rail()).toBeNull();
   });
 
-  it("the state event alone opens the app once the sign-in succeeded (a room word is saved)", async () => {
-    // ADR-019: the app also needs a room word — saved here, so that the
-    // sign-in state alone is what decides.
+  it("the state event alone opens the app once the sign-in succeeded", async () => {
+    // ADR-020: the app needs only the sign-in — the account's room is the
+    // machine's from then on.
     inRoom();
     await signedOutApp();
     await listenerArmed();
@@ -450,7 +440,7 @@ describe("App behind the gate", () => {
     expect(screen.getByRole("menubar", { name: "Application menu" })).toBeTruthy();
     expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
     expect(screen.queryByText("Checking…")).toBeNull();
-    // The app's hooks keep settling after unmount, and useEngine's late
+    // The app's hooks keep settling after unmount, and their late
     // listeners need the bridge object (file note) — put it back now that
     // the first paint is on record.
     view.unmount();
@@ -470,7 +460,7 @@ describe("App behind the gate", () => {
     // jsdom has no layout: the Config dialog scrolls to its section on open.
     Element.prototype.scrollIntoView = vi.fn();
     vi.mocked(api.swarmStatus).mockResolvedValue(joined);
-    // ADR-019: a saved room word too, or the room gate keeps the app closed.
+    // ADR-020: the account's room, as the Rust side reports it once signed in.
     inRoom();
     render(<App />);
     await waitFor(() => expect(rail()).toBeTruthy());
