@@ -593,10 +593,7 @@ export default function App() {
           )}
         </section>
 
-        <AssistantPanel
-          assistant={assistant}
-          onOpenConfig={() => setConfigSection("assistant")}
-        />
+        <AssistantPanel assistant={assistant} />
       </main>
 
       {configSection ? (
@@ -606,7 +603,6 @@ export default function App() {
           settings={engine.settings}
           onSaveSettings={engine.saveSettings}
           version={appVersion}
-          assistant={assistant}
           onRevokedTrusted={() => void refreshMachines()}
           swarm={swarm.state}
           onSignOut={swarm.signOut}

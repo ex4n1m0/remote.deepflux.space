@@ -96,7 +96,6 @@ export function MenuBar({
       {menu("config", "Config", [
         { id: "settings", label: "Settings…", onPick: () => onOpenConfig("settings") },
         { id: "trusted", label: "Trusted machines…", onPick: () => onOpenConfig("trusted") },
-        { id: "assistant", label: "Assistant…", onPick: () => onOpenConfig("assistant") },
         { id: "swarm", label: "Advanced…", onPick: () => onOpenConfig("swarm") },
       ])}
       {menu("help", "Help", [

@@ -1,17 +1,16 @@
 /** Config modal (0.8.0 GUI restructure): everything configurable, one
  * place, opened from the Config menu. Reuses the existing sections
- * (SettingsPanel, TrustedMachinesSection) and adds the Assistant section
- * that finally exposes the provider base URL and model (they lived in
- * settings with no UI before). ADR-013 adds the Swarm section (account
- * membership). Esc and the backdrop close it. */
-import { useEffect, useRef, useState } from "react";
-import type { AssistantBinding } from "../hooks/useAssistant";
+ * (SettingsPanel, TrustedMachinesSection); ADR-013 adds the account
+ * section. ADR-020: the Assistant section is gone — the one model key and
+ * the model are the account server's and never reach the app, so there is
+ * nothing for a user to configure here. Esc and the backdrop close it. */
+import { useEffect, useRef } from "react";
 import { SettingsPanel } from "./IdentityCard";
 import { TrustedMachinesSection } from "./TrustedMachines";
 import { SWARM_DASHBOARD_URL, swarmStatusLine } from "../state/swarm";
 import type { Settings, SwarmState } from "../types";
 
-export type ConfigSection = "settings" | "trusted" | "assistant" | "swarm";
+export type ConfigSection = "settings" | "trusted" | "swarm";
 
 export interface ConfigDialogProps {
   open: boolean;
@@ -19,7 +18,6 @@ export interface ConfigDialogProps {
   settings: Settings | null;
   onSaveSettings: (patch: Settings) => Promise<Settings | null>;
   version: string | null;
-  assistant: AssistantBinding;
   onRevokedTrusted: () => void;
   /** ADR-013 / ADR-019: account membership state + the sign-out verb. */
   swarm: SwarmState | null;
@@ -30,7 +28,6 @@ export interface ConfigDialogProps {
 const SECTION_IDS: Array<{ id: ConfigSection; label: string }> = [
   { id: "settings", label: "Settings" },
   { id: "trusted", label: "Trusted machines" },
-  { id: "assistant", label: "Assistant" },
   { id: "swarm", label: "Advanced" },
 ];
 
@@ -40,7 +37,6 @@ export function ConfigDialog({
   settings,
   onSaveSettings,
   version,
-  assistant,
   onRevokedTrusted,
   swarm,
   onSignOut,
@@ -123,9 +119,6 @@ export function ConfigDialog({
           <section id={sectionAnchor("trusted")}>
             <TrustedMachinesSection onRevoked={onRevokedTrusted} />
           </section>
-          <section id={sectionAnchor("assistant")}>
-            <AssistantSection assistant={assistant} />
-          </section>
           <section id={sectionAnchor("swarm")}>
             <SwarmSection state={swarm} onSignOut={onSignOut} />
           </section>
@@ -137,112 +130,6 @@ export function ConfigDialog({
 
 function sectionAnchor(section: ConfigSection): string {
   return `config-section-${section}`;
-}
-
-/** Assistant provider settings: API key (Credential Manager — never in
- * files or logs), OpenAI-compatible base URL, and model name. Previously
- * only the key was settable, from the assistant panel. */
-export function AssistantSection({ assistant }: { assistant: AssistantBinding }) {
-  const [keyDraft, setKeyDraft] = useState("");
-  const [urlDraft, setUrlDraft] = useState(assistant.status?.base_url ?? "");
-  const [modelDraft, setModelDraft] = useState(assistant.status?.model ?? "");
-  const [saved, setSaved] = useState<"ok" | "failed" | null>(null);
-
-  // Adopt the loaded status once (the 2 s poll would otherwise fight typing).
-  const status = assistant.status;
-  const adopted = useRef(false);
-  useEffect(() => {
-    if (!adopted.current && status) {
-      adopted.current = true;
-      setUrlDraft((current) => (current === "" ? status.base_url : current));
-      setModelDraft((current) => (current === "" ? status.model : current));
-    }
-  }, [status]);
-
-  const save = async () => {
-    const ok = await assistant.configure({
-      ...(keyDraft.trim() ? { apiKey: keyDraft.trim() } : {}),
-      ...(urlDraft.trim() ? { baseUrl: urlDraft.trim() } : {}),
-      ...(modelDraft.trim() ? { model: modelDraft.trim() } : {}),
-    });
-    if (ok) {
-      setKeyDraft("");
-    }
-    setSaved(ok ? "ok" : "failed");
-  };
-
-  const configured = status?.configured ?? false;
-
-  return (
-    <div className="settings-section">
-      <h3>Assistant</h3>
-      <p className="muted">
-        The built-in assistant uses an OpenAI-compatible API (DeepSeek by default). The key is
-        stored in Windows Credential Manager — never in files or logs.
-      </p>
-      <label>
-        API key {configured ? <span className="chip chip-good">set</span> : null}
-        <input
-          type="password"
-          value={keyDraft}
-          placeholder={configured ? "unchanged — paste to replace" : "sk-…"}
-          onChange={(event) => setKeyDraft(event.target.value)}
-          aria-label="API key"
-        />
-      </label>
-      <label>
-        Base URL
-        <input
-          value={urlDraft}
-          placeholder="https://api.deepseek.com/v1"
-          onChange={(event) => setUrlDraft(event.target.value)}
-          aria-label="Base URL"
-          spellCheck={false}
-        />
-      </label>
-      <label>
-        Model
-        <input
-          value={modelDraft}
-          placeholder="deepseek-chat"
-          onChange={(event) => setModelDraft(event.target.value)}
-          aria-label="Model"
-          spellCheck={false}
-        />
-      </label>
-      <div className="row">
-        <button
-          type="button"
-          className="primary"
-          disabled={
-            assistant.busy ||
-            (!keyDraft.trim() && !urlDraft.trim() && !modelDraft.trim())
-          }
-          onClick={() => void save()}
-        >
-          Save assistant settings
-        </button>
-        <button
-          type="button"
-          className="ghost"
-          onClick={() => {
-            setUrlDraft("https://api.deepseek.com/v1");
-            setModelDraft("deepseek-chat");
-            setSaved(null);
-          }}
-          title="Restore the DeepSeek defaults"
-        >
-          Reset to default
-        </button>
-        {saved === "ok" ? <span className="muted small">Saved.</span> : null}
-        {saved === "failed" ? (
-          <span className="muted small" role="alert">
-            Couldn't save — check the key, URL, and model.
-          </span>
-        ) : null}
-      </div>
-    </div>
-  );
 }
 
 /** Account membership (ADR-013 / ADR-019): the status line, the sign-out

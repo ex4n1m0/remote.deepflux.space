@@ -248,7 +248,6 @@ pub fn run() {
             commands::get_settings,
             commands::set_settings,
             commands::quit_app,
-            agent::agent_configure,
             agent::agent_status,
             agent::agent_send,
             agent::agent_confirm,

@@ -96,11 +96,12 @@ export interface ChatLine {
   fleet_call_id?: string;
 }
 
+/** ADR-020: `configured` means "signed in to an account" — the one model
+ * key lives on the account server and never reaches the app, so there is
+ * no provider URL or model name to report. */
 export interface AssistantStatus {
   configured: boolean;
   busy: boolean;
-  base_url: string;
-  model: string;
 }
 
 export const api = {
@@ -155,11 +156,9 @@ export const api = {
   viewerSetScale: (scale: string): Promise<void> => invoke("viewer_set_scale", { scale }),
   viewerToggleFullscreen: (): Promise<void> => invoke("viewer_toggle_fullscreen"),
 
-  // In-app assistant (ADR-005). The API key argument goes straight to the
-  // Credential Manager on the Rust side — it is never stored in TS state.
+  // In-app assistant (ADR-005). ADR-020: no configure call — the model key
+  // and the model are the account server's, and the app never sees them.
   agentStatus: (): Promise<AssistantStatus> => invoke("agent_status"),
-  agentConfigure: (args: { apiKey?: string; baseUrl?: string; model?: string }): Promise<AssistantStatus> =>
-    invoke("agent_configure", { args }),
   agentSend: (text: string): Promise<void> => invoke("agent_send", { args: { text } }),
   agentReset: (): Promise<void> => invoke("agent_reset"),
   agentConfirm: (id: number, allow: boolean, remember: boolean): Promise<void> =>

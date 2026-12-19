@@ -25,9 +25,6 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::credstore::SessionStore;
-use crate::credstore::WindowsCredStore;
-
 /// Bounded conversation history (messages kept for context). One tool step
 /// with a single call adds two messages, so the cap holds a whole
 /// maximum-length turn of those. Nothing is trimmed mid-turn either way, so
@@ -537,8 +534,8 @@ impl AssistantState {
         Some(domain)
     }
 
-    pub fn is_configured(&self, app: &AppHandle) -> bool {
-        api_key(app).is_some()
+    pub fn is_configured(&self, _app: &AppHandle) -> bool {
+        crate::swarm::saved_account_key().is_some()
     }
 
     /// Send one user turn (bounded queue; errors surface to the caller).
@@ -734,26 +731,6 @@ impl AssistantState {
             })
             .expect("spawn assistant reaper");
     }
-}
-
-/// Build-time default key (ADR-005 decision 4): set via
-/// `DEEPFLUX_AGENT_KEY` for family installers; empty for public builds.
-/// The Credential Manager entry always takes precedence.
-const EMBEDDED_KEY: &str = include_str!(concat!(env!("OUT_DIR"), "/agent_key.txt"));
-
-fn api_key(_app: &AppHandle) -> Option<String> {
-    if let Some(key) = WindowsCredStore
-        .load(tools::AGENT_KEY_USER)
-        .ok()
-        .flatten()
-        .filter(|k| !k.trim().is_empty())
-    {
-        return Some(key);
-    }
-    if !EMBEDDED_KEY.trim().is_empty() {
-        return Some(EMBEDDED_KEY.trim().to_owned());
-    }
-    None
 }
 
 fn emit(app: &AppHandle, event: AssistantEvent) {
@@ -1105,12 +1082,11 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
                 (text, None, Some(name), None, None)
             }
         };
-        if api_key(&app).is_none() {
+        if crate::swarm::saved_account_key().is_none() {
             emit(
                 &app,
                 AssistantEvent::Error {
-                    message: "no API key set — open the assistant panel and add your DeepSeek key"
-                        .to_owned(),
+                    message: "sign in to your account to use the agent".to_owned(),
                 },
             );
             // The machine that asked must not sit in chat_wait for an
@@ -1119,7 +1095,7 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
                 send_failure_reply(
                     &app,
                     &peer,
-                    "this machine's assistant has no API key configured, so it cannot act",
+                    "this machine's assistant is not signed in to an account, so it cannot act",
                     fleet_call_id.as_deref(),
                     asked_by,
                 );
@@ -1561,29 +1537,6 @@ fn run_turn(
     shots: &mut tools::ShotSpaces,
     origin: tools::TurnOrigin,
 ) -> Result<String, String> {
-    let (base_url, model, key) = {
-        let services = app.state::<crate::commands::AppServices>();
-        let store = services.store.lock().expect("store");
-        let settings = store.settings();
-        let Some(key) = api_key(app) else {
-            return Err("API key missing".to_owned());
-        };
-        (
-            if settings.agent_base_url.trim().is_empty() {
-                crate::store::DEFAULT_AGENT_BASE_URL.to_owned()
-            } else {
-                settings.agent_base_url.trim().to_owned()
-            },
-            if settings.agent_model.trim().is_empty() {
-                "deepseek-flash".to_owned()
-            } else {
-                settings.agent_model.trim().to_owned()
-            },
-            key,
-        )
-    };
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-
     for step in 0..=MAX_STEPS {
         // Past the budget exactly ONE more request runs, with no room for
         // further tool calls: it asks the model to report what it did
@@ -1595,24 +1548,17 @@ fn run_turn(
         if wrap_up {
             messages.push(ChatTurn::user(STEP_BUDGET_NOTE).to_json());
         }
+        // ADR-020: the one model call goes through the account server's proxy,
+        // signed as this machine. No model, key or provider URL here — the
+        // server holds the owner's key and injects the model. Serialize ONCE:
+        // the request signature's digest is over exactly these bytes.
         let body = json!({
-            "model": model,
             "messages": messages,
             "tools": tools::tool_specs_for(origin),
             "max_tokens": 4096,
         });
-        let agent = crate::http::https_agent(
-            std::time::Duration::from_secs(120),
-            "remote-desktop-assistant",
-        );
-        let response: Value = agent
-            .post(&url)
-            .set("Authorization", format!("Bearer {key}").as_str())
-            .set("Content-Type", "application/json")
-            .send_json(body)
-            .map_err(|e| format!("provider request failed: {e}"))?
-            .into_json()
-            .map_err(|e| format!("provider response unreadable: {e}"))?;
+        let body_json = serde_json::to_string(&body).map_err(|e| format!("agent body: {e}"))?;
+        let response: Value = crate::swarm::agent_completions(&body_json)?;
 
         if let Some(err) = response
             .get("error")
@@ -1723,76 +1669,6 @@ fn run_turn(
 
 // Typed command surface (thin, like the rest of commands.rs).
 
-/// The frontend sends camelCase keys (`apiKey`, `baseUrl`): without the
-/// rename they were silently ignored and only `model` ever saved.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentConfigureArgs {
-    pub api_key: Option<String>,
-    pub base_url: Option<String>,
-    pub model: Option<String>,
-}
-
-#[tauri::command]
-pub fn agent_configure(app: AppHandle, args: AgentConfigureArgs) -> Result<Value, String> {
-    if let Some(key) = args.api_key {
-        let key = key.trim().to_owned();
-        if key.is_empty() {
-            WindowsCredStore.clear(tools::AGENT_KEY_USER)?;
-        } else {
-            WindowsCredStore.save(tools::AGENT_KEY_USER, &key)?;
-        }
-    }
-    if args.base_url.is_some() || args.model.is_some() {
-        if let Some(url) = args.base_url.as_deref().map(str::trim)
-            && !url.is_empty()
-            && !acceptable_base_url(url)
-        {
-            return Err(
-                "The Base URL must start with https:// — or http://127.0.0.1 for a model running on this machine"
-                    .to_owned(),
-            );
-        }
-        let services = app.state::<crate::commands::AppServices>();
-        let mut store = services.store.lock().expect("store");
-        let mut next = store.settings().clone();
-        if let Some(url) = args.base_url {
-            next.agent_base_url = url.trim().to_owned();
-        }
-        if let Some(model) = args.model {
-            next.agent_model = model.trim().to_owned();
-        }
-        store.update_settings(next)?;
-    }
-    Ok(agent_status_inner(&app))
-}
-
-/// A provider address the assistant may talk to. Every request carries the
-/// API key and, with the own-screen tools, pictures of the screen — so
-/// `https://` only, except for a model served on this machine.
-fn acceptable_base_url(url: &str) -> bool {
-    match url.strip_prefix("https://") {
-        Some(rest) => !rest.is_empty(),
-        None => is_loopback_http(url),
-    }
-}
-
-/// `http://` is allowed only to this machine: the host part is exactly a
-/// loopback name (optionally with a port) — `http://127.0.0.1.evil.example`
-/// is not a loopback address.
-fn is_loopback_http(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = match authority.strip_prefix('[') {
-        // "[::1]" or "[::1]:8080"
-        Some(bracketed) => bracketed.split(']').next().unwrap_or(""),
-        None => authority.split(':').next().unwrap_or(""),
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
-}
-
 #[tauri::command]
 pub fn agent_status(app: AppHandle) -> Result<Value, String> {
     Ok(agent_status_inner(&app))
@@ -1800,13 +1676,12 @@ pub fn agent_status(app: AppHandle) -> Result<Value, String> {
 
 fn agent_status_inner(app: &AppHandle) -> Value {
     let services = app.state::<crate::commands::AppServices>();
-    let store = services.store.lock().expect("store");
     let busy = *services.assistant.busy.lock().expect("assistant busy");
     json!({
-        "configured": api_key(app).is_some(),
+        // ADR-020: the account server holds the one model key; the agent is
+        // ready whenever this machine is signed in to an account.
+        "configured": crate::swarm::saved_account_key().is_some(),
         "busy": busy,
-        "base_url": store.settings().agent_base_url,
-        "model": store.settings().agent_model,
     })
 }
 
@@ -2089,23 +1964,6 @@ mod tests {
             log.is_empty(),
             "a headless log would be a shape providers reject"
         );
-    }
-
-    #[test]
-    fn a_provider_address_is_https_or_this_machine() {
-        // Every request carries the key (and, with the own-screen tools,
-        // pictures of the screen): plain http is for a local model only.
-        assert!(acceptable_base_url("https://api.deepseek.com/v1"));
-        assert!(acceptable_base_url("http://127.0.0.1:11434/v1"));
-        assert!(acceptable_base_url("http://localhost:1234/v1"));
-        assert!(acceptable_base_url("http://[::1]:8080/v1"));
-        assert!(!acceptable_base_url("http://api.example.com/v1"));
-        assert!(
-            !acceptable_base_url("http://127.0.0.1.evil.example/v1"),
-            "a hostname that merely starts like a loopback address"
-        );
-        assert!(!acceptable_base_url("https://"));
-        assert!(!acceptable_base_url("ftp://example.com"));
     }
 
     #[test]

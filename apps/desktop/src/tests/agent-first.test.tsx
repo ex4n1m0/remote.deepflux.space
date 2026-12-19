@@ -428,32 +428,41 @@ describe("MachinesRail", () => {
 describe("AssistantPanel", () => {
   const makeAssistant = (over: Partial<AssistantBinding> = {}): AssistantBinding => ({
     messages: [],
-    status: { configured: true, busy: false, base_url: "https://api.deepseek.com/v1", model: "deepseek-flash" },
+    // ADR-020: `configured` means signed in — the model key is the account
+    // server's, so the status carries no provider URL or model name.
+    status: { configured: true, busy: false },
     busy: false,
     confirm: null,
     answerConfirm: vi.fn(async () => {}),
     send: vi.fn(async () => {}),
-    configure: vi.fn(async () => true),
     reset: vi.fn(async () => {}),
     ...over,
   });
 
   it("shows prompt starters when configured and idle", () => {
-    render(<AssistantPanel assistant={makeAssistant()} onOpenConfig={() => {}} />);
+    render(<AssistantPanel assistant={makeAssistant()} />);
     expect(screen.getByText("Connect me to another machine")).toBeTruthy();
     expect(screen.getByPlaceholderText(/ask anything/i)).toBeTruthy();
   });
 
-  it("points at Config for the key when unconfigured and disables the composer", () => {
+  it("offers no key field anywhere: readiness is the sign-in", () => {
+    render(<AssistantPanel assistant={makeAssistant()} />);
+    // ADR-020: no API-key input, no provider setup button, no model name.
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    expect(screen.queryByLabelText("Setup")).toBeNull();
+    expect(screen.getByText("ready")).toBeTruthy();
+  });
+
+  it("asks for a sign-in when not configured and disables the composer", () => {
     render(
       <AssistantPanel
         assistant={makeAssistant({
-          status: { configured: false, busy: false, base_url: "", model: "" },
+          status: { configured: false, busy: false },
         })}
-        onOpenConfig={() => {}}
       />,
     );
-    expect(screen.getByText(/Config → Assistant/)).toBeTruthy();
+    expect(screen.getByText(/Sign in to your account/)).toBeTruthy();
+    expect(screen.queryByText(/API key/i)).toBeNull();
     expect(screen.getByLabelText("Message the assistant")).toHaveProperty("disabled", true);
   });
 
@@ -469,7 +478,6 @@ describe("AssistantPanel", () => {
           },
           answerConfirm,
         })}
-        onOpenConfig={() => {}}
       />,
     );
     expect(screen.getByText("Allow downloading from example.com?")).toBeTruthy();
@@ -493,7 +501,6 @@ describe("AssistantPanel", () => {
             { kind: "error", message: "provider down", id: 4 },
           ],
         })}
-        onOpenConfig={() => {}}
       />,
     );
     expect(screen.getByText("list my machines")).toBeTruthy();
@@ -518,7 +525,6 @@ describe("AssistantPanel", () => {
             { kind: "tool", name: "chat_wait", summary: "answer…", id: 4 },
           ],
         })}
-        onOpenConfig={() => {}}
       />,
     );
     expect(screen.getByText("Looks at this screen")).toBeTruthy();
@@ -535,7 +541,6 @@ describe("AssistantPanel", () => {
         assistant={makeAssistant({
           messages: [{ kind: "error", message: "provider request failed", id: 1 }],
         })}
-        onOpenConfig={() => {}}
       />,
     );
     const alert = screen.getByRole("alert");

@@ -142,10 +142,6 @@ pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> CmdResult<SettingsD
         // lib.rs reads it at startup).
         agent_admin: patch.agent_admin,
         autostart_default_applied: store.settings().autostart_default_applied,
-        // Assistant provider fields are managed via `agent_configure`,
-        // not the settings patch — preserve them here.
-        agent_base_url: store.settings().agent_base_url.clone(),
-        agent_model: store.settings().agent_model.clone(),
         agent_download_domains: patch.agent_download_domains,
         allow_remote_agent_instructions: patch.allow_remote_agent_instructions,
         // ADR-019 step 4: applies at once — read before every wake. A patch

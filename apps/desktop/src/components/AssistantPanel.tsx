@@ -1,7 +1,7 @@
 /** Assistant panel (ADR-005): the always-visible right rail. Shows the
- * chat log (user / assistant / tool cards) and the composer. Provider
- * setup (API key, base URL, model) lives in Config → Assistant since the
- * 0.8.0 menu-bar restructure. */
+ * chat log (user / assistant / tool cards) and the composer. ADR-020: no
+ * provider setup here or anywhere — the one model key and the model are
+ * the account server's; the agent is ready once this machine is signed in. */
 import { useEffect, useRef, useState } from "react";
 import type { AssistantBinding } from "../hooks/useAssistant";
 import { Icon } from "./Icon";
@@ -118,13 +118,7 @@ export function toolLine(name: string): { icon: IconName; label: string } {
   }
 }
 
-export function AssistantPanel({
-  assistant,
-  onOpenConfig,
-}: {
-  assistant: AssistantBinding;
-  onOpenConfig: () => void;
-}) {
+export function AssistantPanel({ assistant }: { assistant: AssistantBinding }) {
   const [draft, setDraft] = useState("");
   const logRef = useRef<HTMLDivElement | null>(null);
 
@@ -140,6 +134,8 @@ export function AssistantPanel({
     await assistant.send(text);
   };
 
+  // ADR-020: the one model key is the account server's — the agent is ready
+  // whenever this machine is signed in. There is nothing to set up here.
   const configured = assistant.status?.configured ?? false;
 
   return (
@@ -149,18 +145,9 @@ export function AssistantPanel({
         {assistant.status ? (
           <span className={`chip ${configured ? "chip-good" : "chip-warn"}`}>
             <span className="chip-dot" aria-hidden="true" />
-            {configured ? assistant.status.model : "no key"}
+            {configured ? "ready" : "sign in"}
           </span>
         ) : null}
-        <button
-          type="button"
-          className="ghost small icon-btn"
-          onClick={onOpenConfig}
-          title="Assistant settings"
-          aria-label="Setup"
-        >
-          <Icon name="sliders" />
-        </button>
       </header>
 
       {assistant.confirm ? (
@@ -196,12 +183,7 @@ export function AssistantPanel({
 
       {!configured ? (
         <div className="assistant-setup">
-          <p className="muted">
-            No API key yet —{" "}
-            <button type="button" className="link" onClick={onOpenConfig}>
-              add one in Config → Assistant
-            </button>
-          </p>
+          <p className="muted">Sign in to your account to use the assistant.</p>
         </div>
       ) : null}
 
@@ -276,7 +258,7 @@ export function AssistantPanel({
       <footer className="assistant-compose">
         <textarea
           value={draft}
-          placeholder={configured ? "ask anything, or give a task…" : "add an API key in Config → Assistant first"}
+          placeholder={configured ? "ask anything, or give a task…" : "sign in to your account first"}
           disabled={!configured}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {

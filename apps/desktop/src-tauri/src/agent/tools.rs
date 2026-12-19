@@ -20,10 +20,6 @@ use tauri::{AppHandle, Manager};
 use crate::agent::{audit, localdesktop, schedule, ssh, startup, winctl};
 use schedule::Trigger;
 
-/// The assistant's key material lives under this synthetic "username" in
-/// the Windows Credential Manager (the existing `SessionStore` seam).
-pub const AGENT_KEY_USER: &str = "agent-api-key";
-
 /// One tool result: text plus (screenshot only) an image attachment.
 pub struct ToolOutput {
     pub text: String,
@@ -64,7 +60,6 @@ pub fn tool_specs() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "device_name": { "type": "string" },
-                    "agent_model": { "type": "string" },
                     "agent_download_domains": { "type": "array", "items": { "type": "string" }, "description": "Domains allowed for downloads without asking (hostnames only)" }
                 },
                 "required": []
@@ -2184,10 +2179,6 @@ fn settings_set(app: &AppHandle, args: &Value) -> ToolOutput {
         if let Some(v) = args.get("device_name").and_then(|v| v.as_str()) {
             next.device_name = v.to_owned();
             changed.push("device_name");
-        }
-        if let Some(v) = args.get("agent_model").and_then(|v| v.as_str()) {
-            next.agent_model = v.trim().to_owned();
-            changed.push("agent_model");
         }
         if let Some(v) = args
             .get("agent_download_domains")

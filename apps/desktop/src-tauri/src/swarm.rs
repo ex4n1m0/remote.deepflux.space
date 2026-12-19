@@ -1651,6 +1651,90 @@ fn wait_for_sign_out(app: &AppHandle) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The agent's model call (ADR-020): the account server's proxy
+// ---------------------------------------------------------------------------
+
+/// ADR-020: the assistant's one model call — the account server's proxy,
+/// signed like every account request (MSP1 device signature + session).
+/// `body_json` MUST be the EXACT string sent over the wire (the signature's
+/// digest is over it): `{messages, tools, max_tokens}` — no model, key or
+/// provider URL; the server injects those and its strict schema rejects
+/// them from the client. On 2xx the upstream completion JSON passes
+/// through (`choices[0].message` is the app's read). Runs on the assistant
+/// worker thread — never on the UI thread (55 s, the server's cap).
+pub fn agent_completions(body_json: &str) -> Result<serde_json::Value, String> {
+    const PATH: &str = "/api/v1/account/agent/completions";
+    let identity = SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore)
+        .map_err(|e| format!("agent model call: {e}"))?;
+    let session = load_session(&crate::credstore::WindowsCredStore)
+        .ok_or_else(|| "not signed in to an account".to_owned())?;
+    let auth = msp1_authorization(&identity.identity, "POST", PATH, body_json)?;
+    let url = format!("{}{PATH}", tracker_url().trim_end_matches('/'));
+    let agent = crate::http::https_agent(Duration::from_secs(55), "deepclaw-agent");
+    match agent
+        .post(&url)
+        .set("authorization", &auth)
+        .set("x-msp-session", &session.token)
+        .set("Content-Type", "application/json")
+        .send_string(body_json)
+    {
+        Ok(resp) => resp
+            .into_json::<serde_json::Value>()
+            .map_err(|e| format!("agent model call: unreadable reply: {e}")),
+        Err(ureq::Error::Status(status, resp)) => {
+            Err(agent_completion_error(status, &read_error_body(resp)))
+        }
+        Err(e) => Err(format!("agent model call: {e}")),
+    }
+}
+
+/// The proxy's error fields: the tracker's `{error:{code,message}}` shape
+/// and a flat `{error:"code",message:"…"}` both read (the proxy answers
+/// through the tracker's error pipeline).
+fn proxy_error_fields(body: &str) -> (Option<String>, String) {
+    let value = serde_json::from_str::<serde_json::Value>(body).ok();
+    let error = value.as_ref().and_then(|v| v.get("error"));
+    let code = error
+        .and_then(|e| e.get("code"))
+        .and_then(|c| c.as_str())
+        .or_else(|| error.and_then(|e| e.as_str()))
+        .map(str::to_owned);
+    let message = value
+        .as_ref()
+        .and_then(|v| v.get("message"))
+        .and_then(|m| m.as_str())
+        .or_else(|| {
+            error
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+        })
+        .unwrap_or_default()
+        .to_owned();
+    (code, message)
+}
+
+/// The user-facing failure of one proxy model call: the status mapped to
+/// what it means for the user, with the server's own code/message when it
+/// sent one. Pure for unit tests.
+fn agent_completion_error(status: u16, body: &str) -> String {
+    let (code, message) = proxy_error_fields(body);
+    let headline = match status {
+        401 => "sign in again",
+        429 => "daily model allowance reached",
+        503 => "the model is not configured on the server",
+        502 => "the model upstream failed",
+        _ => "the account server refused the model call",
+    };
+    let detail = match (code.as_deref(), message.as_str()) {
+        (Some(code), "") => format!(" — {code}"),
+        (Some(code), message) => format!(" — {code}: {message}"),
+        (None, "") => String::new(),
+        (None, message) => format!(" — {message}"),
+    };
+    format!("{headline} (HTTP {status}){detail}")
+}
+
 /// Whether a heartbeat thread of `cycle` still owns the account: the cycle
 /// is current, the state is Joined, and the stored session is still
 /// `session_token`. A thread that a sign-out, a leave or a new sign-in
@@ -3103,6 +3187,44 @@ mod tests {
             SignupOutcome::Denied(
                 "The account server answered HTTP 500 to the sign-up.".to_owned()
             )
+        );
+    }
+
+    /// ADR-020: the model proxy's refusals reach the person in words that say
+    /// what to do, with the server's own code and message when it sent them.
+    #[test]
+    fn a_proxy_refusal_says_what_it_means() {
+        // The tracker's error shape: {error:{code,message}}.
+        let limited = agent_completion_error(
+            429,
+            r#"{"error":{"code":"rate_limited","message":"daily agent allowance exhausted; retry after UTC midnight","retryable":true}}"#,
+        );
+        assert!(
+            limited.starts_with("daily model allowance reached (HTTP 429)"),
+            "{limited}"
+        );
+        assert!(limited.contains("rate_limited"), "{limited}");
+        assert!(
+            limited.contains("retry after UTC midnight"),
+            "the server's own sentence is kept: {limited}"
+        );
+        // No body at all: the status alone names the reason.
+        assert_eq!(
+            agent_completion_error(503, ""),
+            "the model is not configured on the server (HTTP 503)"
+        );
+        // The flat shape {error:"code",message:"…"} reads the same way.
+        assert_eq!(
+            agent_completion_error(
+                401,
+                r#"{"error":"unauthorized","message":"session token invalid"}"#
+            ),
+            "sign in again (HTTP 401) — unauthorized: session token invalid"
+        );
+        // A status the map does not know is still a plain sentence.
+        assert_eq!(
+            agent_completion_error(418, ""),
+            "the account server refused the model call (HTTP 418)"
         );
     }
 

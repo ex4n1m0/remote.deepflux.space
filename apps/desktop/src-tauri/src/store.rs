@@ -40,15 +40,6 @@ pub struct AppSettings {
     /// user deliberately turned off.
     #[serde(default)]
     pub autostart_default_applied: bool,
-    /// In-app assistant provider (ADR-005): any OpenAI-compatible base
-    /// URL. Default DeepSeek. The API key is NOT here — it lives in the
-    /// Windows Credential Manager (`agent-api-key` seam).
-    #[serde(default = "default_agent_base_url")]
-    pub agent_base_url: String,
-    /// Assistant model id. Default vision-capable so screenshot tools work
-    /// (`deepseek-flash`); text-only `deepseek-chat` is a settings option.
-    #[serde(default = "default_agent_model")]
-    pub agent_model: String,
     /// Domains the local user permanently allowed the assistant to
     /// download from (`download_file` asks once per new domain; "always
     /// allow" lands here). Empty = ask every time.
@@ -92,17 +83,6 @@ pub struct AppSettings {
     pub chat_peer_proof: Option<String>,
 }
 
-/// Default assistant provider (ADR-005): DeepSeek, OpenAI-compatible.
-pub const DEFAULT_AGENT_BASE_URL: &str = "https://api.deepseek.com/v1";
-
-fn default_agent_base_url() -> String {
-    DEFAULT_AGENT_BASE_URL.to_owned()
-}
-
-fn default_agent_model() -> String {
-    "deepseek-flash".to_owned()
-}
-
 fn default_true() -> bool {
     true
 }
@@ -128,8 +108,6 @@ impl Default for AppSettings {
             host_sharing: true,
             agent_admin: true,
             autostart_default_applied: false,
-            agent_base_url: default_agent_base_url(),
-            agent_model: default_agent_model(),
             agent_download_domains: Vec::new(),
             allow_remote_agent_instructions: false,
             room_agent_instructions: true,
