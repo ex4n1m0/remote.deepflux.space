@@ -53,6 +53,10 @@ const ROOM_CHAT_SLOW =
 const CHAT_STARTING =
   "Your account's chat is starting — people signed in to the same account talk here, end to end.";
 
+/** The smaller line under a failure (ADR-020): nobody can join by hand, so
+ * the node thread starts the chat again by itself (soon, then further out). */
+const CHAT_RETRY_HINT = "The app tries again by itself.";
+
 /** Short, readable label for a peer id (the room's member names ride the
  * state's peers list; a bare id is the fallback). */
 function peerLabel(peer: string, names: Map<string, string>): string {
@@ -202,9 +206,13 @@ export function HumanRoomConversation({
           its own smaller line there — alone: the room is not in progress, so
           the progress line and the node's log stay out. */}
       {failed ? (
-        <p className="hint human-room-status" role="status">
-          {state?.error ?? "Couldn't start the room node."}
-        </p>
+        <>
+          <p className="hint human-room-status" role="status">
+            {state?.error ?? "Couldn't start the room node."}
+          </p>
+          {/* ADR-020: nobody can join by hand — say that it is seen to. */}
+          <p className="hint human-room-status">{CHAT_RETRY_HINT}</p>
+        </>
       ) : unavailable ? (
         <p className="hint human-room-status" role="status">
           {ROOM_CHAT_UNAVAILABLE_HINT}

@@ -246,15 +246,29 @@ describe("the account's chat opens with the sign-in (ADR-020)", () => {
     expect(chatHeading()).toBeNull();
   });
 
-  it("a state that says no account closes the chat view — the chat ends with the account", async () => {
+  it("a chat state that lags behind the sign-in does not close the chat view: the moment after a sign-in it is open, on the starting sentence", async () => {
+    vi.mocked(api.roomsState).mockResolvedValue(roomNone);
+    render(<App />);
+    // The sign-in says joined; the chat's own state still says no account —
+    // the node's first push is a moment behind, and the machine page must
+    // not show in between.
+    await swarmListenerArmed();
+    await roomListenerArmed();
+    await waitFor(() => expect(rail()).toBeTruthy());
+    expect(chatHeading()).toBeTruthy();
+    expect(screen.getByText(STARTING)).toBeTruthy();
+    noRoomWordAnywhere();
+  });
+
+  it("the chat ends with the account: signed out, the sign-in card replaces the chat view", async () => {
     vi.mocked(api.roomsState).mockResolvedValue(roomJoined);
     render(<App />);
     await screen.findByRole("heading", { name: "Human chat" });
-    await roomListenerArmed();
-    pushRoom(roomNone);
-    await waitFor(() => expect(chatHeading()).toBeNull());
-    expect(screen.getByRole("heading", { name: "Pick a machine" })).toBeTruthy();
-    noRoomWordAnywhere();
+    await swarmListenerArmed();
+    pushSwarm(notJoined);
+    await screen.findByRole("heading", { name: "Sign in" });
+    expect(chatHeading()).toBeNull();
+    expect(rail()).toBeNull();
   });
 
   it("Close hides the chat for the machine page; the rail's Open chat brings it back", async () => {
@@ -311,6 +325,8 @@ describe("the account's chat opens with the sign-in (ADR-020)", () => {
     await screen.findByText(NODE_FAILED);
     expect(chatHeading()).toBeTruthy();
     expect(screen.getByText("listen: address in use")).toBeTruthy();
+    // Nobody can join by hand (ADR-020): the view says the app sees to it.
+    expect(screen.getByText("The app tries again by itself.")).toBeTruthy();
     // Neither server sentence — the missing hub's, the slow chat's — is a
     // failure's.
     expect(screen.queryByText(/not available on this server/i)).toBeNull();

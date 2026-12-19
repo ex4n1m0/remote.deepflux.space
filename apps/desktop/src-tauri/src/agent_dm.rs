@@ -917,9 +917,11 @@ pub(crate) fn ask_person(app: &AppHandle, key: &str, text: &str) -> Result<(), S
 /// good for (as long as its caller waited for the answer).
 pub(crate) const NOT_SENT_NO_CONVERSATION: &str = "that machine's agent was not reached while the \
  ask was good for — is that machine online, and in this room's chat?";
-/// This machine's room chat is not running.
-pub(crate) const NOT_SENT_NO_CHAT: &str = "this machine's room chat is not running — join the room \
- again";
+/// This machine's chat is not running. ADR-020: nobody joins it by hand —
+/// it starts with the sign-in and is started again by itself after a failed
+/// attempt, so the thing to do is to try again, not to ask for a join.
+pub(crate) const NOT_SENT_NO_CHAT: &str = "this machine's chat is not running — it starts by \
+ itself with the sign-in and after a failed start; try the ask again in a moment";
 /// This machine's room chat was restarted while the conversation was opening.
 pub(crate) const NOT_SENT_CHAT_RESTARTED: &str = "this machine's room chat restarted before the \
  conversation opened — send it again";

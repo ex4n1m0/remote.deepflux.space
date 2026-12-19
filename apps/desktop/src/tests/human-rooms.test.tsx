@@ -129,6 +129,9 @@ const binding = (over: Partial<HumanRoomsBinding> = {}): HumanRoomsBinding => ({
 
 /** The one sentence for a chat node that could not be started here. */
 const NODE_FAILED = "Room chat couldn't start on this machine.";
+/** ADR-020: nobody can join by hand — a start that failed is tried again
+ * by the node thread itself. */
+const RETRY_HINT = "The app tries again by itself.";
 /** ADR-019: a room that is joined and not ready yet — the node has not
  * reported the room. It says "connecting" first, then searching / founding;
  * a room that stays here long is the slow case. (A server without the chat
@@ -267,11 +270,12 @@ describe("HumanRoomConversation", () => {
           },
         })}
         onClose={() => {}}
-       
       />,
     );
     expect(screen.getByText(NODE_FAILED)).toBeTruthy();
     expect(screen.getByText("listen: address in use")).toBeTruthy();
+    // Nobody can join by hand (ADR-020): the pane says it is seen to.
+    expect(screen.getByText(RETRY_HINT)).toBeTruthy();
     // Not the not-in-a-room text: the machine is in a room. And neither
     // server sentence: a missing hub is never a failure.
     expect(screen.queryByText(/not in a room/i)).toBeNull();
@@ -287,7 +291,6 @@ describe("HumanRoomConversation", () => {
           state: { ...idle, status: "failed", error: "Access is denied. (os error 5)", room_set: true },
         })}
         onClose={() => {}}
-       
       />,
     );
     expect(screen.getByText(NODE_FAILED)).toBeTruthy();
@@ -300,7 +303,6 @@ describe("HumanRoomConversation", () => {
       <HumanRoomConversation
         rooms={binding({ state: { ...idle, status: "failed", room_set: true } })}
         onClose={() => {}}
-       
       />,
     );
     expect(screen.getByText(NODE_FAILED)).toBeTruthy();
@@ -312,10 +314,11 @@ describe("HumanRoomConversation", () => {
       <HumanRoomConversation
         rooms={binding({ state: { ...hosting, room: null, status: "searching" } })}
         onClose={() => {}}
-       
       />,
     );
     expect(screen.getByText(/Room is searching…/)).toBeTruthy();
+    // The retry line is a failure's alone.
+    expect(screen.queryByText(RETRY_HINT)).toBeNull();
     expect(screen.queryByText(NODE_FAILED)).toBeNull();
     expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
     expect(screen.queryByText(SERVER_SENTENCE)).toBeNull();

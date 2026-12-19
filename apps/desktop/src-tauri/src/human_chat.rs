@@ -136,8 +136,10 @@ pub fn room_id_for_word(word: &str, account_key: &[u8; 32]) -> String {
 
 /// ADR-020: the one room word there is. A room is the ACCOUNT's — every
 /// machine of an account lands in one room, found from the account key alone
-/// — so nobody types a word and the app never shows one. Used only through
-/// [`account_room_id`]. Like the derivation, this constant must never change:
+/// — so nobody types a word and the app never shows one. Read in two places
+/// that must agree: [`account_room_id`] (what the heartbeat names) and the
+/// chat node's own passcode (the node derives that very room from it and
+/// the account key). Like the derivation, this constant must never change:
 /// every machine of every account would move to another room.
 pub const ACCOUNT_ROOM_WORD: &str = "deepclaw";
 
@@ -499,8 +501,10 @@ pub fn spawn(app: AppHandle) {
 
     // The chat of a machine that is signed in starts with the app (the
     // swarm spawn_startup precedent); nobody signed in — the sign-in starts
-    // it.
-    if crate::swarm::saved_account_key().is_some() {
+    // it. Only a credential store that SAYS "no session" keeps this quiet:
+    // one that could not answer is not "signed out", so the join goes out
+    // anyway and the node thread looks again (it retries by itself).
+    if crate::swarm::session_saved() != Some(false) {
         join_account_room(&app);
     }
 }
@@ -536,6 +540,10 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
     let mut snap = HumanRoomState::default();
     // ADR-019: when to look again at a server that has no chat hub.
     let mut hub_recheck_at: Option<tokio::time::Instant> = None;
+    // ADR-020: when to start the chat again after an attempt that failed,
+    // and how long the wait after the next one is.
+    let mut retry_at: Option<tokio::time::Instant> = None;
+    let mut retry_wait = CHAT_RETRY_FIRST;
     // ADR-019 step 3: the direct conversations of the current node — told
     // to the service as they open (step 4).
     let mut dm = DmChannels {
@@ -553,6 +561,16 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                 hub_recheck_at = None;
                 join_account_room(&app);
             }
+            _ = recheck_sleep(retry_at), if retry_at.is_some() => {
+                // ADR-020: the last attempt failed — the chat is started
+                // again by itself (nobody can join it by hand). Only while a
+                // session is still saved here, or the credential store cannot
+                // say: a sign-out ended the account meanwhile.
+                retry_at = None;
+                if crate::swarm::session_saved() != Some(false) {
+                    join_account_room(&app);
+                }
+            }
             _ = pending_sleep(dm.next_deadline()), if dm.waiting() => {
                 // ADR-019 step 4: an ask whose caller stopped waiting, and
                 // whose conversation never opened, is closed now — it never
@@ -563,6 +581,9 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                 let Some(ctrl) = ctrl else { break };
                 match ctrl {
                     Ctrl::Join => {
+                        // A new attempt — the sign-in's, the heartbeat's or
+                        // this loop's own retry: no other retry is pending.
+                        retry_at = None;
                         teardown(&mut node, &mut forward).await;
                         // ADR-019 step 3: this machine's chat node is gone until a new one is up.
                         crate::agent_dm::node_gone(&app);
@@ -587,6 +608,15 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                                 ..HumanRoomState::default()
                             };
                             push_state(&app, snap.clone());
+                            // ADR-020: a credential store that could not say is
+                            // not "signed out" — one more attempt follows,
+                            // further out each time. One that says there is no
+                            // session (or none with a key) is answered: the
+                            // sign-in sends the next join.
+                            if crate::swarm::session_saved().is_none() {
+                                retry_at = Some(tokio::time::Instant::now() + retry_wait);
+                                retry_wait = next_retry_wait(retry_wait);
+                            }
                             continue 'run;
                         };
                         // Said at once, before the id is derived (one
@@ -682,6 +712,9 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                                 node = Some(handle);
                                 forward = Some(fwd);
                                 push_state(&app, snap.clone());
+                                // The chat is up: a later failure starts from
+                                // the first wait again.
+                                retry_wait = CHAT_RETRY_FIRST;
                             }
                             Err(reason) => {
                                 snap.joined = false;
@@ -689,6 +722,12 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                                 snap.status = "failed".to_owned();
                                 snap.error = Some(reason);
                                 push_state(&app, snap.clone());
+                                // ADR-020: nobody can join by hand — the chat
+                                // is started again by itself, further out each
+                                // time.
+                                eprintln!("[chat] the chat node could not start — tried again by itself");
+                                retry_at = Some(tokio::time::Instant::now() + retry_wait);
+                                retry_wait = next_retry_wait(retry_wait);
                             }
                         }
                     }
@@ -767,6 +806,10 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                         // ADR-019 step 3: this machine's chat node is gone until a new one is up.
                         crate::agent_dm::node_gone(&app);
                         hub_recheck_at = None;
+                        // ADR-020: the account ended — nothing is started again
+                        // until a sign-in says so.
+                        retry_at = None;
+                        retry_wait = CHAT_RETRY_FIRST;
                         snap = HumanRoomState::default();
                         push_state(&app, snap.clone());
                     }
@@ -824,6 +867,20 @@ const NODE_LOG_NOT_OF_THE_ROOM: &str = "dm:";
 
 /// How long to wait before looking again at a server that has no chat hub.
 const HUB_RECHECK: Duration = Duration::from_secs(600);
+
+/// ADR-020: how long the node thread waits before it starts the account's
+/// chat again after an attempt that failed — nobody can join it by hand any
+/// more, so a chat that could not start must recover by itself. The wait
+/// doubles with each failure in a row, up to [`CHAT_RETRY_MAX`]; a chat that
+/// comes up puts it back to the first wait.
+const CHAT_RETRY_FIRST: Duration = Duration::from_secs(10);
+const CHAT_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// The wait after one more failed attempt ([`CHAT_RETRY_FIRST`], doubling,
+/// never past [`CHAT_RETRY_MAX`]).
+fn next_retry_wait(current: Duration) -> Duration {
+    (current * 2).min(CHAT_RETRY_MAX)
+}
 
 /// [`HubProbe`] from the server's answer to `GET /api/hub/room/{id}`.
 fn hub_probe(status: u16, body: &str) -> HubProbe {
@@ -1293,6 +1350,27 @@ mod tests {
                 &onlyhumans_core::global_key(),
                 Some(ACCOUNT_ROOM_WORD),
             ))
+        );
+    }
+
+    /// ADR-020: a chat that could not start is tried again by itself —
+    /// soon, then further and further out, and never past the cap (a
+    /// permanent failure costs one attempt every few minutes, no more).
+    #[test]
+    fn a_failed_chat_is_tried_again_soon_then_further_out_up_to_a_cap() {
+        assert_eq!(CHAT_RETRY_FIRST, Duration::from_secs(10));
+        let mut wait = next_retry_wait(CHAT_RETRY_FIRST);
+        assert_eq!(wait, Duration::from_secs(20));
+        for _ in 0..10 {
+            let next = next_retry_wait(wait);
+            assert!(next >= wait, "the wait never shrinks");
+            wait = next;
+        }
+        assert_eq!(wait, CHAT_RETRY_MAX);
+        assert_eq!(next_retry_wait(CHAT_RETRY_MAX), CHAT_RETRY_MAX);
+        assert!(
+            CHAT_RETRY_MAX <= HUB_RECHECK,
+            "a failing start is looked at more often than a missing hub"
         );
     }
 }

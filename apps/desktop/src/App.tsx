@@ -333,14 +333,17 @@ export default function App() {
     return <AccountGate state={swarm.state} onSignIn={swarm.signIn} onSignUp={swarm.signUp} />;
   }
   // The chat view is the account's, so it is open whenever the person has
-  // not closed it — only a state that says "no account" (none arrives
-  // here after the sign-in gate) or no state at all without a bridge
-  // (jsdom/tests, a plain browser) falls back to the machine page, as
-  // before. A bridge whose first state has not arrived yet opens on the
-  // chat: it is on its way, and the machine page must not flash first.
+  // not closed it and this machine is signed in to an account — taken from
+  // the sign-in state itself, not from the chat's own state: that arrives a
+  // moment later (the node's first push), and the machine page must not
+  // flash in between. Without a sign-in state (no bridge — jsdom/tests, a
+  // plain browser) the chat's own state decides, as before; with neither,
+  // the machine page shows.
+  const accountSignedIn = swarm.state?.status === "joined" && swarm.state.account !== null;
   const roomViewOpen =
     humanRoomOpen &&
-    (humanRooms.state === null ? bridgePresent : humanRooms.state.room_set);
+    (accountSignedIn ||
+      (humanRooms.state === null ? bridgePresent : humanRooms.state.room_set));
 
   return (
     <div className="app agent-first">

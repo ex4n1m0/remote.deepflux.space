@@ -185,6 +185,18 @@ pub(crate) fn saved_account_key() -> Option<[u8; 32]> {
         .and_then(parse_hex32)
 }
 
+/// ADR-020: whether a session is saved on this machine. `None` when the
+/// credential store could not say (its read failed) — which is NOT "nobody
+/// is signed in": the chat's start must not be skipped for the rest of the
+/// run over one failed read ([`crate::human_chat`] has no join by hand any
+/// more, only the sign-in and its own retries).
+pub(crate) fn session_saved() -> Option<bool> {
+    crate::credstore::WindowsCredStore
+        .load(SESSION_USER)
+        .ok()
+        .map(|blob| blob.is_some())
+}
+
 /// ADR-019 (2026-11-30): what a chat node signs with — this installation's
 /// device identity and the saved session's token, read ONCE per node, so
 /// that no request does credential-store I/O on the node's async runtime.
