@@ -115,7 +115,7 @@ export function SettingsPanel({
             />
             Run with administrator rights — the assistant can manage
             anything on this computer (shell, files, programs). Takes
-            effect the next time DeepFleet starts; Windows may ask once.
+            effect the next time Deeparzak starts; Windows may ask once.
           </label>
           <label className="settings-check">
             <input

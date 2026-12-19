@@ -179,7 +179,7 @@ export default function App() {
         />
         <div className="brand">
           <img className="brand-mark" src={mark} alt="" width="28" height="28" />
-          <h1>DeepFleet</h1>
+          <h1>Deeparzak</h1>
           {/* Build label (0.5.3): visible version so family support never
               guesses — includes the family-build marker when applicable. */}
           {appVersion ? (
@@ -304,7 +304,7 @@ export default function App() {
         <div className="modal-backdrop" onClick={() => setAboutOpen(false)}>
           <div className="modal about-modal" role="dialog" aria-modal="true" aria-label="About">
             <header className="modal-head">
-              <h2>DeepFleet</h2>
+              <h2>Deeparzak</h2>
               <button
                 type="button"
                 className="ghost small"

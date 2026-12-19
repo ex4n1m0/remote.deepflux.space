@@ -1,14 +1,17 @@
-# ADR-020 — DeepFleet: the simple agent app (owner's redesign, 2026-12-18/19)
+# ADR-020 — Deeparzak: the simple agent app (owner's redesign, 2026-12-18/19)
 
-> Name and domain revision (2026-12-19, later the same day): the owner
-> renamed the product **DeepClaw → DeepFleet** ("we need a better name")
-> and ruled the address stays **remote.deepflux.space** ("maybe we keep the
+> Name revisions (2026-12-19, all the same day): the working name DeepClaw
+> became **DeepFleet** ("we need a better name"), and DeepFleet became
+> **Deeparzak** ("seems deepfleet already exists at amazon, let's use
+> deeparzak") — the shipped name is **Deeparzak**. The owner also ruled the
+> address stays **remote.deepflux.space** ("maybe we keep the
 > remote.deepflux.space domain") — the tracker project takes that domain
 > over from the old remote-desktop landing, and no new alias is created.
-> Everything below that says DeepClaw / deepclaw.deepflux.space records the
-> original ruling; the shipped name is DeepFleet, and the internal room word
-> was renamed with it ( `"deepclaw"` → `"deepfleet"`, pinned anew) before the
-> account system was ever deployed — the last moment that was free.
+> Everything below that says DeepClaw or DeepFleet records the earlier
+> rulings. The internal room word followed the name twice (deepclaw →
+> deepfleet → **deeparzak**, pinned anew each time, all before the account
+> system was ever deployed — the last free moment) and is now **frozen**:
+> it no longer follows product renames.
 
 Status: **in progress** on branch `feat/deepclaw` (from `feat/agent-fleet-chat`
 = `c4bb34b`, ADR-019 step 4). Supersedes the product direction of ADR-013

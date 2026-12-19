@@ -45,7 +45,7 @@ describe("UpdateBanner (ADR-008)", () => {
 
   it("updated: the one-shot post-update confirmation names the version", () => {
     banner(state({ status: "updated", latest_version: "0.15.0" }));
-    expect(screen.getByText(/DeepFleet was updated to 0\.15\.0/)).toBeTruthy();
+    expect(screen.getByText(/Deeparzak was updated to 0\.15\.0/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "OK" })).toBeTruthy();
   });
 
@@ -67,7 +67,7 @@ describe("UpdateBanner (ADR-008)", () => {
     const onUpdate = vi.fn();
     const onDismiss = vi.fn();
     banner(state({ status: "available" }), { onUpdate, onDismiss });
-    expect(screen.getByText(/DeepFleet 0\.9\.0 is available/)).toBeTruthy();
+    expect(screen.getByText(/Deeparzak 0\.9\.0 is available/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Update now" }));
     expect(onUpdate).toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Not now" }));
@@ -81,11 +81,11 @@ describe("UpdateBanner (ADR-008)", () => {
     expect(screen.getByText("42%")).toBeTruthy();
   });
 
-  it("ready: names the cost (closes DeepFleet), installs, Not now dismisses", () => {
+  it("ready: names the cost (closes Deeparzak), installs, Not now dismisses", () => {
     const onInstall = vi.fn();
     const onDismiss = vi.fn();
     banner(state({ status: "ready" }), { onInstall, onDismiss });
-    expect(screen.getByText(/closes DeepFleet for a moment/)).toBeTruthy();
+    expect(screen.getByText(/closes Deeparzak for a moment/)).toBeTruthy();
     const button = screen.getByRole("button", { name: /Restart & update/i }) as HTMLButtonElement;
     expect(button.disabled).toBe(false);
     fireEvent.click(button);

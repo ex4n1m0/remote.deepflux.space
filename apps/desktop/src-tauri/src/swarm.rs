@@ -20,7 +20,7 @@
 //! password is a command argument held on the sign-in thread's stack for
 //! the one request; it is never stored, logged, or put in a state.
 //!
-//! ADR-020 (DeepFleet): the ModelSwarm pairing-code join flow
+//! ADR-020 (Deeparzak): the ModelSwarm pairing-code join flow
 //! (`swarm_join`/`swarm_leave`/`swarm_rekey`, the `/auth/device/complete`
 //! poll and the claim handshake) was removed; the account sign-in above is
 //! the only way in. The file keeps its name for this pass.
@@ -1684,7 +1684,7 @@ pub fn agent_completions(body_json: &str) -> Result<serde_json::Value, String> {
         .ok_or_else(|| "not signed in to an account".to_owned())?;
     let auth = msp1_authorization(&identity.identity, "POST", PATH, body_json)?;
     let url = format!("{}{PATH}", tracker_url().trim_end_matches('/'));
-    let agent = crate::http::https_agent(Duration::from_secs(55), "deepfleet-agent");
+    let agent = crate::http::https_agent(Duration::from_secs(55), "deeparzak-agent");
     match agent
         .post(&url)
         .set("authorization", &auth)

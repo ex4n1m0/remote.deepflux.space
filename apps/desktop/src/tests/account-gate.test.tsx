@@ -168,7 +168,7 @@ describe("AccountGate (the card on its own)", () => {
 
   it("signed out: the brand, a Sign in heading, user name + password, one primary verb, the create switch", () => {
     card(notJoined);
-    expect(screen.getByRole("heading", { name: "DeepFleet" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Deeparzak" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Sign in" })).toBeTruthy();
     const userName = screen.getByLabelText("User name");
     const password = screen.getByLabelText("Password");
@@ -331,7 +331,7 @@ describe("AccountGate (the card on its own)", () => {
   it("no state yet: the quiet card only says it is checking", () => {
     card(null);
     expect(screen.getByRole("status").textContent).toBe("Checking…");
-    expect(screen.getByRole("heading", { name: "DeepFleet" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Deeparzak" })).toBeTruthy();
     expect(screen.queryByRole("button")).toBeNull();
     expect(screen.queryByLabelText("User name")).toBeNull();
   });

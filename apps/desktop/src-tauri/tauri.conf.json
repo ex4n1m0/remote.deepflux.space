@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "DeepFleet",
+  "productName": "Deeparzak",
   "version": "0.15.3",
   "identifier": "space.deepflux.remote.desktop",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "DeepFleet",
+        "title": "Deeparzak",
         "label": "shell",
         "visible": false,
         "width": 1180,

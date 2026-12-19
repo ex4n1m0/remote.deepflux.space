@@ -1,4 +1,4 @@
-//! Typed Tauri commands (ADR-020, DeepFleet): the account system, the
+//! Typed Tauri commands (ADR-020, Deeparzak): the account system, the
 //! agent, the conversation storage, the account directory and the
 //! updater. Every payload is metadata (strings/numbers) — the IPC surface
 //! test walks them. The remote-desktop engine commands (connect, consent,
