@@ -323,14 +323,14 @@ export interface HumanRoomState {
   presence_linked: boolean;
   online: number;
   error: string | null;
-  /** ADR-019: a room word is saved on this machine (the word itself never
-   * crosses IPC). The gate signal: the window opens only once it is true. */
+  /** ADR-019, ADR-020: this machine has an account, so it has a room — the
+   * account's own (there is no room word any more). True from the sign-in
+   * on, before the chat node is up. */
   room_set: boolean;
-  /** ADR-019: the id of the saved word's room in this account (32 hex
-   * chars) — the word stretched with the account's key. Known once the
-   * word is saved and this machine is signed in (one slow derivation),
-   * before the chat node is up, and where the server has no chat hub.
-   * Null while no word is saved. */
+  /** ADR-019: the id of the account's room (32 hex chars) — a fixed word
+   * stretched with the account's key. Known once this machine is signed in
+   * (one slow derivation), before the chat node is up, and where the server
+   * has no chat hub. Null while nobody is signed in. */
   room_id: string | null;
 }
 

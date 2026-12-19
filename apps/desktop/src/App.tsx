@@ -22,9 +22,9 @@
  *
  * ADR-019: the window opens on the account sign-in card and nothing else
  * until the sign-in succeeds (`AccountGate`) — the machine joins the
- * account by itself. The pairing-code join modal is gone. Behind that gate
- * stands the room gate (`RoomGate`): the app opens only once a room word
- * is saved on this machine, and it opens on the room's conversation. */
+ * account by itself. The pairing-code join modal is gone. ADR-020: there
+ * is no second gate — a room is the account's own, so the app opens on the
+ * account's chat as soon as the sign-in is through. */
 import { useEffect, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { useEngine } from "./hooks/useEngine";
@@ -43,12 +43,10 @@ import {
 } from "./components/MachinesRail";
 import type { MachineIdentity } from "./components/MachinesRail";
 import { HumanRoomConversation } from "./components/HumanRoomConversation";
-import { HumanRoomJoinModal } from "./components/HumanRoomJoinModal";
 import { ConsentDialog, TrustedConnectCard } from "./components/ConsentDialog";
 import { MenuBar } from "./components/MenuBar";
 import { ConfigDialog, type ConfigSection } from "./components/ConfigDialog";
 import { AccountGate } from "./components/AccountGate";
-import { RoomGate } from "./components/RoomGate";
 import { AssistantPanel } from "./components/AssistantPanel";
 import { AgentChat } from "./components/AgentChat";
 import { machineTalk, TALK_WAITING } from "./components/machineTalk";
@@ -61,7 +59,7 @@ import { UpdateBanner } from "./components/UpdateBanner";
 import { useUpdate } from "./hooks/useUpdate";
 import { api, normalizeCode } from "./ipc";
 import { controllerView, disconnectCopy, engineErrorCopy, hostView } from "./state/mapping";
-import { roomGate, signInGate } from "./state/swarm";
+import { signInGate } from "./state/swarm";
 import mark from "./assets/mark.png";
 
 export default function App() {
@@ -81,22 +79,13 @@ export default function App() {
   // ADR-013 D4/P3 human chat: the humans-only E2E room surface (a separate
   // user surface from the machine list — no agent tool reads/posts rooms).
   const humanRooms = useHumanRooms();
-  // ADR-019: the room is the main view. `humanRoomOpen` is the choice to
-  // show its conversation: it starts open, and every gate that closes the
-  // app puts it back (the reset below), so the app opens ON the room each
-  // time; Close and a rail pick turn it off until then.
+  // ADR-019, ADR-020: the account's chat is the main view. `humanRoomOpen`
+  // is the choice to show its conversation: it starts open, and the sign-in
+  // gate closing the app puts it back (the reset below), so the app opens
+  // ON the chat each time; Close and a rail pick turn it off until then.
+  // There is no room word (ADR-020): the chat starts by itself with the
+  // sign-in, so nothing here joins.
   const [humanRoomOpen, setHumanRoomOpen] = useState(true);
-  const [humanJoinOpen, setHumanJoinOpen] = useState(false);
-  // The modal's join. A successful one opens the room's conversation and
-  // closes the modal — the command's own promise says so, never "joined":
-  // the modal may stand over a room already joined ("Change room word…"
-  // moves the machine), and there it stays until the user submits or
-  // cancels. A rejected join leaves it open with its error.
-  const joinHumanRoom = async (word: string) => {
-    await humanRooms.join(word);
-    setHumanJoinOpen(false);
-    setHumanRoomOpen(true);
-  };
   // ADR-009: the trusted-host list (pairings) is the trust leg of the
   // machine list — pulled at mount, after consent decisions, and
   // whenever a pairing event lands (offer minted / acked / removed).
@@ -322,35 +311,36 @@ export default function App() {
     }
   };
 
-  // ADR-019 gates: nothing can be used before the sign-in, and nothing
-  // before a room word is saved on this machine. Signed out, the sign-in
-  // card replaces the app; with no room word, the room card does; while a
-  // state is unknown under the bridge its card says "Checking…". The hooks
-  // above stay mounted, so their mirrors are current when the app opens.
+  // ADR-019 gate: nothing can be used before the sign-in. Signed out, the
+  // sign-in card replaces the app; while the sign-in state is unknown
+  // under the bridge its card says "Checking…". The hooks above stay
+  // mounted, so their mirrors are current when the app opens. ADR-020:
+  // no room gate — the account's chat is this machine's from the sign-in.
   const bridgePresent = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   const gate = signInGate(swarm.state, bridgePresent);
-  const roomGateState = roomGate(humanRooms.state, bridgePresent);
-  const appOpen = gate === "open" && roomGateState === "open";
-  // The gates replace the whole app: overlays that were open when they
+  const appOpen = gate === "open";
+  // The gate replaces the whole app: overlays that were open when it
   // closed must not come back with the next sign-in — and the app opens on
-  // the room again.
+  // the chat again.
   useEffect(() => {
     if (appOpen) return;
     setConfigSection(null);
     setAboutOpen(false);
-    setHumanJoinOpen(false);
     setHumanRoomOpen(true);
     setShowDiag(false);
   }, [appOpen]);
   if (gate !== "open") {
     return <AccountGate state={swarm.state} onSignIn={swarm.signIn} onSignUp={swarm.signUp} />;
   }
-  if (roomGateState !== "open") {
-    return <RoomGate state={humanRooms.state} onJoin={humanRooms.join} />;
-  }
-  // The room view needs a room: with no room state at all (no bridge —
-  // jsdom/tests, a plain browser) the machine page shows, as before.
-  const roomViewOpen = humanRoomOpen && humanRooms.state?.room_set === true;
+  // The chat view is the account's, so it is open whenever the person has
+  // not closed it — only a state that says "no account" (none arrives
+  // here after the sign-in gate) or no state at all without a bridge
+  // (jsdom/tests, a plain browser) falls back to the machine page, as
+  // before. A bridge whose first state has not arrived yet opens on the
+  // chat: it is on its way, and the machine page must not flash first.
+  const roomViewOpen =
+    humanRoomOpen &&
+    (humanRooms.state === null ? bridgePresent : humanRooms.state.room_set);
 
   return (
     <div className="app agent-first">
@@ -429,7 +419,6 @@ export default function App() {
           sharing={sharing}
           humanRoom={humanRooms.state}
           humanRoomActive={roomViewOpen}
-          onJoinHumanRoom={() => setHumanJoinOpen(true)}
           onOpenHumanRoom={() => setHumanRoomOpen(true)}
           onPick={(key) => {
             setSelectedKey(key);
@@ -500,7 +489,6 @@ export default function App() {
             <HumanRoomConversation
               rooms={humanRooms}
               onClose={() => setHumanRoomOpen(false)}
-              onChangeRoom={() => setHumanJoinOpen(true)}
             />
           ) : (
             <>
@@ -637,13 +625,6 @@ export default function App() {
           swarm={swarm.state}
           onSignOut={swarm.signOut}
           onClose={() => setConfigSection(null)}
-        />
-      ) : null}
-
-      {humanJoinOpen ? (
-        <HumanRoomJoinModal
-          onJoin={joinHumanRoom}
-          onCancel={() => setHumanJoinOpen(false)}
         />
       ) : null}
 

@@ -570,7 +570,8 @@ pub enum TurnOrigin {
     /// ADR-019 step 3: an ask typed on another machine of this room, over a
     /// direct message to this machine's agent. Everything a Remote turn may
     /// not do, and one thing more: it neither changes nor reads this
-    /// machine's settings (they carry the room word).
+    /// machine's settings (they are this person's — and carried the room
+    /// word, before ADR-020 removed it).
     RoomAsk,
 }
 
@@ -581,9 +582,10 @@ fn is_remote(origin: TurnOrigin) -> bool {
 
 /// What an ask from this room may not do on top of [`REMOTE_FORBIDDEN_TOOLS`]:
 /// `settings_set` would change its assistant or its download allowlist;
-/// `settings_get` shows this machine's whole settings — the room word among
-/// them (found by the reviews of step 3: a room ask reaches them with no
-/// opt-in at all). ADR-020: `connect` went with the engine.
+/// `settings_get` shows this machine's whole settings (found by the reviews
+/// of step 3: a room ask reaches them with no opt-in at all — the room word
+/// they once carried is gone since ADR-020, the rest is still this person's).
+/// ADR-020: `connect` went with the engine.
 pub const ROOM_ASK_FORBIDDEN_TOOLS: &[&str] = &["settings_set", "settings_get"];
 
 /// Tools a Remote-origin turn may never execute: `fleet_run` is the

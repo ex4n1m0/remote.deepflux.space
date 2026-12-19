@@ -65,18 +65,12 @@ pub struct AppSettings {
     /// predate the field — defaults ON.
     #[serde(default = "default_true")]
     pub auto_update: bool,
-    /// ADR-013 D4/P3 human chat: the word of the room this machine last
-    /// joined (empty = none). Persisted so the chat restores on launch.
-    /// Admission material — it lives here and in Rust state ONLY, never in
-    /// the settings IPC DTO (`SettingsDto`/`SettingsPatch`) and never in an
-    /// event payload (the ipc_surface walk's credential discipline).
-    #[serde(default)]
-    pub human_room_word: String,
     /// ADR-019 step 3: the identity (a libp2p peer id) of this machine's
     /// chat node, and that identity's own signature over this machine's
     /// installation id — said in every heartbeat while the chat node is up,
     /// so the machines of the room can talk to this machine's agent.
-    /// Not secrets; never in the settings IPC DTO (like the room word).
+    /// Not secrets; never in the settings IPC DTO. (ADR-020: the room word
+    /// that once lived next to these is gone — a room is the account's own.)
     #[serde(default)]
     pub chat_peer_id: Option<String>,
     #[serde(default)]
@@ -120,7 +114,6 @@ impl Default for AppSettings {
             allow_remote_agent_instructions: false,
             room_agent_instructions: true,
             auto_update: true,
-            human_room_word: String::new(),
             chat_peer_id: None,
             chat_peer_proof: None,
             agent_listens: Default::default(),

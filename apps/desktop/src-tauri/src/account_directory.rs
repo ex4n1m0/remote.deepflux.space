@@ -157,9 +157,10 @@ impl AccountDirectory {
     /// Empty the snapshot (security review finding 2: the cache must FAIL
     /// CLOSED — auth death, membership loss, leave, and re-key all drop
     /// every row, so a revoked installation's proof stops matching a
-    /// stale "same account" view immediately). ADR-019: a changed room word
-    /// drops it too, so the previous room's list never vouches for the new
-    /// one.
+    /// stale "same account" view immediately). ADR-019, ADR-020: a join is
+    /// vouched only by a list of that very room ([`Self::room`]), so another
+    /// room's list — an earlier account's, one still in flight — never
+    /// vouches for it, whenever it was read.
     pub fn clear(&self) {
         *self.snapshot.lock().expect("account directory") = Snapshot::default();
     }

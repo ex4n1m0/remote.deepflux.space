@@ -191,6 +191,17 @@ like onlyhumans.deepflux.space).
   (the derivation is pinned — never change `effective_gk`/`global_room_hex`
   or existing rooms split). The heartbeat reports that room; the RoomGate
   and the "Change room word…" UI go. Ten-moves-an-hour stays harmless.
+  - *As built (2026-12-19):* the fixed word is `human_chat::ACCOUNT_ROOM_WORD`
+    (`"deepclaw"`), used only through `account_room_id(account_key)`. It is
+    not a secret — the room is found from the account key alone, so nobody
+    outside an account can compute it, with or without the word. The chat
+    starts by itself: at start-up when a session is saved, and at every
+    sign-in (`join_account_room`); it ends with the account. The
+    `rooms_join` / `rooms_leave` commands, the `human_room_word` setting and
+    the window's join, change and leave verbs are gone (an old settings file's
+    leftover key is ignored and dropped at the next write). The room id
+    under a fixed key is pinned by a test — a different value would split
+    every account's machines between two rooms.
 - A machine's key is its **installation id** (no device codes exist without
   screen sharing — step 4's fallback becomes the only rule).
 - "Agent Listens": a per-target bool on the sender, persisted in settings

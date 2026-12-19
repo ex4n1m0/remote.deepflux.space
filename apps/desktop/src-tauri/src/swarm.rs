@@ -174,9 +174,10 @@ fn account_key_for(password: &str, user_name: &str) -> [u8; 32] {
     key
 }
 
-/// ADR-019 (2026-11-30): the account key of the saved session — what the room
-/// word is stretched with (`human_chat`). None when nobody is signed in, or
-/// the session has no key; then there is no room.
+/// ADR-019 (2026-11-30): the account key of the saved session — what the
+/// account's room is stretched from (`human_chat::account_room_id`). None
+/// when nobody is signed in, or the session has no key; then there is no
+/// room.
 pub(crate) fn saved_account_key() -> Option<[u8; 32]> {
     load_session(&crate::credstore::WindowsCredStore)?
         .account_key
@@ -689,8 +690,8 @@ pub struct SwarmService {
     /// that lands after a fresh sign-in would revoke the new binding
     /// (security review, N5).
     sign_out: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// ADR-019: the heartbeat loop's wake-up for a saved or cleared room
-    /// word ([`room_word_changed`]) — the latest cycle's sender.
+    /// ADR-019: the heartbeat loop's wake-up for a tick at once (the
+    /// chat identity said or gone) — the latest cycle's sender.
     room_wake: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     /// Monotonic lifecycle counter: every begin (join / startup restore /
     /// cancel / leave) bumps it, and poller/heartbeat state writes are
@@ -1620,7 +1621,7 @@ pub fn account_logout(app: AppHandle) -> CmdResult<()> {
 /// them again with the new account's machines. Returns how many there were.
 fn forget_account_trust(app: &AppHandle) -> usize {
     // ADR-019 (2026-11-30): the room is the account's — its chat ends with
-    // the account. The word stays saved: a sign-in joins it again.
+    // the account. A sign-in starts it again.
     crate::human_chat::suspend_room(app);
     let codes: Vec<String> = crate::chat::pairings(app)
         .into_iter()
@@ -1869,11 +1870,11 @@ fn spawn_sign_in(
                             if move_other {
                                 forget_account_trust(&app);
                             }
-                            // ADR-019 (2026-11-30): the room belongs to the
-                            // account — a saved word joins its chat again,
-                            // under this account's key (the first join of a
-                            // kit, or a machine that just moved, needs it).
-                            crate::human_chat::rejoin_saved_room(&app);
+                            // ADR-019 (2026-11-30), ADR-020: the room belongs
+                            // to the account — its chat starts under this
+                            // account's key (the first join of a kit, or a
+                            // machine that just moved, needs it).
+                            crate::human_chat::join_account_room(&app);
                             let _ = spawn_heartbeat(app, identity, cycle);
                         }
                         Approval::Stale(orphan) => {
@@ -2029,9 +2030,9 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
             // with the first directory read.
             let mut tick: u32 = 1;
             let mut first_tick = true;
-            // ADR-019: (the saved room word, its room id) derived last, and
-            // the tick at which the tracker last refused the room field.
-            let mut room_cache: Option<(Option<String>, Option<String>)> = None;
+            // ADR-019: (the account key, its room id) derived last, and the
+            // tick at which the tracker last refused the room field.
+            let mut room_cache: Option<(Option<[u8; 32]>, Option<String>)> = None;
             let mut room_refused_at: Option<u32> = None;
             // ADR-019 (2026-11-30): said once while the tracker leaves a room
             // move for later.
@@ -2041,8 +2042,8 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
             // it refuses the WHOLE heartbeat — its schema is strict).
             let mut chat_cache: Option<Option<(String, String)>> = None;
             let mut chat_refused_at: Option<u32> = None;
-            // ADR-019: saving or clearing the room word (human_chat) sends
-            // here; the tick then reports the room at once.
+            // ADR-019 step 3: this machine's chat identity becoming known or
+            // gone (human_chat) sends here; the tick then says it at once.
             let (room_wake_tx, room_wake_rx) = std::sync::mpsc::channel::<()>();
             app.state::<crate::commands::AppServices>()
                 .swarm
@@ -2054,8 +2055,8 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                 if first_tick {
                     first_tick = false;
                 } else {
-                    // ADR-019: a room word saved or cleared wakes the tick
-                    // at once; anything else waits the poll period.
+                    // ADR-019 step 3: a chat identity said or gone wakes the
+                    // tick at once; anything else waits the poll period.
                     let _ = room_wake_rx.recv_timeout(DIRECTORY_POLL_PERIOD);
                 }
                 tick = tick.wrapping_add(1);
@@ -2093,9 +2094,9 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             // ADR-019: only a session that came from the
                             // sign-in carries account trust to end.
                             let from_sign_in = session.account.is_some();
-                            // ADR-019 (2026-11-30): the key the room word is
-                            // stretched with; read again every tick, like the
-                            // token — it belongs to this session.
+                            // ADR-019 (2026-11-30): the key the account's room
+                            // is stretched from; read again every tick, like
+                            // the token — it belongs to this session.
                             let account_key = session
                                 .account_key
                                 .as_deref()
@@ -2123,42 +2124,30 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                         _ => return, // superseded by a newer cycle's state
                     }
                 };
-                // ADR-019: the room follows the saved word, read every tick
-                // (a settings read; the id costs one Argon2id, so it is
-                // derived when the word changes, not every minute).
-                let room_word = crate::human_chat::saved_room_word(&app);
-                let room_changed = room_cache.as_ref().map(|(word, _)| word) != Some(&room_word);
+                // ADR-019, ADR-020: the room is the account's own — one fixed
+                // word through the pinned derivation
+                // (`human_chat::account_room_id`) — so it follows the account
+                // key and nothing else. The id costs one Argon2id, so it is
+                // derived when the key changes, not every minute.
+                let room_changed = room_cache.as_ref().map(|(key, _)| *key) != Some(account_key);
                 if room_changed {
-                    // ADR-019 (2026-11-30): the word opens a room only inside
-                    // its account — it is stretched with the account key. A
-                    // word without a key (the session is not from the
-                    // sign-in) opens none.
-                    let room_id = match (room_word.as_deref(), account_key) {
-                        (Some(word), Some(key)) => {
-                            Some(crate::human_chat::room_id_for_word(word, &key))
-                        }
-                        (Some(_), None) => {
-                            eprintln!(
-                                "[swarm] a room word is saved, but this session has no account \
-                                 key — this machine is in no room"
-                            );
-                            None
-                        }
-                        (None, _) => None,
-                    };
+                    // ADR-019 (2026-11-30): the room is opened only inside its
+                    // account — the word is stretched with the account key. No
+                    // key (nobody signed in) opens none.
+                    let room_id = account_key.map(|key| crate::human_chat::account_room_id(&key));
                     eprintln!(
                         "[swarm] this machine's room: {}",
                         room_id.as_deref().unwrap_or("none")
                     );
-                    room_cache = Some((room_word, room_id));
-                    // A new word gets its chance again on a tracker that
-                    // refused the field before, and it is a new request
-                    // to the tracker: the window is told again if this
-                    // one has to wait.
+                    room_cache = Some((account_key, room_id));
+                    // A new room gets its chance again on a tracker that
+                    // refused the field before, and it is a new request to
+                    // the tracker: the window is told again if this one has
+                    // to wait.
                     room_refused_at = None;
                     room_move_deferred = false;
                 }
-                let in_room = room_cache.as_ref().is_some_and(|(word, _)| word.is_some());
+                let in_room = room_cache.as_ref().is_some_and(|(_, id)| id.is_some());
                 // A tracker that refused the field gets the heartbeat without
                 // it for a while (the machines are not grouped there); then it
                 // is tried again ([`ROOM_RETRY_TICKS`]).
@@ -2172,10 +2161,10 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                         }
                     };
                 // Heartbeat every other tick (60 s, the P1 cadence) — and at
-                // once when the room word changed. It goes out BEFORE the
-                // directory read of its tick, so that read never follows a
-                // room the tracker has not heard yet: a machine that just
-                // typed its word sees its room on the same tick.
+                // once when the account (so the room) changed. It goes out
+                // BEFORE the directory read of its tick, so that read never
+                // follows a room the tracker has not heard yet: a machine
+                // that just signed in is in its room on the same tick.
                 // ADR-019 step 3: the chat identity goes out as soon as it is
                 // known (or gone), and then with every heartbeat; a tracker
                 // that refused it gets it again after a while ([`ROOM_RETRY_TICKS`]).
@@ -2268,7 +2257,7 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                     if reply.and_then(|reply| reply.room_accepted) == Some(true)
                         && crate::human_chat::room_is_deferred(&app)
                     {
-                        crate::human_chat::rejoin_saved_room(&app);
+                        crate::human_chat::join_account_room(&app);
                     }
                     let status = reply.as_ref().map(|reply| reply.status);
                     let decision = heartbeat_decision(status, session_expires, now_ms());
@@ -2425,25 +2414,9 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
     }
 }
 
-/// ADR-019: the room word was saved or cleared — the heartbeat loop
-/// wakes to report the room at once instead of at its next tick. No
-/// loop is running (not signed in): nothing to wake.
-pub(crate) fn room_word_changed(app: &AppHandle) {
-    // The list of the PREVIOUS room must not vouch a Join for the new one
-    // (ADR-019): the chat node can be up in the new room a second later,
-    // and the list is read only every thirty seconds. It goes now, and the
-    // woken loop reads the new room's list at once (security review).
-    app.state::<crate::commands::AppServices>()
-        .account_directory
-        .clear();
-    wake_heartbeat(app);
-}
-
-/// Wake the heartbeat loop for a tick at once — and nothing else changes
-/// (the room word's own wake, which also drops the machine list, is
-/// [`room_word_changed`]). ADR-019 step 3: used when this machine's chat
-/// identity becomes known, or its chat node goes, so it is said — or no
-/// longer said — at once.
+/// Wake the heartbeat loop for a tick at once — and nothing else changes.
+/// ADR-019 step 3: used when this machine's chat identity becomes known, or
+/// its chat node goes, so it is said — or no longer said — at once.
 pub(crate) fn wake_heartbeat(app: &AppHandle) {
     let services = app.state::<crate::commands::AppServices>();
     if let Some(wake) = services.swarm.room_wake.lock().expect("room wake").as_ref() {

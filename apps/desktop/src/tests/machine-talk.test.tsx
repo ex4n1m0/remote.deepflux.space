@@ -89,8 +89,6 @@ vi.mock("../ipc", () => ({
     roomsState: vi.fn(async () => {
       throw new Error("no bridge");
     }),
-    roomsJoin: vi.fn(async () => {}),
-    roomsLeave: vi.fn(async () => {}),
     roomsSend: vi.fn(async () => {}),
     roomsRotate: vi.fn(async () => {}),
     chatHistory: vi.fn(async () => []),
@@ -173,8 +171,6 @@ const installBridge = () => mockIPC(() => null, { shouldMockEvents: true });
 beforeEach(() => {
   vi.mocked(api.swarmStatus).mockReset().mockResolvedValue(joined);
   vi.mocked(api.roomsState).mockReset().mockRejectedValue(new Error("no bridge"));
-  vi.mocked(api.roomsJoin).mockReset().mockResolvedValue(undefined);
-  vi.mocked(api.roomsLeave).mockReset().mockResolvedValue(undefined);
   vi.mocked(api.roomsSend).mockReset().mockResolvedValue(undefined);
   vi.mocked(api.roomsRotate).mockReset().mockResolvedValue(undefined);
   vi.mocked(api.accountLogin).mockReset().mockResolvedValue(undefined);

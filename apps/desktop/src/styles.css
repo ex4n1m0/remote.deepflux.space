@@ -1320,10 +1320,6 @@ button.link {
   padding-left: 8px;
 }
 
-.rail-join-human {
-  width: 100%;
-}
-
 /* The epoch indicator — a monospace chip so the number reads as a counter. */
 .human-epoch {
   font-family: Consolas, "Cascadia Mono", monospace;
@@ -1363,19 +1359,6 @@ button.link {
 
 .human-room-head .row {
   margin-top: 0;
-}
-
-/* Leave asks first: the question and its two answers share one line (the
-   machine page's "Forget" question, in the header). */
-.human-room-leave-confirm {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.human-room-leave-confirm .hint {
-  margin: 0;
 }
 
 .human-room-status {

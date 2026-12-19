@@ -1,10 +1,11 @@
-/** Human-chat bindings (ADR-013 D4/P3): the humans-only E2E word rooms over
- * the pinned OnlyHumans protocol. Mirrors the Rust node's state push
- * (`human-chat://state`), accumulates the live message tail
- * (`human-chat://message`), and forwards the user verbs (join/send/rotate/
- * leave). The Rust side owns the node lifecycle — this hook only mirrors it
- * and reports presses. In jsdom/tests there is no bridge: state stays null
- * and the verbs are inert (the useSwarm doctrine). */
+/** Human-chat bindings (ADR-013 D4/P3, ADR-020): the humans-only E2E chat of
+ * the account over the pinned OnlyHumans protocol. Mirrors the Rust node's
+ * state push (`human-chat://state`), accumulates the live message tail
+ * (`human-chat://message`), and forwards the user verbs (send/rotate). The
+ * chat starts by itself with the sign-in (ADR-020: there is no room word),
+ * and the Rust side owns the node lifecycle — this hook only mirrors it and
+ * reports presses. In jsdom/tests there is no bridge: state stays null and
+ * the verbs are inert (the useSwarm doctrine). */
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
@@ -26,23 +27,19 @@ export interface HumanRoomsBinding {
   state: HumanRoomState | null;
   messages: HumanRoomMessage[];
   logs: string[];
-  /** Join (or re-join) a word room. Rejects on an invoke-level failure
-   * (empty word / bridge down); progress arrives as state events. */
-  join: (word: string) => Promise<void>;
-  /** Send a line to the joined room. */
+  /** Send a line to the account's chat. */
   send: (text: string) => Promise<void>;
   /** Rotate the room key (host only — the node refuses for guests). */
   rotate: () => void;
-  /** Leave the room (tears the node down, clears the persisted word). */
-  leave: () => void;
 }
 
 export function useHumanRooms(): HumanRoomsBinding {
   const [state, setState] = useState<HumanRoomState | null>(null);
   const [messages, setMessages] = useState<HumanRoomMessage[]>([]);
   const [logs, setLogs] = useState<string[]>([]);
-  // The room the message tail belongs to — a new room (or a leave) clears
-  // the tail so one room's lines never bleed into another's pane.
+  // The room the message tail belongs to — another room (only another
+  // account's, ADR-020) or the account ending clears the tail so one
+  // room's lines never bleed into another's pane.
   const roomRef = useRef<string | null>(null);
 
   const applyState = useCallback((next: HumanRoomState) => {
@@ -134,9 +131,7 @@ export function useHumanRooms(): HumanRoomsBinding {
     state,
     messages,
     logs,
-    join: (word: string) => api.roomsJoin(word),
     send,
     rotate: () => run(api.roomsRotate),
-    leave: () => run(api.roomsLeave),
   };
 }

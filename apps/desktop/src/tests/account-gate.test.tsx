@@ -20,9 +20,10 @@
  * so "Enter submits" is covered through the form's submit event — the
  * same handler the browser's Enter path fires.
  *
- * Since the room word (ADR-019 step 2) the app opens only on a saved room
- * word as well: the tests here that need the open app give the machine one
- * (`inRoom`). The room gate's own tests are in room-gate.test.tsx. */
+ * ADR-020: there is no room gate any more — a room is the account's own —
+ * so the sign-in state alone opens the app; the tests here that need the
+ * open app give the machine its account's room (`inRoom`). The chat view's
+ * own tests are in account-chat.test.tsx. */
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -130,8 +131,9 @@ const joined: SwarmState = {
 };
 const otherAccount: SwarmState = { status: "confirm_move", owner: "a***@example.com" };
 
-/** ADR-019: the machine has a room word saved — the room gate behind the
- * sign-in gate is open, so the sign-in state alone decides here. */
+/** ADR-020: the machine's account has its room — as the Rust side reports
+ * it from the sign-in on (no gate any more: the sign-in state alone
+ * decides here). */
 const roomSet: HumanRoomState = {
   joined: false,
   room: null,
@@ -430,9 +432,9 @@ describe("App behind the gate", () => {
     expect(rail()).toBeNull();
   });
 
-  it("the state event alone opens the app once the sign-in succeeded (a room word is saved)", async () => {
-    // ADR-019: the app also needs a room word — saved here, so that the
-    // sign-in state alone is what decides.
+  it("the state event alone opens the app once the sign-in succeeded", async () => {
+    // ADR-020: the app needs only the sign-in — the account's room is the
+    // machine's from then on.
     inRoom();
     await signedOutApp();
     await listenerArmed();
@@ -473,7 +475,7 @@ describe("App behind the gate", () => {
     // jsdom has no layout: the Config dialog scrolls to its section on open.
     Element.prototype.scrollIntoView = vi.fn();
     vi.mocked(api.swarmStatus).mockResolvedValue(joined);
-    // ADR-019: a saved room word too, or the room gate keeps the app closed.
+    // ADR-020: the account's room, as the Rust side reports it once signed in.
     inRoom();
     render(<App />);
     await waitFor(() => expect(rail()).toBeTruthy());

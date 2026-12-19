@@ -293,7 +293,6 @@ export function MachinesRail({
   sharing,
   humanRoom,
   humanRoomActive,
-  onJoinHumanRoom,
   onOpenHumanRoom,
   onPick,
   onConnect,
@@ -308,12 +307,12 @@ export function MachinesRail({
   thisName: string | null;
   hostState: HostStateName;
   sharing: boolean;
-  /** ADR-013 D4/P3 human chat: the room state for the rail card (null
-   * before join). Optional — the card renders only when the handlers are
-   * wired (App), so the machine-list-only callers are unchanged. */
+  /** ADR-013 D4/P3 human chat: the chat state for the rail card (null
+   * before the first state). Optional — the card renders only when the
+   * handler is wired (App), so the machine-list-only callers are
+   * unchanged. */
   humanRoom?: HumanRoomState | null;
   humanRoomActive?: boolean;
-  onJoinHumanRoom?: () => void;
   onOpenHumanRoom?: () => void;
   onPick: (key: string) => void;
   onConnect: (code: string, agent: boolean) => void;
@@ -496,11 +495,10 @@ export function MachinesRail({
 
       {/* ADR-013 D4/P3: the humans-only E2E chat entry — a separate user
        * surface below the machine list (no agent tool reads/posts rooms). */}
-      {onJoinHumanRoom && onOpenHumanRoom ? (
+      {onOpenHumanRoom ? (
         <HumanChatCard
           room={humanRoom ?? null}
           active={humanRoomActive ?? false}
-          onJoin={onJoinHumanRoom}
           onOpen={onOpenHumanRoom}
         />
       ) : null}

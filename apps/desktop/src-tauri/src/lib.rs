@@ -185,9 +185,9 @@ pub fn run() {
             // (Joined + heartbeat) or surface NeedsRejoin; a no-op when this
             // machine never joined.
             swarm::spawn_startup(app.handle().clone());
-            // ADR-013 D4/P3 human chat: start the humans-only E2E room node
-            // thread and restore a persisted room word (a no-op when this
-            // machine never joined a room).
+            // ADR-013 D4/P3 human chat: start the humans-only E2E chat node
+            // thread — and, for a machine that is signed in, the account's
+            // chat (ADR-020: there is no room word to restore).
             human_chat::spawn(app.handle().clone());
             // The assistant is live from app start (ADR-005): its worker
             // only calls the provider once a key is configured.
@@ -263,11 +263,12 @@ pub fn run() {
             swarm::account_login,
             swarm::account_signup,
             swarm::account_logout,
+            // ADR-019, ADR-020: the account's chat — its room is the
+            // account's own, started by the sign-in; there is no join by
+            // hand and nothing to leave.
             human_chat::rooms_state,
-            human_chat::rooms_join,
             human_chat::rooms_send,
             human_chat::rooms_rotate,
-            human_chat::rooms_leave,
             commands::update_state,
             commands::update_check,
             commands::update_download,

@@ -214,16 +214,14 @@ export const api = {
     invoke("account_signup", { userName, password, displayName }),
   accountLogout: (): Promise<void> => invoke("account_logout"),
 
-  // Human chat (ADR-013 D4/P3): humans-only E2E word rooms over the pinned
-  // OnlyHumans protocol. The room word is admission material — it goes IN
-  // via roomsJoin (like a password) and is persisted Rust-side; it never
-  // comes back in a result or event. roomsState returns the room id/epoch/
-  // peers; messages and progress ride the human-chat:// events.
+  // Human chat (ADR-013 D4/P3): humans-only E2E chat over the pinned
+  // OnlyHumans protocol. ADR-020: the room is the account's own and starts
+  // with the sign-in — there is no join or leave verb and no room word
+  // anywhere in the window. roomsState returns the room id/epoch/peers;
+  // messages and progress ride the human-chat:// events.
   roomsState: (): Promise<HumanRoomState> => invoke("rooms_state"),
-  roomsJoin: (word: string): Promise<void> => invoke("rooms_join", { word }),
   roomsSend: (text: string): Promise<void> => invoke("rooms_send", { text }),
   roomsRotate: (): Promise<void> => invoke("rooms_rotate"),
-  roomsLeave: (): Promise<void> => invoke("rooms_leave"),
 };
 
 /** Normalize a pasted connection code (trim, lowercase). */

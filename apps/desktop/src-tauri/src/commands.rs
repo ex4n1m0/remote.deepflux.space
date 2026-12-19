@@ -27,7 +27,7 @@ pub mod events {
     pub const ACCOUNT_DIRECTORY: &str = "app://account-directory";
     /// ADR-013 D4/P3 human chat (humans-only E2E rooms): the room state
     /// snapshot; payload = `human_chat::HumanRoomState` — metadata only
-    /// (the room word never crosses IPC).
+    /// (ADR-020: there is no room word at all).
     pub const HUMAN_ROOM_STATE: &str = "human-chat://state";
     /// ADR-013 D4/P3 human chat: one decrypted room message; payload =
     /// `human_chat::HumanRoomMessage`.
@@ -46,7 +46,7 @@ pub struct AppServices {
     pub swarm: crate::swarm::SwarmService,
     /// ADR-013 D4/P3 human chat: the humans-only E2E room service — the
     /// control channel to the dedicated node thread + the mirrored room
-    /// state (the room word stays in Rust state + settings, never IPC).
+    /// state (metadata only, never anything secret over IPC).
     pub human_chat: crate::human_chat::HumanChatService,
     /// ADR-013 P2 account directory: the account's machines, polled by
     /// the swarm heartbeat thread (latest-wins snapshot, no secrets).
@@ -152,10 +152,6 @@ pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> CmdResult<SettingsD
             .room_agent_instructions
             .unwrap_or(store.settings().room_agent_instructions),
         auto_update: patch.auto_update,
-        // ADR-013 D4/P3: the human-chat room word is managed by the
-        // human_chat service (rooms_join/rooms_leave), not the settings
-        // patch — preserve it here (it never crosses the settings IPC).
-        human_room_word: store.settings().human_room_word.clone(),
     };
     let admin_flipped = store.settings().agent_admin != patch.agent_admin;
     store.update_settings(next)?;
