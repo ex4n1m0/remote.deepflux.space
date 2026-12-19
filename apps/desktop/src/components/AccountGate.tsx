@@ -84,7 +84,7 @@ export function AccountGate({
     <main className="gate">
       <div className="gate-card">
         <div className="brand">
-          <img className="brand-mark" src={mark} alt="" width="28" height="28" />
+          <img className="brand-mark" src={mark} alt="" width="50" height="28" />
           <h1>Deeparzak</h1>
         </div>
         {state === null ? (

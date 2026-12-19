@@ -60,9 +60,11 @@ body {
   gap: 10px;
 }
 
+/* The owner's mark is landscape art on its own cream field (2026-12-19):
+   fixed height, natural width, rounded like a small tile. */
 .brand-mark {
   height: 28px;
-  width: 28px;
+  width: auto;
   border-radius: 7px;
   flex: none;
 }
