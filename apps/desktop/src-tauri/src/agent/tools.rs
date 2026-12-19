@@ -45,7 +45,7 @@ pub fn tool_specs() -> Vec<Value> {
     vec![
         f(
             "machines_list",
-            "The machines of this machine's room — each with its `key` (what the other tools take as `code`: its connection code, or its id when it shares no screen), `name`, `in_chat` (true: in the room's chat now and answerable; false: known, not in the chat; null: cannot be asked yet), `online` (seen by the account server lately) and `code` (null = shares no screen: its agent still answers). Then the pairings older builds left that are not of this room.",
+            "The machines of this machine's room — each with its `key` (what the other tools take as `code`: its connection code, or its id when it shares no screen), `name`, `in_chat` (true: in the room's chat now and answerable; false: known, not in the chat; null: cannot be asked yet), `online` (seen by the account server lately), `code` (null = shares no screen: its agent still answers) and `listens` (true: the person lets prompts to this assistant reach that machine; false: Agent Listens is off for it here, so fleet_run and chat_send send it nothing until the person turns it on in the machine list — say so, do not work around it). Then the pairings older builds left that are not of this room.",
             no_props(),
         ),
         f(
@@ -179,14 +179,16 @@ pub fn tool_specs() -> Vec<Value> {
         f(
             "fleet_run",
             "Run the same instruction on several machines of this room at once, over the room's \
-             chat — no screen session and no earlier Control needed: each machine's assistant \
-             acts with its own tools on ITS machine and answers back. Returns a JSON report with \
-             one row per machine (status ok / refused / failed / error / timeout / unreachable / \
-             unknown, and a bounded reply). `machines` are keys from machines_list; left out: \
-             every machine of the room. A machine whose 'take tasks from this room' setting is \
-             off answers so (refused). Up to 32 machines per call; `timeout_secs` (default 180, \
-             max 600) is how long the answers are waited for — and how long the instruction is \
-             good for on a machine that is slow to receive it: it does not run after that.",
+              chat — no screen session and no earlier Control needed: each machine's assistant \
+              acts with its own tools on ITS machine and answers back. Returns a JSON report with \
+              one row per machine (status ok / refused / failed / error / timeout / unreachable / \
+              unknown, and a bounded reply). `machines` are keys from machines_list; left out: \
+              every machine of the room. A machine whose 'take tasks from this room' setting is \
+              off answers so (refused). A machine whose Agent Listens is off HERE is not asked \
+              (refused) — that is the person's switch in the machine list, not yours to work \
+              around. Up to 32 machines per call; `timeout_secs` (default 180, \
+              max 600) is how long the answers are waited for — and how long the instruction is \
+              good for on a machine that is slow to receive it: it does not run after that.",
             json!({
                 "type": "object",
                 "properties": {
@@ -460,7 +462,7 @@ pub fn tool_specs() -> Vec<Value> {
         ),
         f(
             "chat_send",
-            "Send an instruction to the ASSISTANT of a machine of this room, over the room's chat. `code` is its key from machines_list. to_agent=true addresses the machine's assistant: write it as one clear, self-contained task (it runs on that machine with that machine's own tools, then answers) and collect the answer with chat_wait. Without to_agent there is no transport left (the direct machine-to-machine chat was removed) — the account's human chat is the room's conversation.",
+            "Send an instruction to the ASSISTANT of a machine of this room, over the room's chat. `code` is its key from machines_list, and its `listens` must be true: Agent Listens is the person's switch, per machine, for whether prompts to this assistant may reach it — when it is off nothing is sent, and that is not yours to change. to_agent=true addresses the machine's assistant: write it as one clear, self-contained task (it runs on that machine with that machine's own tools, then answers) and collect the answer with chat_wait. Without to_agent there is no transport left (the direct machine-to-machine chat was removed) — the account's human chat is the room's conversation.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2116,6 +2118,7 @@ pub(crate) fn machines_rows(app: &AppHandle) -> Vec<Value> {
                 "trusted": trusted,
                 "online": by_server.then_some(true),
                 "sharing": machine.code.is_some(),
+                "listens": machine.listens,
             })
         })
         .collect();
@@ -2138,6 +2141,7 @@ pub(crate) fn machines_rows(app: &AppHandle) -> Vec<Value> {
             "waiting_for_approval": p.pending_ack,
             "online": null,
             "sharing": null,
+            "listens": false,
         }));
     }
     rows
@@ -2665,6 +2669,24 @@ fn fleet_target(key: &str, name: Option<String>, not_sent: Option<NotSent>) -> F
     }
 }
 
+/// Why a machine of the address book gets no ask in a fleet (pure core).
+/// ADR-020 "Agent Listens": "every machine" is every machine the person lets
+/// prompts reach — the others get their row, unsent. Their switch is said
+/// first, before anything about the other machine: it is the one the person
+/// can act on, and nothing is sent that could be unreachable.
+fn fleet_unsent(machine: &crate::agent_dm::Address) -> Option<NotSent> {
+    if !machine.listens {
+        return Some(NotSent {
+            status: "refused",
+            note: crate::agent_dm::AGENT_LISTENS_OFF.to_owned(),
+        });
+    }
+    machine.peer.is_none().then(|| NotSent {
+        status: "unreachable",
+        note: NOT_IN_ITS_CHAT.to_owned(),
+    })
+}
+
 /// The keys of the machines one fleet call names (pure core): `named` under
 /// what `canonical` makes of each (a machine's own spelling; `None` drops
 /// one that names nobody), each once, never more than
@@ -2796,6 +2818,13 @@ fn fleet_run(
                     status: "unknown",
                     note: "not a machine of this room".to_owned(),
                 }),
+                // ADR-020 "Agent Listens": the person's own switch, said
+                // before anything about the other machine — it is the one
+                // they can act on, and nothing is sent to be unreachable.
+                Some(machine) if !machine.listens => Some(NotSent {
+                    status: "refused",
+                    note: crate::agent_dm::AGENT_LISTENS_OFF.to_owned(),
+                }),
                 Some(machine) if machine.peer.is_none() => Some(NotSent {
                     status: "unreachable",
                     note: NOT_IN_ITS_CHAT.to_owned(),
@@ -2807,10 +2836,7 @@ fn fleet_run(
         }
     } else {
         for machine in book.iter().take(FLEET_MAX_MACHINES) {
-            let not_sent = machine.peer.is_none().then(|| NotSent {
-                status: "unreachable",
-                note: NOT_IN_ITS_CHAT.to_owned(),
-            });
+            let not_sent = fleet_unsent(machine);
             targets.push(fleet_target(&machine.key, machine.label.clone(), not_sent));
         }
     }
@@ -4385,6 +4411,42 @@ mod tests {
             vec!["same"]
         );
         assert_eq!(FLEET_MAX_MACHINES, 32);
+    }
+
+    /// ADR-020 "Agent Listens": a machine whose switch is off here gets no
+    /// ask — whatever else is true of it — and its row says the person's own
+    /// switch, the one thing they can act on.
+    #[test]
+    fn a_fleet_asks_only_the_machines_that_listen_here() {
+        let machine = |listens: bool, peer: Option<&str>| crate::agent_dm::Address {
+            key: "machine-1".to_owned(),
+            code: None,
+            id: "install-1".to_owned(),
+            label: Some("Laptop".to_owned()),
+            last_seen_at_ms: None,
+            peer: peer.map(str::to_owned),
+            in_chat: peer.map(|_| true),
+            listens,
+        };
+        let why = |unsent: Option<NotSent>| unsent.map(|u| (u.status, u.note));
+        // Off: not asked, and said before anything about the other machine —
+        // here it is in the chat and could have been reached.
+        assert_eq!(
+            why(fleet_unsent(&machine(false, Some("peer-1")))),
+            Some(("refused", crate::agent_dm::AGENT_LISTENS_OFF.to_owned()))
+        );
+        // Off and not in its chat: still the person's switch, not "unreachable".
+        assert_eq!(
+            why(fleet_unsent(&machine(false, None))).map(|(status, _)| status),
+            Some("refused")
+        );
+        // On, but not in its chat yet: nothing to send to.
+        assert_eq!(
+            why(fleet_unsent(&machine(true, None))).map(|(status, _)| status),
+            Some("unreachable")
+        );
+        // On and in its chat: asked.
+        assert_eq!(why(fleet_unsent(&machine(true, Some("peer-1")))), None);
     }
 
     /// One row per machine, in the order named, with every status the report

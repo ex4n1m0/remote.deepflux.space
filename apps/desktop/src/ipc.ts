@@ -146,6 +146,13 @@ export const api = {
   // the rail).
   accountDirectoryMachines: (): Promise<AccountMachine[]> => invoke("account_directory_machines"),
 
+  // ADR-020 "Agent Listens": the person's per-machine switch on THIS machine
+  // — whether prompts to its assistant may reach that machine's agent. Both
+  // return the installations that listen now, so the window needs no event.
+  agentListenList: (): Promise<string[]> => invoke("agent_listen_list"),
+  agentListenSet: (key: string, on: boolean): Promise<string[]> =>
+    invoke("agent_listen_set", { key, on }),
+
   setQuality: (preset: string): Promise<void> =>
     invoke("set_quality", { args: { preset } }),
   selectMonitor: (monitorId: string): Promise<void> =>

@@ -299,6 +299,8 @@ export function MachinesRail({
   onConnect,
   onShare,
   onStopShare,
+  listening,
+  onToggleListen,
 }: {
   machines: MachineRow[];
   thisCode: string;
@@ -317,6 +319,12 @@ export function MachinesRail({
   onConnect: (code: string, agent: boolean) => void;
   onShare: () => void;
   onStopShare: () => void;
+  /** ADR-020 "Agent Listens": the account installations whose agent prompts
+   * to this machine's assistant may reach (by installation id), and the verb
+   * that turns one on (`on`) or off. Optional: the toggle renders only where
+   * both are wired, so other callers of the rail are unchanged. */
+  listening?: ReadonlySet<string>;
+  onToggleListen?: (key: string, on: boolean) => void;
 }) {
   const [code, setCode] = useState("");
   const [codeError, setCodeError] = useState<string | null>(null);
@@ -412,19 +420,40 @@ export function MachinesRail({
 
       <ul className="rail-list">
         {trusted.map((m) => (
-          <MachineRowView key={m.key} row={m} onPick={onPick} onConnect={onConnect} />
+          <MachineRowView
+            key={m.key}
+            row={m}
+            onPick={onPick}
+            onConnect={onConnect}
+            listening={listening}
+            onToggleListen={onToggleListen}
+          />
         ))}
         {pending.length > 0 ? (
           <li className="rail-group-hint">Waiting for their approval</li>
         ) : null}
         {pending.map((m) => (
-          <MachineRowView key={m.key} row={m} onPick={onPick} onConnect={onConnect} />
+          <MachineRowView
+            key={m.key}
+            row={m}
+            onPick={onPick}
+            onConnect={onConnect}
+            listening={listening}
+            onToggleListen={onToggleListen}
+          />
         ))}
         {discovered.length > 0 ? (
           <li className="rail-group-hint">Not paired yet</li>
         ) : null}
         {discovered.map((m) => (
-          <MachineRowView key={m.key} row={m} onPick={onPick} onConnect={onConnect} />
+          <MachineRowView
+            key={m.key}
+            row={m}
+            onPick={onPick}
+            onConnect={onConnect}
+            listening={listening}
+            onToggleListen={onToggleListen}
+          />
         ))}
       </ul>
       {machines.length === 0 ? (
@@ -483,14 +512,22 @@ function MachineRowView({
   row,
   onPick,
   onConnect,
+  listening,
+  onToggleListen,
 }: {
   row: MachineRow;
   onPick: (key: string) => void;
   onConnect: (code: string, agent: boolean) => void;
+  listening?: ReadonlySet<string>;
+  onToggleListen?: (key: string, on: boolean) => void;
 }) {
   // ADR-019 step 4: a machine that shares no screen has no Control — its
   // page is its assistant's box.
   const code = row.code;
+  // ADR-020 "Agent Listens": the person's switch for a machine of the
+  // account (a row the account's list shows). Off — and so not asked —
+  // until they turn it on here.
+  const listens = row.installation !== null && (listening?.has(row.installation) ?? false);
   return (
     <li className={`rail-row-wrap${row.pending ? " pending" : ""}`}>
       <button
@@ -537,6 +574,23 @@ function MachineRowView({
           </span>
         ) : null}
       </button>
+      {row.installation !== null && onToggleListen ? (
+        // A toggle in the plain sense: one name, pressed = listening.
+        <button
+          type="button"
+          className="ghost small rail-listen"
+          aria-pressed={listens}
+          onClick={() => onToggleListen(row.key, !listens)}
+          title={
+            listens
+              ? "Agent listens: prompts to your assistant can reach this machine — click to stop that"
+              : "Agent listens is off: prompts to your assistant do not reach this machine — click to let them"
+          }
+        >
+          <Icon name="bot" size={12} />
+          Agent listens
+        </button>
+      ) : null}
       {code === null ? null : (
         <button
           type="button"

@@ -652,6 +652,37 @@ pub(crate) struct Address {
     /// holds the room's member list. False: its identity is known and it is
     /// not in the room. None: no proven identity — it cannot be asked.
     pub(crate) in_chat: Option<bool>,
+    /// ADR-020 "Agent Listens": whether the person here turned it on for
+    /// that machine — prompts given to this machine's assistant may reach
+    /// it. Off: no ask goes to it, however it is addressed.
+    pub(crate) listens: bool,
+}
+
+/// ADR-020: what the person is told, here and in a fleet's row, when the
+/// assistant is pointed at a machine whose Agent Listens is off.
+pub(crate) const AGENT_LISTENS_OFF: &str = "Agent Listens is off for that machine here — nothing was sent. Turn it on in the machine list to let prompts reach it.";
+
+/// [`Agent Listens`](Address::listens) as a pure rule over the saved map: on
+/// only where an entry says so. The map holds the machines that are ON; a
+/// machine nobody turned on (and one turned off, whose entry is removed) is
+/// not asked.
+fn is_listening(saved: &std::collections::BTreeMap<String, bool>, installation: &str) -> bool {
+    saved.get(installation).copied().unwrap_or(false)
+}
+
+/// Whether this machine's assistant may ask the machine `installation`
+/// (ADR-020 "Agent Listens", the person's per-machine switch on THIS
+/// machine). Read from the saved settings.
+pub(crate) fn listening(app: &AppHandle, installation: &str) -> bool {
+    let services = app.state::<AppServices>();
+    let saved = services
+        .store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .settings()
+        .agent_listens
+        .clone();
+    is_listening(&saved, installation)
 }
 
 /// [`Address::in_chat`]'s rule, as a function: nothing to say about a
@@ -677,6 +708,14 @@ pub(crate) fn address_book(app: &AppHandle) -> Vec<Address> {
         .into_iter()
         .map(|member| member.peer)
         .collect();
+    // ADR-020: the person's Agent Listens switches, read once for the list.
+    let listening_for = services
+        .store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .settings()
+        .agent_listens
+        .clone();
     machines
         .into_iter()
         .map(|machine| {
@@ -685,6 +724,7 @@ pub(crate) fn address_book(app: &AppHandle) -> Vec<Address> {
                     .is_some_and(|room| directory.machine_of_chat(room, peer).is_some())
             });
             let in_chat = presence_in_chat(peer.as_deref(), &members);
+            let listens = is_listening(&listening_for, &machine.installation_id);
             Address {
                 key: machine.key(),
                 code: machine.signaling_device_id.clone(),
@@ -693,6 +733,7 @@ pub(crate) fn address_book(app: &AppHandle) -> Vec<Address> {
                 last_seen_at_ms: machine.last_seen_at_ms,
                 peer,
                 in_chat,
+                listens,
             }
         })
         .collect()
@@ -831,6 +872,18 @@ pub(crate) fn ask(
     // reply (it looks like a machine's own refusal).
     if crate::chat::imitates_a_refusal(text) {
         return Err(crate::chat::REFUSAL_LOOKALIKE.to_owned());
+    }
+    // ADR-020 "Agent Listens": the person decides, machine by machine,
+    // whether prompts to this assistant may reach it. Asked before anything
+    // is made or remembered, so nothing of a refused ask exists anywhere. A
+    // key that is no machine of this room is left to `prepare_ask` to say.
+    let installation = app
+        .state::<AppServices>()
+        .account_directory
+        .machine_by_key(key)
+        .map(|machine| machine.installation_id);
+    if installation.is_some_and(|installation| !listening(app, &installation)) {
+        return Err(AGENT_LISTENS_OFF.to_owned());
     }
     let prepared = prepare_ask(app, key, text, By::Assistant, good)?;
     let call = prepared.call().to_owned();
@@ -1084,6 +1137,29 @@ mod tests {
     /// Every test here touches the one process-wide [`STATE`]: one at a
     /// time, or a test's fillers evict another's ids (found by review).
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// ADR-020 "Agent Listens": off is the absence. A machine nobody turned
+    /// on is not listened to — and one turned off (its entry removed) is
+    /// not either; a key is matched whole, never by prefix or case.
+    #[test]
+    fn a_machine_listens_only_where_its_switch_says_so() {
+        let saved = std::collections::BTreeMap::new();
+        assert!(!is_listening(&saved, "install-1"));
+        let saved: std::collections::BTreeMap<String, bool> =
+            [("install-1".to_owned(), true)].into_iter().collect();
+        assert!(is_listening(&saved, "install-1"));
+        assert!(!is_listening(&saved, "install-2"));
+        assert!(!is_listening(&saved, "install-"));
+        assert!(!is_listening(&saved, "INSTALL-1"));
+        // An entry that says false is not listening (the map only ever holds
+        // `true`, and the rule must not depend on that).
+        let off: std::collections::BTreeMap<String, bool> =
+            [("install-1".to_owned(), false)].into_iter().collect();
+        assert!(!is_listening(&off, "install-1"));
+        // The person is told what to do, in one sentence.
+        assert!(AGENT_LISTENS_OFF.starts_with("Agent Listens is off"));
+        assert!(AGENT_LISTENS_OFF.contains("machine list"));
+    }
 
     fn message(role: Role, call: &str, text: &str) -> Wire {
         Wire {

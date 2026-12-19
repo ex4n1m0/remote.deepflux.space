@@ -188,6 +188,12 @@ fn the_agent_layer_reaches_a_direct_message_only_through_its_module() {
             // turn comes (a security review of step 4); and `by_the_chat`,
             // which says whether its ask goes over the room's chat or over
             // the session the tool cannot otherwise reach a machine by.
+            // ADR-020 "Agent Listens" adds two INERT names (2026-12-19):
+            // `Address`, the plain row `address_book` already returns (a
+            // helper's signature names it), and `AGENT_LISTENS_OFF`, the
+            // sentence a refused ask is told in. Neither carries an ask, an
+            // answer or a message — the switch itself is read inside
+            // `agent_dm` (`ask` refuses there, whoever calls it).
             // Every spelling counts, an import's among them (a security
             // review of step 4): `use crate::agent_dm` or an alias would hide
             // what follows from a search for the path.
@@ -215,6 +221,8 @@ fn the_agent_layer_reaches_a_direct_message_only_through_its_module() {
                         | "is_room_machine"
                         | "still_fresh"
                         | "by_the_chat"
+                        | "Address"
+                        | "AGENT_LISTENS_OFF"
                 ) {
                     violations.push(format!(
                         "{}:{}: agent_dm::{name}",

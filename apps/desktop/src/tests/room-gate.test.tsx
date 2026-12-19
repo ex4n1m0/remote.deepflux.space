@@ -65,6 +65,9 @@ vi.mock("../ipc", () => ({
     agentStatus: vi.fn(async () => {
       throw new Error("no bridge");
     }),
+    // ADR-020 "Agent Listens": no machine listens unless a test says so.
+    agentListenList: vi.fn(async () => []),
+    agentListenSet: vi.fn(async () => []),
     accountDirectoryMachines: vi.fn(async () => {
       throw new Error("no bridge");
     }),

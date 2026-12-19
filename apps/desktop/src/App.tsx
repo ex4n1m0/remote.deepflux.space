@@ -123,6 +123,25 @@ export default function App() {
   useEffect(() => {
     void refreshMachines();
   }, []);
+  // ADR-020 "Agent Listens": the account machines whose agent prompts to this
+  // machine's assistant may reach (by installation id). Read once at start;
+  // every toggle returns the list as it is then, so it is never out of step
+  // with what the assistant will be allowed to do.
+  const [listening, setListening] = useState<ReadonlySet<string>>(() => new Set());
+  const [listenError, setListenError] = useState<string | null>(null);
+  useEffect(() => {
+    api
+      .agentListenList()
+      .then((ids) => setListening(new Set(ids)))
+      .catch((e) => setListenError(e instanceof Error ? e.message : String(e)));
+  }, []);
+  const toggleListen = (key: string, on: boolean) => {
+    setListenError(null);
+    api
+      .agentListenSet(key, on)
+      .then((ids) => setListening(new Set(ids)))
+      .catch((e) => setListenError(e instanceof Error ? e.message : String(e)));
+  };
   useEffect(() => {
     // engine://pairing — a pairing was minted, acked, or removed; the
     // trusted-host list re-reads without a restart.
@@ -372,6 +391,15 @@ export default function App() {
           onDismiss={() => uiDispatch({ type: "clear-error" })}
         />
       ) : null}
+      {listenError ? (
+        // ADR-020: a switch that did not turn is said, never silent.
+        <ErrorBanner
+          title="Agent listens"
+          message={listenError}
+          hint="Try again — the machine has to be in this account's list."
+          onDismiss={() => setListenError(null)}
+        />
+      ) : null}
       {ui.lastInfo ? <p className="info-line">{ui.lastInfo}</p> : null}
 
 
@@ -410,6 +438,8 @@ export default function App() {
           onConnect={(code, agent) => void controlMachine(code, agent)}
           onShare={() => void share()}
           onStopShare={() => engine.run(() => api.hostStop())}
+          listening={listening}
+          onToggleListen={toggleListen}
         />
 
         <section className="center" aria-label="Selected machine">

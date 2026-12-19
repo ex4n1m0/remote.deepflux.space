@@ -81,6 +81,14 @@ pub struct AppSettings {
     pub chat_peer_id: Option<String>,
     #[serde(default)]
     pub chat_peer_proof: Option<String>,
+    /// ADR-020 "Agent Listens": the other machines of the account (by
+    /// installation id) whose agent prompts given to THIS machine's
+    /// assistant may reach. Only the machines that are ON have an entry —
+    /// off is the absence, so a machine nobody turned on is never asked. A
+    /// preference, not a secret; it has its own command and is never part of
+    /// the settings IPC DTO (`SettingsPatch`/`SettingsDto`).
+    #[serde(default)]
+    pub agent_listens: std::collections::BTreeMap<String, bool>,
 }
 
 fn default_true() -> bool {
@@ -115,6 +123,7 @@ impl Default for AppSettings {
             human_room_word: String::new(),
             chat_peer_id: None,
             chat_peer_proof: None,
+            agent_listens: Default::default(),
         }
     }
 }

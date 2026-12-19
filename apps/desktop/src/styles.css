@@ -1456,6 +1456,23 @@ button > .icon:only-child {
   align-items: center;
 }
 
+/* ADR-020 "Agent Listens": always visible on a machine's row — it is the
+ * way to let prompts reach that machine. A toggle in the plain sense: one
+ * name, pressed = listening. */
+.rail-listen {
+  padding: 5px 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  white-space: nowrap;
+}
+
+.rail-listen[aria-pressed="true"] {
+  border-color: var(--good);
+  color: var(--good);
+}
+
 .trusted-shield,
 .dir-tag {
   display: inline-flex;

@@ -255,6 +255,9 @@ pub fn run() {
             commands::chat_send,
             commands::chat_history,
             commands::account_directory_machines,
+            // ADR-020: the person's per-machine "Agent Listens" switch.
+            commands::agent_listen_list,
+            commands::agent_listen_set,
             swarm::swarm_status,
             // ADR-019: the account sign-in, sign-up and sign-out.
             swarm::account_login,
