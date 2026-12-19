@@ -1,7 +1,7 @@
 //! Conversation storage + the legacy pairing store (ADR-005 §3–§5,
 //! RD-022/RD-023; ADR-020 cut).
 //!
-//! Responsibilities that SURVIVE the DeepClaw cut:
+//! Responsibilities that SURVIVE the DeepFleet cut:
 //! - **Chat history** (`chat/<key>.json`): bounded per-machine message log
 //!   — the conversation the agent's asks/replies (`agent_dm`) and the
 //!   window's machine box read and write.

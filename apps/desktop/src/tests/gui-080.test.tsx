@@ -43,7 +43,7 @@ describe("MenuBar (File / Config / Help)", () => {
   it("closes on click-outside", () => {
     renderBar();
     fireEvent.click(screen.getByRole("button", { name: "File" }));
-    expect(screen.getByRole("menuitem", { name: "Quit DeepClaw" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "Quit DeepFleet" })).toBeTruthy();
     fireEvent.mouseDown(document.body);
     expect(screen.queryByRole("menu")).toBeNull();
   });
@@ -61,7 +61,7 @@ describe("MenuBar (File / Config / Help)", () => {
     const quit = vi.fn();
     renderBar({ quit });
     fireEvent.click(screen.getByRole("button", { name: "File" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Quit DeepClaw" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Quit DeepFleet" }));
     expect(quit).toHaveBeenCalled();
   });
 
@@ -73,7 +73,7 @@ describe("MenuBar (File / Config / Help)", () => {
     renderBar();
     fireEvent.click(screen.getByRole("button", { name: "Help" }));
     expect(labels(screen.getByRole("menu"))).toEqual([
-      "About DeepClaw",
+      "About DeepFleet",
       "Check for updates…",
       "Open website",
     ]);

@@ -3203,7 +3203,7 @@ permissions, and input into elevated windows is blocked by Windows. Say so plain
 task needs admin instead of retrying."
     };
     format!(
-        "You are the DeepClaw assistant inside a Windows app — a powerful \
+        "You are the DeepFleet assistant inside a Windows app — a powerful \
 system agent. You administer THIS machine directly: installed applications (apps_list for the \
 inventory, app_search, app_install, app_uninstall, app_upgrade — winget under the hood), the \
 machine's power (power: restart, shutdown, sleep, lock, signout; power_cancel aborts a pending \

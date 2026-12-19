@@ -140,8 +140,10 @@ pub fn room_id_for_word(word: &str, account_key: &[u8; 32]) -> String {
 /// that must agree: [`account_room_id`] (what the heartbeat names) and the
 /// chat node's own passcode (the node derives that very room from it and
 /// the account key). Like the derivation, this constant must never change:
-/// every machine of every account would move to another room.
-pub const ACCOUNT_ROOM_WORD: &str = "deepclaw";
+/// every machine of every account would move to another room. (Named with
+/// the product, 2026-12-19, while no account existed anywhere — the last
+/// moment it could be.)
+pub const ACCOUNT_ROOM_WORD: &str = "deepfleet";
 
 /// ADR-020: the id of the account's room — the fixed word stretched with the
 /// account key ([`room_id_for_word`]). The account heartbeat names this room,
@@ -1328,7 +1330,11 @@ mod tests {
         let key = [7u8; 32];
         let room = account_room_id(&key);
         assert_eq!(
-            room, "11ba5d35328a43caa69a9b23fe8f8f1c",
+            room,
+            // Pinned 2026-12-19 for "deepfleet" — the word was renamed from
+            // "deepclaw" the same day, before the account system was ever
+            // deployed (no room existed anywhere). From here it is frozen.
+            "b0f6b8de7347fc1b6af072993a1c43d8",
             "must never change between versions"
         );
         // It is the pinned derivation on that one word — the chat node,

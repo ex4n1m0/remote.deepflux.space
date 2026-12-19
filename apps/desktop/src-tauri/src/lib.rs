@@ -1,4 +1,4 @@
-//! Tauri 2 product shell (ADR-020, DeepClaw): the account system, the
+//! Tauri 2 product shell (ADR-020, DeepFleet): the account system, the
 //! agent and its LOCAL tools, the OnlyHumans human chat + agent direct
 //! messages, the updater and the MCP prompt bridge. The remote-desktop
 //! control engine (sessions, viewer, pairing ceremony, LAN presence, the
@@ -285,7 +285,7 @@ pub fn run() {
 
 fn setup_tray(app: tauri::AppHandle) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
-    let open = MenuItem::with_id(&app, "open", "Open DeepClaw", true, None::<&str>)?;
+    let open = MenuItem::with_id(&app, "open", "Open DeepFleet", true, None::<&str>)?;
     let quit = MenuItem::with_id(&app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(&app, &[&open, &quit])?;
     let tray = tauri::tray::TrayIconBuilder::with_id("main")
@@ -305,6 +305,6 @@ fn setup_tray(app: tauri::AppHandle) -> tauri::Result<()> {
             _ => {}
         })
         .build(&app)?;
-    tray.set_tooltip(Some("DeepClaw — your agent on this machine"))?;
+    tray.set_tooltip(Some("DeepFleet — your agent on this machine"))?;
     Ok(())
 }

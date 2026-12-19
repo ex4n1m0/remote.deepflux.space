@@ -90,7 +90,7 @@ export function MenuBar({
 
   return (
     <div className="menu-bar" ref={barRef} role="menubar" aria-label="Application menu">
-      {menu("file", "File", [{ id: "quit", label: "Quit DeepClaw", onPick: onQuit }])}
+      {menu("file", "File", [{ id: "quit", label: "Quit DeepFleet", onPick: onQuit }])}
       {menu("config", "Config", [
         // ADR-020: the pairing list is gone — with it "Trusted machines…".
         { id: "settings", label: "Settings…", onPick: () => onOpenConfig("settings") },
@@ -100,7 +100,7 @@ export function MenuBar({
         // ADR-020: the remote-control engine is gone — with it Diagnostics.
         {
           id: "about",
-          label: "About DeepClaw",
+          label: "About DeepFleet",
           hint: version ? `v${version}` : undefined,
           onPick: onAbout,
         },

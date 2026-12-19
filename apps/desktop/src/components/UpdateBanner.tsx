@@ -1,7 +1,7 @@
 /** Update banner (ADR-008): the whole update flow's UI, a quiet
  * info-banner under the header like the circle notice. Update now →
  * downloading (passive progress) → "Restart & update", whose copy names
- * the cost: DeepClaw closes for a moment. Installing closes the app, so
+ * the cost: DeepFleet closes for a moment. Installing closes the app, so
  * the installing state renders one last line before the process exits.
  * Pure presentational — driven entirely by the updater's state. */
 import type { UpdateState } from "../ipc";
@@ -28,7 +28,7 @@ export function UpdateBanner({ state, onUpdate, onInstall, onRetry, onDismiss }:
     return (
       <div className="banner banner-info update-banner" role="status">
         <p>
-          <strong>DeepClaw {state.latest_version} is available</strong>
+          <strong>DeepFleet {state.latest_version} is available</strong>
           {state.notes ? <> — {state.notes}</> : null}
           {state.size_text ? (
             <span className="muted small"> ({state.size_text})</span>
@@ -57,7 +57,7 @@ export function UpdateBanner({ state, onUpdate, onInstall, onRetry, onDismiss }:
     // self-dismisses (App wires the timer).
     return (
       <div className="banner banner-info update-banner" role="status">
-        <p>DeepClaw is up to date (v{state.current_version}).</p>
+        <p>DeepFleet is up to date (v{state.current_version}).</p>
       </div>
     );
   }
@@ -66,7 +66,7 @@ export function UpdateBanner({ state, onUpdate, onInstall, onRetry, onDismiss }:
       <div className="banner banner-info update-banner">
         {/* The live region carries only the transition line — percent
          * ticks stay out of it (screen-reader chatter). */}
-        <p role="status">Downloading DeepClaw {state.latest_version}…</p>
+        <p role="status">Downloading DeepFleet {state.latest_version}…</p>
         <div className="update-progress-line">
           <span className="muted small">{state.progress_percent}%</span>
           <div
@@ -90,8 +90,8 @@ export function UpdateBanner({ state, onUpdate, onInstall, onRetry, onDismiss }:
     return (
       <div className="banner banner-info update-banner" role="status">
         <p>
-          <strong>DeepClaw {state.latest_version} is downloaded and checked.</strong>{" "}
-          Restart &amp; update closes DeepClaw for a moment, then opens it again by
+          <strong>DeepFleet {state.latest_version} is downloaded and checked.</strong>{" "}
+          Restart &amp; update closes DeepFleet for a moment, then opens it again by
           itself.
         </p>
         <div className="row">
@@ -108,7 +108,7 @@ export function UpdateBanner({ state, onUpdate, onInstall, onRetry, onDismiss }:
   if (state.status === "installing") {
     return (
       <div className="banner banner-info update-banner" role="status">
-        <p>Installing DeepClaw {state.latest_version} — the app restarts by itself…</p>
+        <p>Installing DeepFleet {state.latest_version} — the app restarts by itself…</p>
       </div>
     );
   }
@@ -118,7 +118,7 @@ export function UpdateBanner({ state, onUpdate, onInstall, onRetry, onDismiss }:
     return (
       <div className="banner banner-info update-banner" role="status">
         <p>
-          <strong>DeepClaw was updated to {state.latest_version}.</strong>{" "}
+          <strong>DeepFleet was updated to {state.latest_version}.</strong>{" "}
           Everything is up to date.
         </p>
         <div className="row">
@@ -135,9 +135,9 @@ export function UpdateBanner({ state, onUpdate, onInstall, onRetry, onDismiss }:
     return (
       <div className="banner banner-info update-banner" role="status">
         <p>
-          <strong>DeepClaw may need one more restart.</strong> The update to{" "}
+          <strong>DeepFleet may need one more restart.</strong> The update to{" "}
           {state.latest_version} was installing as the app opened; close and
-          reopen DeepClaw — and if you have already restarted, check for
+          reopen DeepFleet — and if you have already restarted, check for
           updates again.
         </p>
         <div className="row">

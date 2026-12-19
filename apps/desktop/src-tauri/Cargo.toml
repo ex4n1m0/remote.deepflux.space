@@ -3,7 +3,7 @@ name = "remote-desktop-app"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "DeepClaw — the agent app: sign in, see your machines, talk to your agent (ADR-020)"
+description = "DeepFleet — the agent app: sign in, see your machines, talk to your agent (ADR-020)"
 default-run = "remote-desktop-app"
 
 [lints]
@@ -28,7 +28,7 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
 
-# ADR-020 (DeepClaw): the remote-desktop engine crates were removed. The
+# ADR-020 (DeepFleet): the remote-desktop engine crates were removed. The
 # agent's own-screen input tools keep the SendInput adapter.
 input-windows = { path = "../../../crates/input-windows" }
 # ADR-013 swarm enrollment: the Ed25519 installation identity + the MSP1

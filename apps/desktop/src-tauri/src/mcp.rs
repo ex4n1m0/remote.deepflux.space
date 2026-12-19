@@ -8,7 +8,7 @@
 //! reads back what it did and said; `deepflux_machines` lists the
 //! account's machines.
 //!
-//! ADR-020 (DeepClaw): the engine-dependent bridge tools (remote
+//! ADR-020 (DeepFleet): the engine-dependent bridge tools (remote
 //! screenshot, click, type, key, scroll, connect, disconnect, session
 //! status, wait_connected) were removed with the remote-desktop engine.
 //!
