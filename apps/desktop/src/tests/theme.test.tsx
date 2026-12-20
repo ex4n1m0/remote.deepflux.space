@@ -1,13 +1,15 @@
 /** The two looks of the window (the owner, 2026-12-20): which one a machine
  *  starts with, how the choice is kept and put on the root, the Config
  *  menu's two theme items, and the stylesheet's contract — the two themes
- *  define the same tokens, the dark one is the window's own colors, and no
- *  color lives outside the two blocks. jsdom here has no storage (no
- *  origin): the tests give it an in-memory one, and one takes it away. */
+ *  define the same tokens, every value of both is pinned (the dark ones are
+ *  the window's own colors), and no color lives outside the two blocks.
+ *  jsdom here has no storage (no origin): the tests give it an in-memory
+ *  one, and one takes it away. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import {
   DEFAULT_THEME,
+  THEMES,
   THEME_STORAGE_KEY,
   applyTheme,
   isTheme,
@@ -58,6 +60,13 @@ describe("the choice", () => {
     expect(readTheme()).toBe("light");
   });
 
+  it("two themes, no more: dark and light", () => {
+    expect([...THEMES]).toEqual(["dark", "light"]);
+    expect(isTheme("dark")).toBe(true);
+    expect(isTheme("light")).toBe(true);
+    for (const notOne of ["Dark", "blue", "", "1"]) expect(isTheme(notOne)).toBe(false);
+  });
+
   it("the theme it kept is the one it starts with — the dark one too, now that light is the default", () => {
     writeTheme("dark");
     expect(store().getItem(THEME_STORAGE_KEY)).toBe("dark");
@@ -69,13 +78,27 @@ describe("the choice", () => {
       store().setItem(THEME_STORAGE_KEY, junk);
       expect(readTheme()).toBe("light");
     }
-    expect(isTheme("dark")).toBe(true);
-    expect(isTheme("light")).toBe(true);
-    expect(isTheme("Dark")).toBe(false);
   });
 
   it("no storage to be had: the light theme, and keeping a choice is no error", () => {
     giveStorage(undefined);
+    expect(readTheme()).toBe("light");
+    expect(() => writeTheme("dark")).not.toThrow();
+  });
+
+  it("a storage that cannot be had, or refuses: the light theme, and keeping a choice is no error", () => {
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      get: () => {
+        throw new DOMException("The operation is insecure.", "SecurityError");
+      },
+    });
+    expect(readTheme()).toBe("light");
+    expect(() => writeTheme("dark")).not.toThrow();
+    const refuse = () => {
+      throw new DOMException("The quota was exceeded.", "QuotaExceededError");
+    };
+    giveStorage({ getItem: refuse, setItem: refuse } as unknown as Storage);
     expect(readTheme()).toBe("light");
     expect(() => writeTheme("dark")).not.toThrow();
   });
@@ -167,6 +190,9 @@ describe("the stylesheet's two themes", () => {
     return css.slice(open + 1, end);
   }
   const tokensOf = (text: string) => [...text.matchAll(/(--[a-z0-9-]+)\s*:/g)].map((m) => m[1]!);
+  /** Every token of a block with its value, as it is written. */
+  const valuesOf = (text: string) =>
+    Object.fromEntries([...text.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/g)].map((m) => [m[1]!, m[2]!.trim()]));
   const sorted = (names: string[]) => [...names].sort();
   const valueOf = (text: string, token: string) =>
     text.match(new RegExp(`${token}:\\s*([^;]+);`))?.[1]?.trim();
@@ -175,6 +201,93 @@ describe("the stylesheet's two themes", () => {
   const light = block(':root[data-theme="light"]');
   const rules = css.replace(block(":root"), "").replace(block(':root[data-theme="light"]'), "");
 
+  /** The dark theme, every value: the colors the window always had. Held
+   *  on 2026-12-20 against the stylesheet from before the themes existed,
+   *  token by token and declaration by declaration. */
+  const DARK = {
+    "--bg": "#0b1120",
+    "--panel": "#111a2e",
+    "--panel-2": "#16213a",
+    "--line": "#24334f",
+    "--text": "#e2e8f0",
+    "--muted": "#8fa1bd",
+    "--accent": "#38bdf8",
+    "--good": "#34d399",
+    "--warn": "#fbbf24",
+    "--bad": "#f87171",
+    "--progress": "#818cf8",
+    "--primary": "#38bdf8",
+    "--on-primary": "#06283a",
+    "--pill-on": "#34d399",
+    "--on-pill-on": "#06281c",
+    "--pill-off": "#f87171",
+    "--on-pill-off": "#3b0d0d",
+    "--own-bg": "#1d4ed833",
+    "--own-line": "#1d4ed866",
+    "--error-bg": "#7f1d1d80",
+    "--error-line": "#ef4444b3",
+    "--error-text": "#fecaca",
+    "--error-strong": "#fca5a5",
+    "--unsent-bg": "#b91c1c0f",
+    "--unsent-line": "#b91c1c66",
+    "--scrim": "rgba(4, 8, 18, 0.66)",
+    "--shadow-pop": "0 12px 32px rgba(0, 0, 0, 0.45)",
+    "--shadow-modal": "0 24px 64px rgba(0, 0, 0, 0.5)",
+  };
+
+  /** The light theme, every value: the website's paper, ink and brown. */
+  const LIGHT = {
+    "--bg": "#eae2d4",
+    "--panel": "var(--bg)",
+    "--panel-2": "color-mix(in srgb, var(--text) 7%, var(--bg))",
+    "--line": "rgba(150, 92, 24, 0.42)",
+    "--text": "#1a292e",
+    "--muted": "#965c18",
+    "--accent": "var(--muted)",
+    "--good": "#15803d",
+    "--warn": "#a16207",
+    "--bad": "#b91c1c",
+    "--progress": "var(--text)",
+    "--primary": "var(--text)",
+    "--on-primary": "var(--bg)",
+    "--pill-on": "#34d399",
+    "--on-pill-on": "#06281c",
+    "--pill-off": "#f87171",
+    "--on-pill-off": "#3b0d0d",
+    "--own-bg": "color-mix(in srgb, var(--muted) 14%, var(--bg))",
+    "--own-line": "var(--line)",
+    "--error-bg": "color-mix(in srgb, var(--bad) 8%, var(--bg))",
+    "--error-line": "color-mix(in srgb, var(--bad) 45%, transparent)",
+    "--error-text": "#7f1d1d",
+    "--error-strong": "#991b1b",
+    "--unsent-bg": "color-mix(in srgb, var(--bad) 6%, var(--bg))",
+    "--unsent-line": "color-mix(in srgb, var(--bad) 40%, transparent)",
+    "--scrim": "color-mix(in srgb, var(--text) 45%, transparent)",
+    "--shadow-pop": "0 12px 32px color-mix(in srgb, var(--text) 20%, transparent)",
+    "--shadow-modal": "0 24px 64px color-mix(in srgb, var(--text) 24%, transparent)",
+  };
+
+  /** Colors CSS has names for, that a rule might say instead of a token. */
+  const NAMED = [
+    "white",
+    "black",
+    "red",
+    "green",
+    "blue",
+    "yellow",
+    "orange",
+    "purple",
+    "pink",
+    "brown",
+    "gray",
+    "grey",
+    "cyan",
+    "magenta",
+    "silver",
+    "gold",
+    "ivory",
+  ];
+
   it("the two themes define the same tokens, none missing on either side", () => {
     expect(tokensOf(dark).length).toBeGreaterThan(20);
     expect(sorted(tokensOf(light))).toEqual(sorted(tokensOf(dark)));
@@ -182,14 +295,29 @@ describe("the stylesheet's two themes", () => {
     expect(new Set(tokensOf(dark)).size).toBe(tokensOf(dark).length);
   });
 
+  it("the dark theme, every value of it: the ones the window always had", () => {
+    expect(valuesOf(dark)).toEqual(DARK);
+  });
+
+  it("the light theme, every value of it", () => {
+    expect(valuesOf(light)).toEqual(LIGHT);
+  });
+
   it("every token a rule reads is defined, and no color is written outside the two blocks", () => {
     const defined = new Set(tokensOf(css));
     for (const [, name] of css.matchAll(/var\((--[a-z0-9-]+)/g)) {
       expect(defined.has(name!), `${name} is defined`).toBe(true);
     }
-    expect(rules).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    expect(rules).not.toMatch(/\brgba?\(/);
-    expect(rules).not.toMatch(/\bhsla?\(/);
+    // What the rules say, without their comments (a comment may name a color).
+    const said = rules.replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(said).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(said).not.toMatch(/rgba?\(/);
+    expect(said).not.toMatch(/hsla?\(/);
+    // The newer ways of writing a color, and the colors CSS has names for.
+    expect(said).not.toMatch(/\b(?:oklch|oklab|lab|lch|hwb|color)\(/);
+    for (const named of NAMED) {
+      expect(said, named).not.toMatch(new RegExp(`(?<![a-zA-Z-])${named}(?![a-zA-Z-])`));
+    }
   });
 
   it("the dark theme is the window's own colors, the ones it always had", () => {
@@ -224,5 +352,16 @@ describe("the stylesheet's two themes", () => {
     expect(rules).toMatch(/:root\[data-theme="light"\] textarea\s*\{/);
     expect(rules).toMatch(/:root\[data-theme="light"\] button\.primary:hover/);
     expect(rules).not.toMatch(/\ntextarea\s*\{/);
+    // And nothing else is keyed to a theme: every other rule is the dark
+    // theme's, as it was.
+    const keyed = [...rules.matchAll(/:root\[data-theme="light"\][^{]*/g)]
+      .map((match) => match[0].trim())
+      // (the light block's own head line is still in `rules`)
+      .filter((selector) => selector !== ':root[data-theme="light"]');
+    expect(keyed.sort()).toEqual([
+      ':root[data-theme="light"] button.primary:hover:not(:disabled)',
+      ':root[data-theme="light"] input',
+      ':root[data-theme="light"] textarea',
+    ]);
   });
 });

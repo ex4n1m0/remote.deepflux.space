@@ -1,6 +1,7 @@
 # ADR-022 — The window's two themes and the divider (owner's direction, 2026-12-20)
 
-Status: **implemented** on branch `feat/deepclaw`, released as 0.16.2.
+Status: **implemented** on branch `feat/deepclaw`, released as 0.16.2; the
+divider fix and the panes' names ("After the release", below) as 0.16.3.
 Extends ADR-020 (Deeparzak, the simple agent app) — its window only. Nothing
 here changes what the agent can do.
 
@@ -89,3 +90,56 @@ All on the dev machine, 2026-12-20.
 
 Not done by the agent, left to the owner's review: a drag and the menu click
 by a person in the real app; the light theme with an account signed in.
+
+## After the release (2026-12-20, the same evening)
+
+**Found by an independent review of the released diff, reproduced in a real
+engine, fixed on `feat/deepclaw` and released as 0.16.3 the same evening):** the
+divider started every drag and every key press from the KEPT width, not the
+width the pane was drawn at. With a kept width wider than the window had room
+for (900 kept; an 1180 window draws the pane at 564), a drag to the right
+moved nothing for the first 336 px while the kept width changed under it — an
+8 px drag left 892 kept: nothing had moved on screen, and the pane came back
+wider on the next large window — and the right arrow did the same, 16 px a
+press. Now a drag and the keys start from the drawn width (`paneRoom`; the
+pane is measured through `AssistantPanel`'s `ref`): the boundary follows the
+pointer from its first pixel, a key moves it from where it is, and a drag or
+a key that cannot move it keeps what was kept. The range assistive technology
+reads (`aria-valuenow` / `aria-valuemax`) is the drawn width and its room,
+from the first draw and on a window resize — in that state it used to read
+900 of at most 340.
+
+Checked on the fix: the real window code in headless Edge, before and after
+(the numbers below); the window gates — typecheck, lint, 16 files / 214 tests
+(9 of the divider, 4 of the theme and 1 of the agent's name added: the
+narrow-window cases, a storage that throws, every value of both themes pinned,
+named colors and the newer color functions refused outside the two blocks,
+the opening of the agent's instructions). Also proven
+mechanically against the stylesheet before the themes (`e341879`): the 11
+tokens the old `:root` defined keep their values in the dark block, and all
+120 declarations that carried a color then read the same with the dark tokens
+put back.
+
+| Case (kept · window) | 0.16.2 as released | with the fix |
+| --- | --- | --- |
+| 900 · 1180, a drag 8 px to the right | pane stays 564; 892 kept | pane 556; 556 kept |
+| 900 · 1180, the right arrow | pane stays 564; 884 kept | pane 548; 548 kept |
+| 900 · 1180, a drag 100 px to the left | no move; 900 kept | no move; 900 kept |
+| 340 · 1180, drags past either least width | 380 / 280 / 564 | the same |
+| what the divider reads on load (now / max) | 900 / 340 | 564 / 564 |
+
+**The owner's two renames (the same evening):** the human chat is **Only
+Humans Chat** in the window — its heading, the rail button's name, the Close
+button's name — and the agent pane is **Arzak** (its label and its accessible
+name; the divider reads "Resize chat and Arzak"; and the opening of what the
+model is told names it too — "You are Arzak, the Deearzak assistant inside a
+Windows app…", so it does not introduce itself by another name). The code
+keeps its own names (`AssistantPanel`, `human_chat`). **The app keeps its
+name, Deearzak** — the owner weighed "Arzak" for the app and ruled it stays,
+to match the other apps; only the agent is Arzak.
+
+**The owner's ruling the same evening:** the brown stays — it is the logo's
+own. (It is 4.25:1 on the paper and 3.75:1 on the tinted panel, where WCAG AA
+asks 4.5:1 for text; the owner chose it knowing.) The dark theme's agent box
+types in the browser's monospace font, as it always has; the light one uses
+the app's font.

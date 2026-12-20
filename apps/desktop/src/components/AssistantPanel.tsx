@@ -1,10 +1,11 @@
 /** Agent panel (ADR-005): the always-visible right rail. Shows the chat
  * log (user / agent / tool cards) and the composer — and nothing else until
  * there is something to show (the owner's design, 2026-12-19: no tips, no
- * status chip, and it is called Agent). ADR-020: no provider setup here or
+ * status chip, and it went by "Agent"; since the same evening it is
+ * "Arzak" — the owner's word). ADR-020: no provider setup here or
  * anywhere — the one model key and the model are the account server's; the
  * agent is ready once this machine is signed in. */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type Ref } from "react";
 import type { AssistantBinding } from "../hooks/useAssistant";
 import { Icon } from "./Icon";
 import type { IconName } from "./Icon";
@@ -162,7 +163,9 @@ export function toolLine(name: string): { icon: IconName; label: string } {
   }
 }
 
-export function AssistantPanel({ assistant }: { assistant: AssistantBinding }) {
+/** The agent pane. `ref` is its element, for what measures the pane (the
+ *  divider between it and the chat). */
+export function AssistantPanel({ assistant, ref }: { assistant: AssistantBinding; ref?: Ref<HTMLElement> }) {
   const [draft, setDraft] = useState("");
   const logRef = useRef<HTMLDivElement | null>(null);
 
@@ -183,9 +186,9 @@ export function AssistantPanel({ assistant }: { assistant: AssistantBinding }) {
   const configured = assistant.status?.configured ?? false;
 
   return (
-    <aside className="assistant" aria-label="Agent">
+    <aside className="assistant" aria-label="Arzak" ref={ref}>
       <header className="assistant-head">
-        <span className="assistant-title">Agent</span>
+        <span className="assistant-title">Arzak</span>
       </header>
 
       {assistant.confirm ? (

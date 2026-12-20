@@ -141,7 +141,7 @@ export function HumanRoomConversation({
     <div className="conversation human-conversation">
       <div className="human-room-head">
         <div className="human-room-title">
-          <h2>Human chat</h2>
+          <h2>Only Humans Chat</h2>
         </div>
         {/* The header's verbs: the host's key rotation, and Close (the
             chat ends with the account — ADR-020: nothing to leave). */}
@@ -157,7 +157,7 @@ export function HumanRoomConversation({
               Rotate key
             </button>
           ) : null}
-          <button type="button" className="ghost small" onClick={onClose} aria-label="Close human chat">
+          <button type="button" className="ghost small" onClick={onClose} aria-label="Close Only Humans Chat">
             Close
           </button>
         </div>

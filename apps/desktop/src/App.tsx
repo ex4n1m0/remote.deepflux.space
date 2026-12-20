@@ -77,6 +77,7 @@ export default function App() {
   }, [agentWidth]);
   const workspaceRef = useRef<HTMLElement>(null);
   const chatRef = useRef<HTMLElement>(null);
+  const agentRef = useRef<HTMLElement>(null);
   // 2026-12-20 (the owner): two looks — the dark one the window always had,
   // and a light one in the website's colors. The Config menu switches; the
   // choice is this machine's (useTheme).
@@ -322,7 +323,7 @@ export default function App() {
           )}
         </section>
 
-        <AssistantPanel assistant={assistant} />
+        <AssistantPanel assistant={assistant} ref={agentRef} />
         {/* In the gap between the two panes (it takes no column of its own,
             so the panes sit exactly where they did). */}
         <PaneDivider
@@ -330,6 +331,7 @@ export default function App() {
           onChange={setAgentWidth}
           gridRef={workspaceRef}
           chatRef={chatRef}
+          agentRef={agentRef}
         />
       </main>
 

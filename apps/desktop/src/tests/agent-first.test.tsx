@@ -11,6 +11,7 @@ import { AgentChat } from "../components/AgentChat";
 import type { AssistantBinding } from "../hooks/useAssistant";
 import type { MachineRow } from "../components/MachinesRail";
 import type { AccountMachine } from "../types";
+import toolsSource from "../../src-tauri/src/agent/tools.rs?raw";
 
 afterEach(cleanup);
 
@@ -255,14 +256,21 @@ describe("AssistantPanel", () => {
 
   it("idle: the panel is its title and the composer — no tips, no status chip (the owner's design, 2026-12-19)", () => {
     const { container } = render(<AssistantPanel assistant={makeAssistant()} />);
-    expect(screen.getByRole("complementary", { name: "Agent" })).toBeTruthy();
-    expect(screen.getByText("Agent")).toBeTruthy();
+    expect(screen.getByRole("complementary", { name: "Arzak" })).toBeTruthy();
+    expect(screen.getByText("Arzak")).toBeTruthy();
     // Nothing is in the log before the first message, and nothing asks to
     // be pressed: no starters, no ready chip.
     expect(container.querySelector(".assistant-log")?.textContent).toBe("");
     expect(container.querySelector(".starter, .chip")).toBeNull();
     expect(screen.getByRole("button", { name: "Clear the conversation" })).toBeTruthy();
     expect(screen.getByPlaceholderText(/ask anything/i)).toBeTruthy();
+  });
+
+  it("the agent is Arzak by name — its pane above, and the opening of its own instructions (the owner, 2026-12-20)", () => {
+    // What the model is told, on the Rust side, read as text: building it
+    // needs the app itself.
+    expect(toolsSource).toContain('"You are Arzak, the Deeparzak assistant inside a Windows app');
+    expect(toolsSource).not.toContain('"You are the Deeparzak assistant');
   });
 
   it("offers no key field anywhere: readiness is the sign-in", () => {

@@ -187,7 +187,7 @@ describe("the account's chat opens with the sign-in (ADR-020)", () => {
   const pushSwarm = (state: SwarmState) => {
     act(() => emit("swarm://state", state));
   };
-  const chatHeading = () => screen.queryByRole("heading", { name: "Human chat" });
+  const chatHeading = () => screen.queryByRole("heading", { name: "Only Humans Chat" });
 
   /** Nothing in the app asks for a room word, and nothing offers a join. */
   const noRoomWordAnywhere = () => {
@@ -201,7 +201,7 @@ describe("the account's chat opens with the sign-in (ADR-020)", () => {
   it("signed in: the app opens straight on the account's chat — no room card and no word anywhere", async () => {
     vi.mocked(api.roomsState).mockResolvedValue(roomStarting);
     render(<App />);
-    await screen.findByRole("heading", { name: "Human chat" });
+    await screen.findByRole("heading", { name: "Only Humans Chat" });
     expect(rail()).toBeTruthy();
     expect(screen.getByRole("menubar", { name: "Application menu" })).toBeTruthy();
     expect(screen.getByText(/The chat is connecting…/)).toBeTruthy();
@@ -249,7 +249,7 @@ describe("the account's chat opens with the sign-in (ADR-020)", () => {
   it("the chat ends with the account: signed out, the sign-in card replaces the chat view", async () => {
     vi.mocked(api.roomsState).mockResolvedValue(roomJoined);
     render(<App />);
-    await screen.findByRole("heading", { name: "Human chat" });
+    await screen.findByRole("heading", { name: "Only Humans Chat" });
     await swarmListenerArmed();
     pushSwarm(notJoined);
     await screen.findByRole("heading", { name: "Sign in" });
@@ -260,11 +260,11 @@ describe("the account's chat opens with the sign-in (ADR-020)", () => {
   it("Close hides the chat for the machine page; the rail's chat icon brings it back", async () => {
     vi.mocked(api.roomsState).mockResolvedValue(roomJoined);
     render(<App />);
-    await screen.findByRole("heading", { name: "Human chat" });
-    fireEvent.click(screen.getByRole("button", { name: "Close human chat" }));
+    await screen.findByRole("heading", { name: "Only Humans Chat" });
+    fireEvent.click(screen.getByRole("button", { name: "Close Only Humans Chat" }));
     expect(chatHeading()).toBeNull();
     expect(screen.getByRole("heading", { name: "Pick a machine" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Human chat" }));
+    fireEvent.click(screen.getByRole("button", { name: "Only Humans Chat" }));
     expect(chatHeading()).toBeTruthy();
   });
 
@@ -287,7 +287,7 @@ describe("the account's chat opens with the sign-in (ADR-020)", () => {
       },
     ]);
     render(<App />);
-    await screen.findByRole("heading", { name: "Human chat" });
+    await screen.findByRole("heading", { name: "Only Humans Chat" });
     // The rail row is the machine's name.
     fireEvent.click(await screen.findByRole("button", { name: "MOMS-PC" }));
     expect(chatHeading()).toBeNull();
@@ -297,8 +297,8 @@ describe("the account's chat opens with the sign-in (ADR-020)", () => {
   it("after the chat was closed, the next sign-in opens the app on the chat again", async () => {
     vi.mocked(api.roomsState).mockResolvedValue(roomJoined);
     render(<App />);
-    await screen.findByRole("heading", { name: "Human chat" });
-    fireEvent.click(screen.getByRole("button", { name: "Close human chat" }));
+    await screen.findByRole("heading", { name: "Only Humans Chat" });
+    fireEvent.click(screen.getByRole("button", { name: "Close Only Humans Chat" }));
     expect(chatHeading()).toBeNull();
     // Sign out (the state event), then sign in again: the app opens on the chat.
     await swarmListenerArmed();
@@ -312,7 +312,7 @@ describe("the account's chat opens with the sign-in (ADR-020)", () => {
   it("a chat node that could not start keeps the app open: the chat view says so — about this machine, not the server", async () => {
     vi.mocked(api.roomsState).mockResolvedValue(roomStarting);
     render(<App />);
-    await screen.findByRole("heading", { name: "Human chat" });
+    await screen.findByRole("heading", { name: "Only Humans Chat" });
     await roomListenerArmed();
     pushRoom(roomFailed);
     await screen.findByText(NODE_FAILED);
@@ -328,7 +328,7 @@ describe("the account's chat opens with the sign-in (ADR-020)", () => {
   it("a server without the chat hub keeps the app open: the chat view says so at once, and nothing offers another room", async () => {
     vi.mocked(api.roomsState).mockResolvedValue(roomUnavailable);
     render(<App />);
-    await screen.findByRole("heading", { name: "Human chat" });
+    await screen.findByRole("heading", { name: "Only Humans Chat" });
     expect(screen.getByText(SERVER_SENTENCE)).toBeTruthy();
     expect(screen.getByText(SERVER_HINT)).toBeTruthy();
     // Not the generic line of a chat that is merely not ready.
@@ -375,7 +375,7 @@ describe("the notice line (engine://info)", () => {
   const openApp = async () => {
     vi.mocked(api.roomsState).mockResolvedValue(roomJoined);
     render(<App />);
-    await screen.findByRole("heading", { name: "Human chat" });
+    await screen.findByRole("heading", { name: "Only Humans Chat" });
     await waitFor(() => expect(listeners.has("engine://info")).toBe(true));
   };
 

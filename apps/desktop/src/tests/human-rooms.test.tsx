@@ -160,7 +160,7 @@ describe("the rail's chat entry", () => {
     const { rerender } = render(
       <MachinesRail machines={[]} humanRoomActive={false} onOpenHumanRoom={onOpen} onPick={() => {}} />,
     );
-    const entry = screen.getByRole("button", { name: "Human chat" });
+    const entry = screen.getByRole("button", { name: "Only Humans Chat" });
     expect(entry.getAttribute("aria-pressed")).toBe("false");
     // No status word, no epoch, no member count: no text at all.
     expect(entry.textContent).toBe("");
@@ -172,7 +172,7 @@ describe("the rail's chat entry", () => {
     rerender(
       <MachinesRail machines={[]} humanRoomActive onOpenHumanRoom={onOpen} onPick={() => {}} />,
     );
-    expect(screen.getByRole("button", { name: "Human chat" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "Only Humans Chat" }).getAttribute("aria-pressed")).toBe("true");
   });
 });
 
@@ -180,7 +180,7 @@ describe("HumanRoomConversation", () => {
   it("the header is the title alone — no epoch, no stage word, no member count (the owner's design, 2026-12-19)", () => {
     const { rerender } = render(<HumanRoomConversation rooms={binding()} onClose={() => {}} />);
     const head = document.querySelector(".human-room-head") as HTMLElement;
-    expect(head.textContent).toBe("Human chatRotate keyClose");
+    expect(head.textContent).toBe("Only Humans ChatRotate keyClose");
     expect(screen.queryByText(/epoch/)).toBeNull();
     expect(screen.queryByText("hosting")).toBeNull();
     // The count read "3 members" for an account with one machine: it
@@ -191,7 +191,7 @@ describe("HumanRoomConversation", () => {
       <HumanRoomConversation rooms={binding({ state: { ...hosting, epoch: 2 } })} onClose={() => {}} />,
     );
     expect(document.querySelector(".human-room-head")?.textContent).toBe(
-      "Human chatRotate keyClose",
+      "Only Humans ChatRotate keyClose",
     );
   });
 
@@ -567,14 +567,14 @@ describe("MachinesRail human-chat entry (ADR-013 D4/P3)", () => {
   it("carries the chat icon when the handler is wired — no join verb (ADR-020)", () => {
     const onOpenHumanRoom = vi.fn();
     rail({ humanRoomActive: false, onOpenHumanRoom });
-    fireEvent.click(screen.getByRole("button", { name: "Human chat" }));
+    fireEvent.click(screen.getByRole("button", { name: "Only Humans Chat" }));
     expect(onOpenHumanRoom).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: /join/i })).toBeNull();
   });
 
   it("renders no chat entry without the handler (machine-list-only callers)", () => {
     rail();
-    expect(screen.queryByRole("button", { name: "Human chat" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Only Humans Chat" })).toBeNull();
   });
 });
 

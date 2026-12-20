@@ -1,8 +1,10 @@
 /** The divider between the human chat and the agent (the owner's request of
  *  2026-12-20): the maths of where it may go, the width this machine keeps,
- *  and the divider itself — a drag, the keys. jsdom lays nothing out, so the
- *  chat pane's width is given (544 px: what it has beside a 340 px agent at
- *  the window's default size), and pointer capture is a no-op there. */
+ *  and the divider itself — a drag, the keys. jsdom lays nothing out, so
+ *  each pane's width is given: written on the pane as `data-width` in the
+ *  harness below, which the measurement reads (a pane without it measures
+ *  as the chat: 544 px, what it has beside a 340 px agent at the window's
+ *  default size), and pointer capture is a no-op there. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useRef, type CSSProperties } from "react";
@@ -15,6 +17,7 @@ import {
   PaneDivider,
   agentWidthAfterMove,
   agentWidthMost,
+  paneRoom,
   readAgentWidth,
   writeAgentWidth,
 } from "../components/PaneDivider";
@@ -24,9 +27,9 @@ const CHAT_WIDTH = 544;
 /** What the two panes have together, less the chat's least width. */
 const MOST = 340 + CHAT_WIDTH - CHAT_WIDTH_MIN;
 
-/** The window's storage is this machine's own; jsdom here has none (no
- *  origin gives `window.localStorage` no value), so the tests give it an
- *  in-memory one — and one test takes it away again. */
+/** The window's storage is this machine's own; jsdom here has none (its
+ *  window has no `localStorage` in this setup), so the tests give it an
+ *  in-memory one — and some take it away or make it refuse. */
 function memoryStorage(): Storage {
   const map = new Map<string, string>();
   return {
@@ -53,7 +56,10 @@ beforeEach(() => {
   Element.prototype.setPointerCapture = () => {};
   Element.prototype.hasPointerCapture = () => false;
   Element.prototype.releasePointerCapture = () => {};
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({ width: CHAT_WIDTH } as DOMRect);
+  // What a pane is drawn at is on the pane (see the harness below).
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    return { width: this.dataset.width ? Number(this.dataset.width) : CHAT_WIDTH } as DOMRect;
+  });
 });
 
 afterEach(() => {
@@ -65,20 +71,33 @@ afterEach(() => {
 const store = () => window.localStorage as unknown as Storage;
 
 /** The two panes and the divider, as App places them: the grid carries the
- *  width, the divider reports to `onChange` and nothing changes it here. */
-function Stand({ width, onChange }: { width: number; onChange: (width: number) => void }) {
+ *  width, the divider reports to `onChange` and nothing changes it here.
+ *  `drawn` is what the window draws the agent pane at where that is not the
+ *  kept width (too narrow a window), `chatWidth` the chat's. */
+function Stand({
+  width,
+  drawn,
+  chatWidth = CHAT_WIDTH,
+  onChange,
+}: {
+  width: number;
+  drawn?: number;
+  chatWidth?: number;
+  onChange: (width: number) => void;
+}) {
   const gridRef = useRef<HTMLElement>(null);
   const chatRef = useRef<HTMLElement>(null);
+  const agentRef = useRef<HTMLElement>(null);
   return (
     <main className="workspace" ref={gridRef} style={{ "--agent-w": `${width}px` } as CSSProperties}>
-      <section className="center" ref={chatRef} />
-      <aside className="assistant" />
-      <PaneDivider width={width} onChange={onChange} gridRef={gridRef} chatRef={chatRef} />
+      <section className="center" ref={chatRef} data-width={chatWidth} />
+      <aside className="assistant" ref={agentRef} data-width={drawn ?? width} />
+      <PaneDivider width={width} onChange={onChange} gridRef={gridRef} chatRef={chatRef} agentRef={agentRef} />
     </main>
   );
 }
 
-const divider = () => screen.getByRole("separator", { name: "Resize chat and agent" }) as HTMLDivElement;
+const divider = () => screen.getByRole("separator", { name: "Resize chat and Arzak" }) as HTMLDivElement;
 /** The width as the grid carries it: 340px from the harness here — a drag
  *  overwrites it where the pointer has put the boundary. */
 const gridWidth = () => (document.querySelector(".workspace") as HTMLElement).style.getPropertyValue("--agent-w");
@@ -110,6 +129,26 @@ describe("the width this machine keeps", () => {
     expect(readAgentWidth()).toBe(AGENT_WIDTH_DEFAULT);
     expect(() => writeAgentWidth(400)).not.toThrow();
   });
+
+  it("a storage that cannot even be had (the window throws): the default, and keeping a width is no error", () => {
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      get: () => {
+        throw new DOMException("The operation is insecure.", "SecurityError");
+      },
+    });
+    expect(readAgentWidth()).toBe(AGENT_WIDTH_DEFAULT);
+    expect(() => writeAgentWidth(400)).not.toThrow();
+  });
+
+  it("a storage that refuses to be read or written: the same", () => {
+    const refuse = () => {
+      throw new DOMException("The quota was exceeded.", "QuotaExceededError");
+    };
+    giveStorage({ getItem: refuse, setItem: refuse } as unknown as Storage);
+    expect(readAgentWidth()).toBe(AGENT_WIDTH_DEFAULT);
+    expect(() => writeAgentWidth(400)).not.toThrow();
+  });
 });
 
 describe("where the boundary may go", () => {
@@ -130,6 +169,18 @@ describe("where the boundary may go", () => {
   it("and stops where either pane reaches its least width", () => {
     expect(agentWidthAfterMove(340, MOST, -400)).toBe(MOST);
     expect(agentWidthAfterMove(340, MOST, 400)).toBe(AGENT_WIDTH_MIN);
+  });
+
+  it("the room is read from what the two panes are drawn at; a pane nothing was measured of is at its kept width", () => {
+    // The kept 900 in a window that draws the agent at 564, the chat at its
+    // least: the drag starts at 564, and there is no room to grow.
+    expect(paneRoom(900, 564, CHAT_WIDTH_MIN)).toEqual({ shown: 564, most: 564 });
+    // Nothing measured: the kept width, and never less than the agent's least.
+    expect(paneRoom(340, 0, CHAT_WIDTH)).toEqual({ shown: 340, most: MOST });
+    expect(paneRoom(340, 0, 0)).toEqual({ shown: 340, most: AGENT_WIDTH_MIN });
+    // A fraction of a pixel is no place to start from.
+    expect(paneRoom(340, 339.6, CHAT_WIDTH).shown).toBe(340);
+    expect(paneRoom(340, 340.4, CHAT_WIDTH).shown).toBe(340);
   });
 });
 
@@ -260,5 +311,85 @@ describe("the divider", () => {
     fireEvent.keyDown(d, { key: "Enter" });
     expect(onChange).toHaveBeenCalledTimes(4);
     expect(dragging()).toBe(false);
+  });
+});
+
+describe("where the window is too narrow for the kept width", () => {
+  // The stylesheet draws the agent at what the window has room for, the chat
+  // at its least beside it; the kept width is more than that (found by the
+  // review after the release of 0.16.2: a drag used to start from the kept
+  // width, so the boundary lagged the pointer — or moved nothing at all).
+  const DRAWN = 564;
+  const Clamped = ({ onChange }: { onChange: (width: number) => void }) => (
+    <Stand width={900} drawn={DRAWN} chatWidth={CHAT_WIDTH_MIN} onChange={onChange} />
+  );
+
+  it("a drag starts where the boundary is on screen: the first pixel moves it", () => {
+    const onChange = vi.fn();
+    render(<Clamped onChange={onChange} />);
+    const d = divider();
+    expect(d.getAttribute("aria-valuenow")).toBe(String(DRAWN));
+    fireEvent.pointerDown(d, { button: 0, pointerId: 8, clientX: 600 });
+    fireEvent.pointerMove(d, { pointerId: 8, clientX: 608, buttons: 1 });
+    expect(gridWidth()).toBe("556px");
+    fireEvent.pointerMove(d, { pointerId: 8, clientX: 700, buttons: 1 });
+    expect(gridWidth()).toBe("464px");
+    fireEvent.pointerUp(d, { pointerId: 8, clientX: 700 });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith(DRAWN - 100);
+  });
+
+  it("the right arrow moves it a step from where it is on screen", () => {
+    const onChange = vi.fn();
+    render(<Clamped onChange={onChange} />);
+    fireEvent.keyDown(divider(), { key: "ArrowRight" });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith(DRAWN - DIVIDER_KEY_STEP);
+  });
+
+  it("a drag to the left has no room: the boundary stays where it is, and so does what is kept", () => {
+    const onChange = vi.fn();
+    render(<Clamped onChange={onChange} />);
+    const d = divider();
+    fireEvent.pointerDown(d, { button: 0, pointerId: 9, clientX: 600 });
+    fireEvent.pointerMove(d, { pointerId: 9, clientX: 500, buttons: 1 });
+    expect(gridWidth()).toBe(`${DRAWN}px`);
+    fireEvent.pointerUp(d, { pointerId: 9, clientX: 500 });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith(900);
+    expect(dragging()).toBe(false);
+  });
+
+  it("the left arrow and End, with no room, report nothing; Home goes to the agent's least", () => {
+    const onChange = vi.fn();
+    render(<Clamped onChange={onChange} />);
+    fireEvent.keyDown(divider(), { key: "ArrowLeft" });
+    fireEvent.keyDown(divider(), { key: "End" });
+    expect(onChange).not.toHaveBeenCalled();
+    fireEvent.keyDown(divider(), { key: "Home" });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith(AGENT_WIDTH_MIN);
+  });
+
+  it("assistive technology reads the width on screen and its range from the start", () => {
+    render(<Clamped onChange={() => {}} />);
+    expect(divider().getAttribute("aria-valuenow")).toBe(String(DRAWN));
+    expect(divider().getAttribute("aria-valuemax")).toBe(String(DRAWN));
+  });
+
+  it("and again when the window is resized", () => {
+    const noop = () => {};
+    const { rerender } = render(<Stand width={340} onChange={noop} />);
+    expect(divider().getAttribute("aria-valuemax")).toBe(String(MOST));
+    // The window narrows: the agent keeps its 340, the chat has 364.
+    rerender(<Stand width={340} chatWidth={364} onChange={noop} />);
+    fireEvent(window, new Event("resize"));
+    expect(divider().getAttribute("aria-valuenow")).toBe("340");
+    expect(divider().getAttribute("aria-valuemax")).toBe("384");
+    // Narrower still: the agent is drawn at 300.
+    rerender(<Stand width={340} drawn={300} chatWidth={CHAT_WIDTH_MIN} onChange={noop} />);
+    fireEvent(window, new Event("resize"));
+    expect(divider().getAttribute("aria-valuenow")).toBe("300");
+    expect(divider().getAttribute("aria-valuemax")).toBe("300");
   });
 });

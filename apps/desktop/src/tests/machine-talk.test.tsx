@@ -257,7 +257,7 @@ describe("a machine's page in the app (ADR-019 step 3)", () => {
     vi.mocked(api.roomsState).mockResolvedValue(roomState);
     vi.mocked(api.accountDirectoryMachines).mockResolvedValue(machines);
     render(<App />);
-    await screen.findByRole("heading", { name: "Human chat" });
+    await screen.findByRole("heading", { name: "Only Humans Chat" });
     fireEvent.click(await within(rail()).findByRole("button", { name: "LAPTOP" }));
     await screen.findByRole("heading", { name: "LAPTOP" });
   };
@@ -364,7 +364,7 @@ describe("a machine of this account that the list names no code for (ADR-019 ste
     vi.mocked(api.roomsState).mockResolvedValue(roomJoined);
     vi.mocked(api.accountDirectoryMachines).mockResolvedValue([self, bare]);
     render(<App />);
-    await screen.findByRole("heading", { name: "Human chat" });
+    await screen.findByRole("heading", { name: "Only Humans Chat" });
     fireEvent.click(await within(rail()).findByRole("button", { name: "STUDY-PC" }));
     await screen.findByRole("heading", { name: "STUDY-PC" });
   };

@@ -116,7 +116,7 @@ export function MachinesRail({
         <button
           type="button"
           className="ghost icon-btn rail-chat"
-          aria-label="Human chat"
+          aria-label="Only Humans Chat"
           aria-pressed={humanRoomActive ?? false}
           onClick={onOpenHumanRoom}
           title="The account's chat — the people signed in to this account talk here"
