@@ -597,7 +597,10 @@ revoke-all.
 
 All of it on the dev machine (Windows 11 build 26300, the owner's profile),
 2026-12-20, on the tree as it stands — after the final review's fixes and
-after the owner's same-day follow-up (the radio guard's route rule).
+after the owner's same-day follow-up (the radio guard's route rule) — and
+the Rust gates once more on the released tree (`d3f687d`, tag `v0.16.1`),
+which differs from the committed change (`2a68b2b`) only in the version
+number.
 
 ### Gates
 
@@ -607,8 +610,9 @@ after the owner's same-day follow-up (the radio guard's route rule).
 | Rust format | `cargo fmt --all --check` | clean |
 | Rust lint | `cargo clippy --release --workspace --all-targets -- -D warnings` | exit 0 |
 | Rust tests | `cargo test --release --workspace` | **527 passed, 0 failed**: app library 414 (37 live tests held back), input-windows 25, modelswarm-identity 21, onlyhumans-core 50, app integration 17 |
-| Tracker | `npx vitest run`, `tsc --noemit` in `apps/tracker` | 33 files / 379 tests, clean |
-| Build | `tauri build --no-bundle` | exit 0 — `remote-desktop-app.exe`, 26 507 264 bytes |
+| Tracker | `npx vitest run`, `tsc --noemit` in `apps/tracker` | 33 files passed (379 tests); 2 files (12 tests) skipped for want of a Postgres database; `tsc` exit 0 |
+| Build | `tauri build --no-bundle` | exit 0 — `remote-desktop-app.exe`, 26 507 264 bytes, file version 0.16.1 (the build in the owner's review window) |
+| Installer | `npm run build`, then `tauri build` (NSIS bundle) in `apps/desktop` | exit 0 — `Deeparzak_0.16.1_x64-setup.exe`, 7 033 243 bytes, SHA-256 `224589068df6a896cdcdbf158d0e43acda524b3f0147806bee74f8316ddfdd9f` |
 
 The gate runs before the last two failed honestly, and are why they are
 trusted: first six compile errors in newly written test code (a changed
@@ -667,8 +671,43 @@ loopback, still being checked), what a default route is, an interface that
 is merely up counting for nothing, and the address bytes read from where
 Windows puts them in its own address structure.
 
+### The release (0.16.1)
+
+- App, branch `feat/deepclaw`: `2a68b2b` is this change (41 files); `d3f687d`
+  is the version in `Cargo.toml`, `tauri.conf.json` and `Cargo.lock`, tagged
+  `v0.16.1`. Tracker, branch `feat/account-password-rule`: `287597b` is the
+  password rule, `8f97e99` the manifest; `main` is untouched at `10447b4`.
+  Neither branch was pushed when this was written — the owner has not said
+  to push.
+- Published: the installer as
+  `apps/tracker/public/download/Deeparzak-0.16.1-x64-setup.exe` (the
+  folder is gitignored; the 0.16.0 file was taken out of it) and
+  `latest.json` pointing at it; deployed by hand from `apps/tracker` as
+  production `tracker-50n1314y1-timedivision.vercel.app`, aliased to
+  `remote.deepflux.space`. The production before it,
+  `tracker-fpiic6ueo-timedivision.vercel.app`, is what a rollback goes back
+  to.
+- Checked from the site after the deploy, and again before this was
+  written: `/latest.json` says 0.16.1 with the size and hash above; the
+  installer answers 200 with 7 033 243 bytes whose SHA-256 is the
+  manifest's; `/download/Deeparzak-0.16.0-x64-setup.exe` is a 404; the
+  landing page names 0.16.1; sign-up with a password containing the user
+  name is refused with 400 "It must not contain your user name." (the one
+  probe sent to production — it is refused before anything is written, so
+  no account was made).
+
 ### Not verified
 
+- **The installer was never run, nor an update from an installed 0.16.0**:
+  on the dev machine the unpacked executable is what runs (the review
+  window), and the installed 0.16.0 in `%LOCALAPPDATA%\Deeparzak` was left
+  as it is. The first installs, and the first update through the app, are
+  the owner's on other machines.
+- **No continuous integration ran on this change**: GitHub Actions has
+  started no workflow for a push on this account since 2026-12-06. Nothing
+  in either repository explains it (Actions are enabled there, the
+  workflows are active), so every result above was produced by hand on the
+  dev machine.
 - **Nothing that changes the machine's state was run live**: no service
   started or stopped, Wi-Fi or Bluetooth switched or a network left, no
   brightness written, no display mode changed, no tint put on, no shutdown
