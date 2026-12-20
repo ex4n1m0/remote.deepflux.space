@@ -87,6 +87,21 @@ All on the dev machine, 2026-12-20.
 | One real agent turn | `live_the_model_call_is_answered_with_no_redirect_followed` on the released tree, against production: 69 tools offered, the model answered |
 | The release (0.16.2) | installer `Deeparzak_0.16.2_x64-setup.exe`, 7 032 415 bytes, SHA-256 `8f899b6b5a4ec1b77736196f7c1270bc3b0f5b273f01ba27a6df5fa3c6336c59`; tracker manifest `6a761c8`; production `tracker-31n14z398-timedivision.vercel.app`; checked from the site: the manifest says 0.16.2, the installer downloads with the manifest's size and hash, the 0.16.1 installer is a 404, the landing page names 0.16.2. Neither repository was pushed when this was written |
 | The in-app update, for real | the owner asked that it be checked. The 0.16.0 installed on the dev machine, started without elevation: 40 s after its start the banner offered 0.16.2 by itself; "Update now" — the download was verified within seconds ("Restart & update" offered); pressed — the app closed, the installer task had replaced the program by +25 s (file version 0.16.2), the launch task reopened the app at +100 s (the admin posture's Windows prompt was answered by the owner), both one-shot tasks were gone afterwards, and the confirmation marker was consumed. So the check is automatic and the two presses are the person's, as ADR-008 has it |
+| The release (0.16.3) | app `d23cd69`, tag `v0.16.3` (`d0be821` the fix and the names, `6051b9b` the version, `d23cd69` the address); installer `Deearzak_0.16.3_x64-setup.exe`, 7 034 355 bytes, SHA-256 `f1a37f819ef8846798fd2b1c216dbc8510598552ae1d80f222849cad6d53b1da`; tracker manifest `09d5d57`; production `tracker-96vabf7dc-timedivision.vercel.app`. Gates on the tagged tree: window typecheck, lint, 16 files / 214 tests; Rust fmt, clippy, 527 passed / 0 failed; one real agent turn with the 69 tools through the new address. Checked from the site: the manifest says 0.16.3, the installer downloads whole with the manifest's size and hash, the 0.16.2 installer is a 404, the landing page names 0.16.3. Neither repository was pushed when this was written |
+| The in-app update to 0.16.3 | not run by the agent: the owner was using the installed app on both machines at the time |
+
+**A dev-machine oddity, recorded because it cost an hour (2026-12-20, from
+about 16:28):** the built installer files became intermittently unreachable
+by their long names — listed by the folder, "not found" when opened, for
+PowerShell as for the shell, while their short names opened them; Defender's
+log stayed empty and the disk reported healthy. The cause was not found. The
+first deployment of 0.16.3 (`tracker-l9hubftac`) went out WITHOUT the
+installer because the upload could not read it, so for about ninety seconds
+the manifest named an installer that answered 404; a second deployment
+carried it. The copy into the site's folder was made through a short name
+and held against the build's hash, and what the site serves was checked by a
+whole download. Lesson: after a deploy, fetch the installer itself, not only
+the manifest.
 
 Not done by the agent, left to the owner's review: a drag and the menu click
 by a person in the real app; the light theme with an account signed in.
