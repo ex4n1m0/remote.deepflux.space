@@ -1,19 +1,21 @@
 /** Account-membership component, hook, and bridge tests (ADR-013 / ADR-019,
- * jsdom + testing-library): the Config → Advanced section (status line,
- * Sign out, dashboard link), the useSwarm hook (verb forwarding, the state
+ * jsdom + testing-library): the account block inside Settings (status line,
+ * Sign out), the useSwarm hook (verb forwarding, the state
  * push, the post-listen status re-fetch, the bridge-less fallback), and
  * the account commands as they cross the Tauri bridge. The sign-in card
  * itself, the App-level gate, and Sign out from the open app are covered
  * by account-gate.test.tsx. (The pairing-code join modal, its hook, and
- * the identity-reset UI went with ADR-019.) Components receive state via
- * props and report via callbacks; the ipc module is mocked. */
+ * the identity-reset UI went with ADR-019. 2026-12-20: the one-item
+ * Advanced category folded into Settings, and the dashboard button went
+ * with "Open website" — window.open opens nothing inside the app's
+ * WebView.) Components receive state via props and report via callbacks;
+ * the ipc module is mocked. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { SwarmSection } from "../components/ConfigDialog";
 import { useSwarm } from "../hooks/useSwarm";
-import { SWARM_DASHBOARD_URL } from "../state/swarm";
 import { api } from "../ipc";
 import type { Mock } from "vitest";
 import type { SwarmState } from "../types";
@@ -53,7 +55,7 @@ const joined: SwarmState = {
 
 afterEach(cleanup);
 
-describe("SwarmSection (Config → Advanced)", () => {
+describe("SwarmSection (the Account block inside Settings)", () => {
   it("joined: the status line names the account, Sign out fires, no join verb", () => {
     const onSignOut = vi.fn();
     render(<SwarmSection state={joined} onSignOut={onSignOut} />);
@@ -72,14 +74,6 @@ describe("SwarmSection (Config → Advanced)", () => {
     render(<SwarmSection state={{ ...joined, account: null }} onSignOut={() => {}} />);
     expect(screen.getByText(/Linked to an account as 9ZkdqFPe/i)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Sign out" })).toBeTruthy();
-  });
-
-  it("keeps the dashboard link (MenuBar precedent: default browser)", () => {
-    const open = vi.spyOn(window, "open").mockReturnValue(null);
-    render(<SwarmSection state={joined} onSignOut={() => {}} />);
-    fireEvent.click(screen.getByRole("button", { name: /Open the dashboard/i }));
-    expect(open).toHaveBeenCalledWith(SWARM_DASHBOARD_URL, "_blank", "noopener");
-    open.mockRestore();
   });
 
   it("not joined or not known yet: the status line only — nothing to sign out of", () => {

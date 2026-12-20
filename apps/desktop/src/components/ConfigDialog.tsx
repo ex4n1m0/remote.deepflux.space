@@ -1,18 +1,19 @@
 /** Config modal (0.8.0 GUI restructure): everything configurable, one
- * place, opened from the Config menu. Two sections (ADR-020): the settings
- * form (SettingsPanel) and the account section (ADR-013). The trusted
- * machines section went with the pairing list. Esc and the backdrop close
- * it. */
+ *  place, opened from the Config menu. ADR-020 kept two sections — the
+ *  settings form (SettingsPanel) and the account section (ADR-013); the
+ *  trusted machines section went with the pairing list. 2026-12-20, the
+ *  owner: the Advanced category held one item ("this is ridiculous") —
+ *  the account block now sits under Settings in this one dialog, and the
+ *  dashboard button went with "Open website" (both opened the browser via
+ *  window.open, which opens nothing inside the app's WebView). Esc and
+ *  the backdrop close it. */
 import { useEffect, useRef } from "react";
 import { SettingsPanel } from "./SettingsPanel";
-import { SWARM_DASHBOARD_URL, swarmStatusLine } from "../state/swarm";
+import { swarmStatusLine } from "../state/swarm";
 import type { Settings, SwarmState } from "../types";
-
-export type ConfigSection = "settings" | "swarm";
 
 export interface ConfigDialogProps {
   open: boolean;
-  section: ConfigSection;
   settings: Settings | null;
   onSaveSettings: (patch: Settings) => Promise<Settings | null>;
   version: string | null;
@@ -22,14 +23,8 @@ export interface ConfigDialogProps {
   onClose: () => void;
 }
 
-const SECTION_IDS: Array<{ id: ConfigSection; label: string }> = [
-  { id: "settings", label: "Settings" },
-  { id: "swarm", label: "Advanced" },
-];
-
 export function ConfigDialog({
   open,
-  section,
   settings,
   onSaveSettings,
   version,
@@ -51,14 +46,10 @@ export function ConfigDialog({
 
   useEffect(() => {
     if (open) {
-      // Land on the section the menu item named (headings carry ids), and
-      // put focus inside the dialog (keyboard users start at Close).
+      // Put focus inside the dialog (keyboard users start at Close).
       closeRef.current?.focus();
-      dialogRef.current
-        ?.querySelector(`#${sectionAnchor(section)}`)
-        ?.scrollIntoView({ block: "start" });
     }
-  }, [open, section]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -84,24 +75,8 @@ export function ConfigDialog({
             Close
           </button>
         </header>
-        <nav className="config-nav" aria-label="Sections">
-          {SECTION_IDS.map((entry) => (
-            <button
-              key={entry.id}
-              type="button"
-              className={entry.id === section ? "config-nav-active" : "ghost small"}
-              onClick={() =>
-                dialogRef.current
-                  ?.querySelector(`#${sectionAnchor(entry.id)}`)
-                  ?.scrollIntoView({ block: "start", behavior: "smooth" })
-              }
-            >
-              {entry.label}
-            </button>
-          ))}
-        </nav>
         <div className="config-body">
-          <section id={sectionAnchor("settings")}>
+          <section>
             {/* Opened from the menu = explicit intent; no double
              * disclosure inside the modal. */}
             <SettingsPanel
@@ -111,7 +86,7 @@ export function ConfigDialog({
               initiallyOpen
             />
           </section>
-          <section id={sectionAnchor("swarm")}>
+          <section>
             <SwarmSection state={swarm} onSignOut={onSignOut} />
           </section>
         </div>
@@ -120,14 +95,11 @@ export function ConfigDialog({
   );
 }
 
-function sectionAnchor(section: ConfigSection): string {
-  return `config-section-${section}`;
-}
-
-/** Account membership (ADR-013 / ADR-019): the status line, the sign-out
- * verb, and the dashboard link. Sign out ends the account on this computer
- * (the window returns to the sign-in card) and asks the tracker to revoke
- * the binding; if that request is lost, the dashboard's revoke is the
+/** Account membership (ADR-013 / ADR-019): the status line and the
+ * sign-out verb, in Settings since 2026-12-20 (the one-item Advanced
+ * category folded in). Sign out ends the account on this computer (the
+ * window returns to the sign-in card) and asks the tracker to revoke the
+ * binding; if that request is lost, the website's own account page is the
  * fallback. The pairing-code join and the identity reset are no longer
  * offered here: joining is the sign-in card's job. */
 export function SwarmSection({
@@ -140,34 +112,18 @@ export function SwarmSection({
   const joined = state?.status === "joined" ? state : null;
   return (
     <div className="settings-section">
-      <h3>Advanced</h3>
+      <h3>Account</h3>
       <p className="muted">{swarmStatusLine(state)}</p>
-      <div className="row">
-        {joined ? (
-          <button
-            type="button"
-            className="danger"
-            onClick={onSignOut}
-            title="Signs this computer out of the account and forgets the machines paired through it"
-          >
-            Sign out
-          </button>
-        ) : null}
+      {joined ? (
         <button
           type="button"
-          className="ghost"
-          onClick={() => void openDashboard()}
-          title="Open the website's account page in your browser"
+          className="danger"
+          onClick={onSignOut}
+          title="Signs this computer out of the account and forgets the machines paired through it"
         >
-          Open the dashboard
+          Sign out
         </button>
-      </div>
+      ) : null}
     </div>
   );
-}
-
-async function openDashboard(): Promise<void> {
-  // MenuBar precedent: no opener plugin — the site opens in the default
-  // browser via target=_blank.
-  window.open(SWARM_DASHBOARD_URL, "_blank", "noopener");
 }

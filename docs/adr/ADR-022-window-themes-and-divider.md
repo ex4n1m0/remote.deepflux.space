@@ -174,6 +174,20 @@ keeps its own names (`AssistantPanel`, `human_chat`). **The app keeps its
 name, Deeparzak** — the owner weighed "Arzak" for the app and ruled it stays,
 to match the other apps; only the agent is Arzak.
 
+**The owner's three findings, the same evening (released as 0.16.4):**
+Help → "Open website" is gone — `window.open` opens nothing inside the
+app's WebView, so the item was dead in the real window (the owner met it);
+the one-item Advanced category is gone too ("this is ridiculous") — its
+account block (the status line and Sign out) sits under Settings in the
+one Configuration dialog, and the Config menu carries Settings… and the
+two looks alone; and Only Humans Chat gained a **Clear** button that
+empties the lines this window shows — the view only: the room, its key
+and each machine's own history are untouched, and new lines still arrive
+(it is disabled with nothing shown). The dashboard button went with
+"Open website": it opened the browser through the same dead
+`window.open`; the website's account page is one address away in any
+browser.
+
 **The app talks to the site at its own address (0.16.3).** Right after the
 release of 0.16.2 the owner's agent on a second machine could not reach the
 model: every call went to `https://modelswarm.deepflux.space` — the same

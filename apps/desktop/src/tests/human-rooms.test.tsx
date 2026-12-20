@@ -122,6 +122,7 @@ const binding = (over: Partial<HumanRoomsBinding> = {}): HumanRoomsBinding => ({
   logs: [],
   send: vi.fn(async () => {}),
   rotate: vi.fn(),
+  clearMessages: vi.fn(),
   ...over,
 });
 
@@ -180,7 +181,7 @@ describe("HumanRoomConversation", () => {
   it("the header is the title alone — no epoch, no stage word, no member count (the owner's design, 2026-12-19)", () => {
     const { rerender } = render(<HumanRoomConversation rooms={binding()} onClose={() => {}} />);
     const head = document.querySelector(".human-room-head") as HTMLElement;
-    expect(head.textContent).toBe("Only Humans ChatRotate keyClose");
+    expect(head.textContent).toBe("Only Humans ChatRotate keyClearClose");
     expect(screen.queryByText(/epoch/)).toBeNull();
     expect(screen.queryByText("hosting")).toBeNull();
     // The count read "3 members" for an account with one machine: it
@@ -191,7 +192,7 @@ describe("HumanRoomConversation", () => {
       <HumanRoomConversation rooms={binding({ state: { ...hosting, epoch: 2 } })} onClose={() => {}} />,
     );
     expect(document.querySelector(".human-room-head")?.textContent).toBe(
-      "Only Humans ChatRotate keyClose",
+      "Only Humans ChatRotate keyClearClose",
     );
   });
 
@@ -232,11 +233,25 @@ describe("HumanRoomConversation", () => {
     expect(screen.queryByRole("button", { name: /Rotate key/i })).toBeNull();
   });
 
+  it("Clear empties the lines this window shows — disabled with nothing to clear (2026-12-20, the owner)", () => {
+    const clear = vi.fn();
+    const lines = [message(), message({ mine: true, sender: hosting.my_peer ?? "", body: "hi back" })];
+    const { rerender } = render(
+      <HumanRoomConversation rooms={binding({ messages: lines, clearMessages: clear })} onClose={() => {}} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(clear).toHaveBeenCalledTimes(1);
+    // Nothing shown: nothing to press.
+    rerender(<HumanRoomConversation rooms={binding({ clearMessages: clear })} onClose={() => {}} />);
+    expect((screen.getByRole("button", { name: "Clear" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("the chat is the account's own: the header offers no room word and no leave (ADR-020)", () => {
     render(<HumanRoomConversation rooms={binding()} onClose={() => {}} />);
     const head = document.querySelector(".human-room-head") as HTMLElement;
     expect(within(head).getAllByRole("button").map((button) => button.textContent)).toEqual([
       "Rotate key",
+      "Clear",
       "Close",
     ]);
     expect(screen.queryByText(/room word/i)).toBeNull();

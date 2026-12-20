@@ -143,8 +143,11 @@ export function HumanRoomConversation({
         <div className="human-room-title">
           <h2>Only Humans Chat</h2>
         </div>
-        {/* The header's verbs: the host's key rotation, and Close (the
-            chat ends with the account — ADR-020: nothing to leave). */}
+        {/* The header's verbs: the host's key rotation, Clear for the
+            lines this window shows (2026-12-20, the owner — the view only;
+            the room and its history on each machine are untouched), and
+            Close (the chat ends with the account — ADR-020: nothing to
+            leave). */}
         <div className="row">
           {state?.we_are_host ? (
             <button
@@ -157,6 +160,15 @@ export function HumanRoomConversation({
               Rotate key
             </button>
           ) : null}
+          <button
+            type="button"
+            className="ghost small"
+            onClick={rooms.clearMessages}
+            disabled={rooms.messages.length === 0}
+            title="Clear the messages shown in this window — new ones still arrive"
+          >
+            Clear
+          </button>
           <button type="button" className="ghost small" onClick={onClose} aria-label="Close Only Humans Chat">
             Close
           </button>

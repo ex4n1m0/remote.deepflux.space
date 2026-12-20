@@ -73,7 +73,7 @@ describe("MenuBar (File / Config / Help)", () => {
     expect(quit).toHaveBeenCalled();
   });
 
-  it("offers no Diagnostics and no Trusted machines: both went with the engine (ADR-020)", () => {
+  it("offers no Diagnostics, no Trusted machines, no Open website, no Advanced (ADR-020; 2026-12-20: the last two went)", () => {
     // Each item's label (the first span — the second, when there is one,
     // is the right-aligned hint).
     const labels = (menu: HTMLElement) =>
@@ -83,12 +83,17 @@ describe("MenuBar (File / Config / Help)", () => {
     expect(labels(screen.getByRole("menu"))).toEqual([
       "About Deeparzak",
       "Check for updates…",
-      "Open website",
     ]);
+    // window.open opens nothing inside the app's WebView: the item was
+    // dead in the real window — gone.
+    expect(screen.queryByRole("menuitem", { name: /Open website/ })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: /Diagnostics/ })).toBeNull();
     fireEvent.keyDown(window, { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: "Config" }));
-    expect(labels(screen.getByRole("menu"))).toEqual(["Settings…", "Advanced…"]);
+    // One entry point to configuration: the one-item Advanced category
+    // folded into Settings.
+    expect(labels(screen.getByRole("menu"))).toEqual(["Settings…"]);
+    expect(screen.queryByRole("menuitem", { name: /Advanced/ })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: /Trusted machines/ })).toBeNull();
   });
 });

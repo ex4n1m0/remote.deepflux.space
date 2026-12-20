@@ -471,8 +471,6 @@ describe("App behind the gate", () => {
   });
 
   it("Sign out from the open app calls account_logout; the card returns, and the Config dialog stays closed", async () => {
-    // jsdom has no layout: the Config dialog scrolls to its section on open.
-    Element.prototype.scrollIntoView = vi.fn();
     vi.mocked(api.swarmStatus).mockResolvedValue(joined);
     // ADR-020: the account's room, as the Rust side reports it once signed in.
     inRoom();
@@ -480,7 +478,8 @@ describe("App behind the gate", () => {
     await waitFor(() => expect(rail()).toBeTruthy());
     await listenerArmed();
     fireEvent.click(screen.getByRole("button", { name: "Config" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Advanced…" }));
+    // 2026-12-20: one Settings dialog — the account block sits in it.
+    fireEvent.click(screen.getByRole("menuitem", { name: "Settings…" }));
     expect(screen.getByText("Signed in as someone")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
     expect(api.accountLogout).toHaveBeenCalledTimes(1);
@@ -493,6 +492,5 @@ describe("App behind the gate", () => {
     await waitFor(() => expect(rail()).toBeTruthy());
     expect(screen.queryByRole("dialog", { name: "Configuration" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
-    Reflect.deleteProperty(Element.prototype, "scrollIntoView");
   });
 });

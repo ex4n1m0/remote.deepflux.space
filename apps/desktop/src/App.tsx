@@ -21,7 +21,7 @@ import { useHumanRooms } from "./hooks/useHumanRooms";
 import { MachinesRail, machinesFromAccount, type MachineRow } from "./components/MachinesRail";
 import { HumanRoomConversation } from "./components/HumanRoomConversation";
 import { MenuBar } from "./components/MenuBar";
-import { ConfigDialog, type ConfigSection } from "./components/ConfigDialog";
+import { ConfigDialog } from "./components/ConfigDialog";
 import { AccountGate } from "./components/AccountGate";
 import { AssistantPanel } from "./components/AssistantPanel";
 import { AgentChat } from "./components/AgentChat";
@@ -61,8 +61,9 @@ export default function App() {
   // sign-in, so nothing here joins.
   const [humanRoomOpen, setHumanRoomOpen] = useState(true);
   // 0.8.0 GUI restructure: configuration lives in the Config modal behind
-  // the top menu bar; About is its own small modal.
-  const [configSection, setConfigSection] = useState<ConfigSection | null>(null);
+  // the top menu bar; About is its own small modal. 2026-12-20: one dialog,
+  // no sections — the one-item Advanced category folded into Settings.
+  const [configOpen, setConfigOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   // The machine that is picked, by its key — what addresses it everywhere
   // in the app (ADR-019 step 4).
@@ -180,7 +181,7 @@ export default function App() {
   // the chat again, and without the last account's notice line.
   useEffect(() => {
     if (appOpen) return;
-    setConfigSection(null);
+    setConfigOpen(false);
     setAboutOpen(false);
     setHumanRoomOpen(true);
     clearInfo();
@@ -206,7 +207,7 @@ export default function App() {
       <header className="app-head">
         <MenuBar
           version={appVersion}
-          onOpenConfig={(section) => setConfigSection(section)}
+          onOpenConfig={() => setConfigOpen(true)}
           onAbout={() => setAboutOpen(true)}
           onCheckForUpdates={() => update.check()}
           onQuit={() => void api.quitApp()}
@@ -335,16 +336,15 @@ export default function App() {
         />
       </main>
 
-      {configSection ? (
+      {configOpen ? (
         <ConfigDialog
           open
-          section={configSection}
           settings={app.settings}
           onSaveSettings={app.saveSettings}
           version={appVersion}
           swarm={swarm.state}
           onSignOut={swarm.signOut}
-          onClose={() => setConfigSection(null)}
+          onClose={() => setConfigOpen(false)}
         />
       ) : null}
 

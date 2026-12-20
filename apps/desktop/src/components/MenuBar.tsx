@@ -4,10 +4,12 @@
  *  OS menu) so it matches the shell's styling; no extra Tauri permissions.
  *  Click-outside and Esc close; items are real buttons. The Config menu
  *  also carries the two looks of the window (2026-12-20): the dark theme
- *  and the light one, the current one checked. */
+ *  and the light one, the current one checked. The same day: "Open website"
+ *  went (window.open opens nothing inside the app's WebView — the owner
+ *  met it dead), and with the one-item Advanced category folded into
+ *  Settings the Config menu carries Settings… and the two looks alone. */
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "./Icon";
-import type { ConfigSection } from "./ConfigDialog";
 import type { Theme } from "../theme";
 
 export type MenuId = "file" | "config" | "help";
@@ -33,7 +35,7 @@ export type MenuEntry = MenuItemDef | MenuSeparatorDef;
 
 export interface MenuBarProps {
   version: string | null;
-  onOpenConfig: (section: ConfigSection) => void;
+  onOpenConfig: () => void;
   onAbout: () => void;
   /** ADR-008: force an update check now (Help menu). */
   onCheckForUpdates: () => void;
@@ -42,8 +44,6 @@ export interface MenuBarProps {
   theme: Theme;
   onSetTheme: (theme: Theme) => void;
 }
-
-const WEBSITE_URL = "https://remote.deepflux.space";
 
 export function MenuBar({
   version,
@@ -125,8 +125,8 @@ export function MenuBar({
       {menu("file", "File", [{ id: "quit", label: "Quit Deeparzak", onPick: onQuit }])}
       {menu("config", "Config", [
         // ADR-020: the pairing list is gone — with it "Trusted machines…".
-        { id: "settings", label: "Settings…", onPick: () => onOpenConfig("settings") },
-        { id: "swarm", label: "Advanced…", onPick: () => onOpenConfig("swarm") },
+        // 2026-12-20: the one-item Advanced category folded into Settings.
+        { id: "settings", label: "Settings…", onPick: onOpenConfig },
         { id: "theme-sep", separator: true },
         // The two looks: the current one is the checked one.
         {
@@ -144,6 +144,8 @@ export function MenuBar({
       ])}
       {menu("help", "Help", [
         // ADR-020: the remote-control engine is gone — with it Diagnostics.
+        // 2026-12-20: "Open website" is gone too — window.open opens
+        // nothing inside the app's WebView, so the item never worked.
         {
           id: "about",
           label: "About Deeparzak",
@@ -155,14 +157,7 @@ export function MenuBar({
           label: "Check for updates…",
           onPick: onCheckForUpdates,
         },
-        { id: "site", label: "Open website", onPick: () => void openSite() },
       ])}
     </div>
   );
-}
-
-async function openSite(): Promise<void> {
-  // No opener plugin (capabilities stay core-only): the site opens in the
-  // default browser via target=_blank.
-  window.open(WEBSITE_URL, "_blank", "noopener");
 }

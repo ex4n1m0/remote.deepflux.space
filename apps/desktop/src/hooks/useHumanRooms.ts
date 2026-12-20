@@ -31,6 +31,10 @@ export interface HumanRoomsBinding {
   send: (text: string) => Promise<void>;
   /** Rotate the room key (host only — the node refuses for guests). */
   rotate: () => void;
+  /** Empty the pane's displayed lines (2026-12-20, the owner): the view
+   *  only — the room itself, its key and its history on each machine are
+   *  untouched, and new lines still arrive. */
+  clearMessages: () => void;
 }
 
 export function useHumanRooms(): HumanRoomsBinding {
@@ -133,5 +137,6 @@ export function useHumanRooms(): HumanRoomsBinding {
     logs,
     send,
     rotate: () => run(api.roomsRotate),
+    clearMessages: () => setMessages([]),
   };
 }

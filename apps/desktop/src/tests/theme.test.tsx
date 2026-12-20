@@ -160,9 +160,10 @@ describe("the Config menu's two themes", () => {
     expect(hasCheck(dark)).toBe(true);
     expect(hasCheck(light)).toBe(false);
     expect(menu.getByRole("separator")).toBeTruthy();
-    // The rest of the menu is as it was.
+    // The rest of the menu is as it was, minus the folded-away Advanced
+    // (2026-12-20): one entry to configuration.
     expect(menu.getByRole("menuitem", { name: "Settings…" })).toBeTruthy();
-    expect(menu.getByRole("menuitem", { name: "Advanced…" })).toBeTruthy();
+    expect(menu.queryByRole("menuitem", { name: "Advanced…" })).toBeNull();
   });
 
   it("with the light theme showing, the check is on the other one", () => {
