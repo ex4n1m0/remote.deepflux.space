@@ -4467,25 +4467,37 @@ mod tests {
     }
 
     /// live: one real model request through the account's server, with the
-    /// session this machine has stored. It is the path a security review
-    /// changed (2026-12-20: no redirect is followed, so the session's bearer
-    /// is never passed on to another host) — and only the real server can
-    /// say that it still answers. Costs the owner's key a few tokens; with no
+    /// session this machine has stored, carrying everything a real turn
+    /// carries — the whole advertised tool list, never an empty one (the
+    /// server refused 0.16.1's 69 tools while this test sent none,
+    /// 2026-12-20). It is the path a security review changed (2026-12-20: no
+    /// redirect is followed, so the session's bearer is never passed on to
+    /// another host) — and only the real server can say that it still
+    /// answers. Costs the owner's key a few hundred tokens at most; with no
     /// stored session it says so and checks nothing.
     #[test]
     #[ignore = "live: the stored account session, and the owner's model key"]
     fn live_the_model_call_is_answered_with_no_redirect_followed() {
+        let tools = crate::agent::tools::tool_specs();
+        eprintln!("tools offered: {}", tools.len());
+        // 256, not a handful: a model that reasons before it answers spends
+        // a tiny output bound on the reasoning and returns an empty text.
         let body = serde_json::to_string(&json!({
             "messages": [{"role": "user", "content": "Reply with the single word: ok"}],
-            "tools": [],
-            "max_tokens": 16,
+            "tools": tools,
+            "max_tokens": 256,
         }))
         .unwrap();
         match agent_completions(&body) {
             Ok(reply) => {
-                let content = &reply["choices"][0]["message"]["content"];
-                eprintln!("the model answered: {content}");
-                assert!(content.is_string(), "{reply}");
+                // Tools are on offer, so a tool call is an answer too: what
+                // is proved is that the server took the turn and the model
+                // replied — not which of the two it chose.
+                let message = &reply["choices"][0]["message"];
+                eprintln!("the model answered: {}", message["content"]);
+                let text = message["content"].as_str().unwrap_or("");
+                let answered = !text.trim().is_empty() || message["tool_calls"].is_array();
+                assert!(answered, "{reply}");
             }
             // No account signed in on this machine: nothing to check, and
             // nothing that failed.

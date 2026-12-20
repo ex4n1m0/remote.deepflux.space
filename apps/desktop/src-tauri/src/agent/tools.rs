@@ -135,6 +135,13 @@ pub fn is_outside(name: &str, output: &ToolOutput) -> bool {
     output.untrusted || (UNTRUSTED_RESULT_TOOLS.contains(&name) && output.image_b64.is_none())
 }
 
+/// The most tool definitions the account's server takes in one model call
+/// (`AGENT_MAX_TOOLS` in the tracker's `lib/constants.ts`). Over it the
+/// server refuses the WHOLE turn before the model is asked — what happened
+/// to 0.16.1's 69 against a cap of 64 (2026-12-20) — so the list is held to
+/// the server's number here, where a tool too many fails a test.
+pub const ACCOUNT_SERVER_TOOLS_MAX: usize = 128;
+
 /// OpenAI-style function descriptors handed to the model each turn.
 pub fn tool_specs() -> Vec<Value> {
     fn f(name: &str, desc: &str, params: Value) -> Value {
@@ -6106,6 +6113,12 @@ mod tests {
     fn tool_specs_are_well_formed() {
         let specs = tool_specs();
         assert!(specs.len() >= 18);
+        assert!(
+            specs.len() <= ACCOUNT_SERVER_TOOLS_MAX,
+            "{} tools: the account server takes at most {ACCOUNT_SERVER_TOOLS_MAX} \
+             and refuses the whole turn over it",
+            specs.len()
+        );
         for spec in &specs {
             assert!(spec["function"]["name"].is_string());
             assert!(spec["function"]["description"].is_string());

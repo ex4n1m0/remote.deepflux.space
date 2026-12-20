@@ -649,7 +649,8 @@ listed, the clipboard read on a private window station, presence, volume,
 brightness and display modes read, machine status, 290 services in 68 ms,
 Wi-Fi status and networks in range, Bluetooth status three times in about
 23 ms, the Start-menu's apps folder opened, and the model call answered
-with no redirect followed.
+with no redirect followed (with an empty tool list at the time — the gap
+the next section records).
 
 ### What the tests of this last round pin
 
@@ -676,17 +677,18 @@ Windows puts them in its own address structure.
 - App, branch `feat/deepclaw`: `2a68b2b` is this change (41 files); `d3f687d`
   is the version in `Cargo.toml`, `tauri.conf.json` and `Cargo.lock`, tagged
   `v0.16.1`. Tracker, branch `feat/account-password-rule`: `287597b` is the
-  password rule, `8f97e99` the manifest; `main` is untouched at `10447b4`.
-  Neither branch was pushed when this was written — the owner has not said
-  to push.
+  password rule, `8f97e99` the manifest, `8740f5a` the server fix below;
+  `main` is untouched at `10447b4`. Neither branch was pushed when this was
+  written — the owner has not said to push.
 - Published: the installer as
   `apps/tracker/public/download/Deeparzak-0.16.1-x64-setup.exe` (the
   folder is gitignored; the 0.16.0 file was taken out of it) and
   `latest.json` pointing at it; deployed by hand from `apps/tracker` as
   production `tracker-50n1314y1-timedivision.vercel.app`, aliased to
-  `remote.deepflux.space`. The production before it,
-  `tracker-fpiic6ueo-timedivision.vercel.app`, is what a rollback goes back
-  to.
+  `remote.deepflux.space` — and the same hour again with the fix below, as
+  `tracker-hwxdpqspq-timedivision.vercel.app`, the production now (its
+  first deploy, `tracker-f87fkqv77`, differs only in how one import is
+  spelled).
 - Checked from the site after the deploy, and again before this was
   written: `/latest.json` says 0.16.1 with the size and hash above; the
   installer answers 200 with 7 033 243 bytes whose SHA-256 is the
@@ -695,6 +697,37 @@ Windows puts them in its own address structure.
   name is refused with 400 "It must not contain your user name." (the one
   probe sent to production — it is refused before anything is written, so
   no account was made).
+
+### Found after the release: the server's tool cap (2026-12-20)
+
+The first real turn on the released build — the owner's, in the review
+window — was refused: "the account server refused the model call (HTTP 400)
+— … body failed schema validation (1 issue(s))". The account server's
+completions schema took at most 64 tool definitions; 0.16.1 advertises 69
+(46 before this change). So every turn of the release as first published was
+refused before the model was asked: the agent could not answer at all.
+
+The verification above could not see it. The gates are unit tests with no
+server behind them; the one live model test sent an empty tool list; and
+the last real turn in the review window was made before the last tools were
+added. Nothing tied the app's tool count to the server's bound.
+
+- **Fixed on the server** (tracker `8740f5a`): the bound is now
+  `AGENT_MAX_TOOLS = 128` in `lib/constants.ts`, and a test pins both sides
+  of it (128 accepted and forwarded, 129 refused with `invalid_body`, the
+  upstream never called). Tracker gates after it: 380 tests passed, `tsc`
+  clean. Deployed as production `tracker-hwxdpqspq-timedivision.vercel.app`.
+  The production before the fix, `tracker-50n1314y1`, still has the old cap
+  — a rollback to it brings the refusal back.
+- **Fixed on the app side, in tests only** — no new release: 0.16.1's
+  shipped code is unchanged. `ACCOUNT_SERVER_TOOLS_MAX` holds the list to
+  the server's number, so a tool too many fails `tool_specs_are_well_formed`;
+  and the live model test now offers the whole advertised list instead of
+  an empty one. The Rust gates on that tree: format clean, clippy clean,
+  527 passed, 0 failed.
+- **Checked after the fix:** that live test, on this tree, against
+  production, after each of the two deploys — 69 tools offered, the model
+  answered (about 3 s).
 
 ### Not verified
 
