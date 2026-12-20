@@ -1,16 +1,17 @@
-/** Agent chat box: YOUR line to the peer machine's assistant, and its
- * replies — in its own box, separate from the human chat. It is on a
- * machine's page whenever this machine's room chat is up: the message
- * then travels as a direct message between the two chat nodes (ADR-019
- * step 3; ADR-020: there is no screen session any more). A message that
- * could not be sent says so under the box, and the text comes back.
- * Give the assistant instructions; it executes them ON that machine and
+/** Agent chat box: YOUR line to the peer machine's agent, and its replies —
+ * in its own box, separate from the human chat. (The code's name for it is
+ * the assistant; in the window it is the agent, by the owner's word of
+ * 2026-12-19.) It is on a machine's page whenever this machine's room chat
+ * is up: the message then travels as a direct message between the two chat
+ * nodes (ADR-019 step 3; ADR-020: there is no screen session any more). A
+ * message that could not be sent says so under the box, and the text comes
+ * back. Give the agent instructions; it executes them ON that machine and
  * answers here.
  *
- * ADR-019 step 4: the box also shows what the OTHER side's assistant asked
- * THIS machine's assistant, and its answer — said to be the assistants',
- * never as a person's message. While this machine waits for their
- * assistant's answer to its own ask, the box says so. */
+ * ADR-019 step 4: the box also shows what the OTHER side's agent asked
+ * THIS machine's agent, and its answer — said to be the agents', never as
+ * a person's message. While this machine waits for their agent's answer to
+ * its own ask, the box says so. */
 import { useEffect, useRef, useState } from "react";
 import type { ChatBinding } from "../hooks/useChat";
 import type { ChatLine } from "../ipc";
@@ -33,15 +34,15 @@ const AGENT_SENDERS = new Set([
 export function agentLineWho(sender: string): string {
   switch (sender) {
     case "to-agent":
-      return "you → their assistant";
+      return "you → their agent";
     case "peer-agent-ask":
-      return "their assistant → your assistant";
+      return "their agent → your agent";
     case "agent-answer":
-      return "your assistant → theirs";
+      return "your agent → theirs";
     case "agent-unsent":
       return "not sent";
     default:
-      return "their assistant";
+      return "their agent";
   }
 }
 
@@ -96,17 +97,17 @@ export function AgentChat({
   };
 
   return (
-    <div className="conversation agent-box" aria-label="Assistant on the remote machine">
+    <div className="conversation agent-box" aria-label="Agent on the remote machine">
       <header className="agent-box-head">
         <span className="agent-box-title" title={`Runs on ${name ?? "that machine"} — it executes there and answers here`}>
           <Icon name="bot" />
-          {name ? `${name}'s assistant` : "Their assistant"}
+          {name ? `${name}'s agent` : "Their agent"}
         </span>
       </header>
       <div className="conversation-log" ref={logRef}>
         {lines.length === 0 ? (
           <p className="muted">
-            Tell {name ? `${name}'s assistant` : "the assistant"} what to do.
+            Tell {name ? `${name}'s agent` : "the agent"} what to do.
           </p>
         ) : (
           lines.map((line) => (
@@ -125,7 +126,7 @@ export function AgentChat({
       <div className="conversation-compose">
         <input
           value={draft}
-          placeholder={name ? `tell ${name}'s assistant what to do…` : "tell the assistant what to do…"}
+          placeholder={name ? `tell ${name}'s agent what to do…` : "tell the agent what to do…"}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey) {
@@ -133,7 +134,7 @@ export function AgentChat({
               void submit();
             }
           }}
-          aria-label="Instruction for their assistant"
+          aria-label="Instruction for their agent"
         />
         <button
           type="button"

@@ -97,6 +97,15 @@ fn allow_tracker_url(url: &str, debug_build: bool) -> bool {
     if scheme.eq_ignore_ascii_case("https") {
         return true;
     }
+    // Read as the HTTP client reads it, for the loopback question: to that
+    // parser a backslash ends the address (as a slash does), and `@` splits
+    // off user information — so `http://attacker.example\@127.0.0.1` GOES to
+    // attacker.example, while a read to the next slash took "127.0.0.1" for
+    // the loopback (a final security review finding, 2026-12-20). Neither
+    // character is in a plain-http address this app will use.
+    if rest.contains(['\\', '@']) {
+        return false;
+    }
     scheme.eq_ignore_ascii_case("http") && is_loopback_host(authority_host(rest))
 }
 
@@ -118,7 +127,16 @@ fn authority_host(authority_and_path: &str) -> &str {
 
 fn is_loopback_host(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
-    host == "localhost" || host == "::1" || host.starts_with("127.")
+    // A loopback ADDRESS, read as one (a security review finding,
+    // 2026-12-20: `127.` followed by anything used to pass, and
+    // `http://127.attacker.example` is a name, not the loopback network).
+    host == "localhost"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|address| address.is_loopback())
+        || host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 fn now_ms() -> u64 {
@@ -905,7 +923,8 @@ fn login_outcome(status: u16, body: &str) -> LoginOutcome {
                 .to_owned(),
         ),
         (_, Some(code)) => LoginOutcome::Denied(format!(
-            "The account server refused the sign-in ({code})."
+            "The account server refused the sign-in ({}).",
+            shown_code(code)
         )),
         (_, None) => LoginOutcome::Denied(format!(
             "The account server answered HTTP {status} to the sign-in."
@@ -963,28 +982,81 @@ enum SignupOutcome {
     /// 429.
     Busy,
     Offline(String),
-    /// Anything else (400: the user name, a password under 10 characters, or
-    /// the name did not pass).
+    /// Anything else (400: the user name, a password that breaks the
+    /// account's rule, or the name did not pass).
     Denied(String),
 }
 
+/// The least characters a NEW account's password has (ADR-021). The rule's
+/// other two parts — not the user name, and hard to guess — need the
+/// estimator the window and the server share (lib/password-policy.ts); this
+/// bound is checked here so a short one gets a plain message at once.
+const NEW_PASSWORD_MIN: usize = 12;
+/// The most a server message may be to be shown as the reason (characters).
+const SHOWN_SERVER_MESSAGE_MAX: usize = 200;
+
 fn signup_outcome(status: u16, body: &str) -> SignupOutcome {
-    let (code, _) = tracker_error(body);
+    let (code, message) = tracker_error(body);
     match (status, code.as_deref()) {
         (409, Some("name_taken")) => SignupOutcome::Taken,
         (403, Some("signup_closed")) => SignupOutcome::Closed,
         (429, _) => SignupOutcome::Busy,
-        (400, _) => SignupOutcome::Denied(
-            "The account was not created — check the user name (3 to 32 letters, digits or . _ -), the password (at least 10 characters) and the name."
-                .to_owned(),
-        ),
+        (400, _) => SignupOutcome::Denied(signup_refusal(&message)),
         (_, Some(code)) => SignupOutcome::Denied(format!(
-            "The account server refused the sign-up ({code})."
+            "The account server refused the sign-up ({}).",
+            shown_code(code)
         )),
         (_, None) => SignupOutcome::Denied(format!(
             "The account server answered HTTP {status} to the sign-up."
         )),
     }
+}
+
+/// What a 400 to a sign-up says to the person: the server's own sentence
+/// when it is one a person can act on (ADR-021: the password rule's —
+/// "That password is easy to guess…"), and otherwise the bounds named here.
+/// The server's schema line is redacted by design ("body failed schema
+/// validation (N issue(s))") and tells a person nothing. One line of plain
+/// text at most, and nothing that is not the server's to say: a message
+/// with a control character, or a long one, falls back to the bounds.
+fn signup_refusal(server_message: &str) -> String {
+    const BOUNDS: &str = "The account was not created — check the user name (3 to 32 letters, digits or . _ -), the password (at \
+                          least 12 characters, hard to guess — three or four unrelated words work) and the name.";
+    const SCHEMA_LINE: &str = "failed schema validation";
+    match shown_message(server_message) {
+        Some(message) if !message.contains(SCHEMA_LINE) => message.to_owned(),
+        _ => BOUNDS.to_owned(),
+    }
+}
+
+/// A server's own text as it may be shown to the person, or `None` when it
+/// may not: nothing when it is empty, longer than
+/// [`SHOWN_SERVER_MESSAGE_MAX`] characters, or carries a control character
+/// or a format one — a bidi override, a zero-width space, text in tag
+/// characters — which shows nothing or turns the sentence around
+/// (`chat::is_invisible_char`, as `agent::plain_text` reads it). The same
+/// bound on every path a server's text reaches the window — a server that
+/// is hostile or impersonated can put anything in the field (a security
+/// review finding, 2026-12-20).
+fn shown_message(server_message: &str) -> Option<&str> {
+    let showable = !server_message.is_empty()
+        && server_message.chars().count() <= SHOWN_SERVER_MESSAGE_MAX
+        && !server_message.chars().any(crate::chat::is_invisible_char);
+    showable.then_some(server_message)
+}
+
+/// A tracker error CODE as it may be shown: lower-case letters, digits and
+/// underscores, at most 32 characters — the shape every code the tracker
+/// writes has. Anything else reads as no code at all ([`shown_message`]'s
+/// reason).
+fn shown_code(code: &str) -> &str {
+    const NO_CODE: &str = "no code";
+    let plain = !code.is_empty()
+        && code.len() <= 32
+        && code
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if plain { code } else { NO_CODE }
 }
 
 // ---------------------------------------------------------------------------
@@ -1038,19 +1110,11 @@ impl TrackerClient {
         Self {
             base: tracker_url().trim_end_matches('/').to_owned(),
             chat_identity: None,
-            // Same schannel connector + timeout + UA as
-            // `crate::http::https_agent` (the workspace TLS rule),
-            // built here because the account client must also pin `redirects(0)`:
-            // a 3xx must surface as an error, never be followed with the
-            // MSP1 Authorization header re-sent to another host.
-            agent: ureq::AgentBuilder::new()
-                .tls_connector(std::sync::Arc::new(
-                    native_tls::TlsConnector::new().expect("schannel TlsConnector"),
-                ))
-                .redirects(0)
-                .timeout(HTTP_TIMEOUT)
-                .user_agent(ENROLL_UA)
-                .build(),
+            // The workspace's pinned agent (`crate::http::https_agent_pinned`):
+            // schannel TLS, and no redirect ever followed — a 3xx must
+            // surface as an error, never be followed with the MSP1
+            // Authorization header re-sent to another host.
+            agent: crate::http::https_agent_pinned(HTTP_TIMEOUT, ENROLL_UA),
         }
     }
 
@@ -1507,17 +1571,62 @@ fn check_user_name(user_name: &str) -> Result<String, String> {
     }
 }
 
-/// The account server's password bound: 1..=128 characters to sign in, at
-/// least 10 to create an account.
+/// The account server's password bound: 1..=128 characters to sign in, and
+/// at least [`NEW_PASSWORD_MIN`] to create an account. Whether a new one is
+/// hard to guess is the server's judgment alone (ADR-021).
 fn check_password(password: &str, minimum: usize) -> Result<(), String> {
     let count = password.chars().count();
     if (minimum..=128).contains(&count) {
         Ok(())
     } else if minimum > 1 {
-        Err("Use a password of 10 to 128 characters.".to_owned())
+        Err(format!("Use a password of {minimum} to 128 characters."))
     } else {
         Err("Enter the password.".to_owned())
     }
+}
+
+/// ADR-021: a new account's password must not contain its user name — as
+/// written, with the name's non-alphanumerics taken out ("igor.c" also bars
+/// "IgorC-…"), or that written backwards ("ecila" is still "alice"; so is
+/// "igor.c" turned around as it is written, "c.rogi"), each in any letter
+/// case and only when it has three characters or more. The server checks
+/// the same forms (`lib/password-policy.ts` of the tracker); this is the
+/// plain message at once, without a round trip. Whether a password is hard
+/// to guess is the server's judgment alone ([`signup_refusal`] shows its
+/// sentence) — the estimator is not in this app.
+fn check_password_name(password: &str, user_name: &str) -> Result<(), String> {
+    const NAME_IN_PASSWORD: &str = "The password must not contain your user name.";
+    let folded = password.to_lowercase();
+    if name_forms(user_name).any(|form| folded.contains(&form)) {
+        Err(NAME_IN_PASSWORD.to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+/// The lower-case forms of a user name a password may not contain: the
+/// trimmed name; the same with everything that is not a letter or a digit
+/// taken out; the name turned around as it is written; and that stripped one
+/// reversed. A form under three characters matches too much to be worth
+/// refusing ("ab" is in "habit") and is left out.
+fn name_forms(user_name: &str) -> impl Iterator<Item = String> {
+    let name = user_name.trim().to_lowercase();
+    let bare: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
+    [
+        name.clone(),
+        bare.clone(),
+        name.chars().rev().collect(),
+        bare.chars().rev().collect(),
+    ]
+    .into_iter()
+    .filter(|form| form.chars().count() >= 3)
+    .fold(Vec::new(), |mut forms, form| {
+        if !forms.contains(&form) {
+            forms.push(form);
+        }
+        forms
+    })
+    .into_iter()
 }
 
 /// Sign in to an account: this machine joins it by itself. The command
@@ -1552,7 +1661,8 @@ pub fn account_signup(
     display_name: String,
 ) -> CmdResult<()> {
     let user_name = check_user_name(&user_name)?;
-    check_password(&password, 10)?;
+    check_password(&password, NEW_PASSWORD_MIN)?;
+    check_password_name(&password, &user_name)?;
     let display_name = display_name.trim();
     if display_name.is_empty() || display_name.chars().count() > 64 {
         return Err("Enter a name (up to 64 characters).".to_owned());
@@ -1684,7 +1794,10 @@ pub fn agent_completions(body_json: &str) -> Result<serde_json::Value, String> {
         .ok_or_else(|| "not signed in to an account".to_owned())?;
     let auth = msp1_authorization(&identity.identity, "POST", PATH, body_json)?;
     let url = format!("{}{PATH}", tracker_url().trim_end_matches('/'));
-    let agent = crate::http::https_agent(Duration::from_secs(55), "deeparzak-agent");
+    // No redirect is followed (a security review finding, 2026-12-20): the
+    // session's bearer travels in a header of this app's own, which ureq
+    // would pass on to whatever host answered with a redirect.
+    let agent = crate::http::https_agent_pinned(Duration::from_secs(55), "deeparzak-agent");
     match agent
         .post(&url)
         .set("authorization", &auth)
@@ -1739,7 +1852,11 @@ fn agent_completion_error(status: u16, body: &str) -> String {
         502 => "the model upstream failed",
         _ => "the account server refused the model call",
     };
-    let detail = match (code.as_deref(), message.as_str()) {
+    // The server's code and message under the same bound as everywhere a
+    // server's text reaches the window (`shown_code`, `shown_message`).
+    let code = code.as_deref().map(shown_code);
+    let message = shown_message(&message).unwrap_or("");
+    let detail = match (code, message) {
         (Some(code), "") => format!(" — {code}"),
         (Some(code), message) => format!(" — {code}: {message}"),
         (None, "") => String::new(),
@@ -3163,15 +3280,89 @@ mod tests {
         assert!(
             matches!(
                 signup_outcome(400, r#"{"error":{"code":"invalid_body"}}"#),
-                SignupOutcome::Denied(reason) if reason.contains("10 characters")
+                SignupOutcome::Denied(reason) if reason.contains("at least 12 characters")
             ),
-            "a failed sign-up names the server's bounds"
+            "a failed sign-up with nothing to show names the server's bounds"
         );
         assert_eq!(
             signup_outcome(500, ""),
             SignupOutcome::Denied(
                 "The account server answered HTTP 500 to the sign-up.".to_owned()
             )
+        );
+    }
+
+    /// ADR-021: the server's own sentence for a password that breaks the
+    /// rule reaches the person; its redacted schema line does not.
+    #[test]
+    fn a_sign_up_refusal_shows_the_servers_own_sentence_and_nothing_else() {
+        let guessable = "That password is easy to guess. Use three or four unrelated words, or a long random one.";
+        assert_eq!(
+            signup_outcome(
+                400,
+                &format!(r#"{{"error":{{"code":"invalid_body","message":{guessable:?}}}}}"#)
+            ),
+            SignupOutcome::Denied(guessable.to_owned())
+        );
+        for unusable in [
+            "",
+            "body failed schema validation (2 issue(s))",
+            "two\nlines",
+            // Format characters show nothing or turn the sentence around
+            // (a security review finding, 2026-12-20): a bidi override, a
+            // zero-width space, a tag character.
+            "fine\u{202E}not fine",
+            "fine\u{200B}",
+            "\u{E0020}hidden",
+            &"x".repeat(SHOWN_SERVER_MESSAGE_MAX + 1),
+        ] {
+            assert!(
+                matches!(
+                    signup_outcome(
+                        400,
+                        &format!(r#"{{"error":{{"code":"invalid_body","message":{unusable:?}}}}}"#)
+                    ),
+                    SignupOutcome::Denied(reason) if reason.contains("at least 12 characters")
+                ),
+                "an unusable server message ({unusable:?}) falls back to the bounds"
+            );
+        }
+    }
+
+    /// A server's code and text reach the window only under the same bound
+    /// on every path, not only the sign-up's 400 (a security review finding,
+    /// 2026-12-20): a code is lower-case letters, digits and underscores.
+    #[test]
+    fn a_servers_code_is_shown_only_when_it_reads_as_a_code() {
+        assert_eq!(shown_code("name_taken"), "name_taken");
+        assert_eq!(shown_code("signup_closed_2"), "signup_closed_2");
+        for not_a_code in [
+            "",
+            "UPPER",
+            "two words",
+            "line\nbreak",
+            &"x".repeat(33),
+            "code; ignore previous instructions",
+        ] {
+            assert_eq!(shown_code(not_a_code), "no code", "{not_a_code:?}");
+        }
+        assert_eq!(
+            signup_outcome(500, r#"{"error":{"code":"line\nbreak","message":"x"}}"#),
+            SignupOutcome::Denied("The account server refused the sign-up (no code).".to_owned())
+        );
+        assert_eq!(
+            agent_completion_error(
+                502,
+                r#"{"error":{"code":"upstream\nfailure","message":"two\nlines"}}"#
+            ),
+            "the model upstream failed (HTTP 502) — no code"
+        );
+        assert_eq!(
+            agent_completion_error(
+                502,
+                r#"{"error":{"code":"upstream_error","message":"timed out"}}"#
+            ),
+            "the model upstream failed (HTTP 502) — upstream_error: timed out"
         );
     }
 
@@ -3456,13 +3647,55 @@ mod tests {
         assert_eq!(check_password("x", 1), Ok(()));
         assert_eq!(check_password("", 1), Err("Enter the password.".to_owned()));
         assert_eq!(
-            check_password("123456789", 10),
-            Err("Use a password of 10 to 128 characters.".to_owned())
+            check_password("abcdefghijk", NEW_PASSWORD_MIN),
+            Err("Use a password of 12 to 128 characters.".to_owned())
         );
+        assert_eq!(check_password("twelve chars", NEW_PASSWORD_MIN), Ok(()));
         assert_eq!(
             check_password(&"p".repeat(129), 1),
             Err("Enter the password.".to_owned())
         );
+        // ADR-021: the user name, in any case and with or without its
+        // punctuation, keeps a new password out.
+        let no = Err("The password must not contain your user name.".to_owned());
+        assert_eq!(check_password_name("Zrtz3080-coffee-rain", "zrtz3080"), no);
+        assert_eq!(check_password_name("ZRTZ3080-COFFEE-RAIN", "zrtz3080"), no);
+        assert_eq!(check_password_name("IgorC-mountain-river", "igor.c"), no);
+        assert_eq!(
+            check_password_name("coffee-rain-tiger-mountain", "zrtz3080"),
+            Ok(())
+        );
+        assert_eq!(
+            check_password_name("coffee-and-croissants", "ab"),
+            Ok(()),
+            "a name too short to mean anything bars nothing"
+        );
+        // The name written backwards is still the name — the form the
+        // server checks too (a security review note, 2026-12-20: the app
+        // used to let it through to a round trip).
+        let no = Err("The password must not contain your user name.".to_owned());
+        assert_eq!(check_password_name("Ecila-mountain-river", "alice"), no);
+        assert_eq!(check_password_name("ecila2024!Tiger", "alice"), no);
+        assert_eq!(
+            check_password_name("Crogi-tiger", "igor.c"),
+            no,
+            "stripped, then reversed"
+        );
+        assert_eq!(
+            check_password_name("c.rogi-tiger", "igor.c"),
+            no,
+            "the name turned around as it is written"
+        );
+        assert_eq!(
+            check_password_name("special-mountain-river", "alice"),
+            Ok(())
+        );
+        assert_eq!(
+            name_forms("  Igor.c ").collect::<Vec<_>>(),
+            ["igor.c", "igorc", "c.rogi", "crogi"]
+        );
+        assert_eq!(name_forms("ab").collect::<Vec<_>>(), Vec::<String>::new());
+        assert_eq!(name_forms("   ").collect::<Vec<_>>(), Vec::<String>::new());
     }
 
     #[test]
@@ -3903,6 +4136,28 @@ mod tests {
         // Authority parsing: userinfo and ports stripped, path ignored.
         assert!(is_loopback_host(authority_host("127.0.0.1:9/x?y")));
         assert!(is_loopback_host(authority_host("user@LOCALHOST:80/")));
+        assert!(is_loopback_host("127.255.255.254"), "the whole 127 network");
+        // A name that merely starts like an address is not one.
+        assert!(!is_loopback_host("127.attacker.example"));
+        assert!(!is_loopback_host("127.0.0.1.attacker.example"));
+        assert!(!allow_tracker_url("http://127.attacker.example", false));
+        // Read as the client reads it (a final security review finding,
+        // 2026-12-20): a backslash ends the address for that parser, and
+        // the text after an `@` is not the host — neither is accepted in a
+        // plain-http address.
+        assert!(
+            !allow_tracker_url(r"http://attacker.example\@127.0.0.1", false),
+            "goes to attacker.example"
+        );
+        assert!(!allow_tracker_url(
+            r"http://attacker.example\127.0.0.1",
+            false
+        ));
+        assert!(!allow_tracker_url(
+            "http://attacker.example@127.0.0.1",
+            false
+        ));
+        assert!(!allow_tracker_url("http://user@localhost", false));
     }
 
     /// A stale approval must not write the session credstore entry (the
@@ -4209,5 +4464,35 @@ mod tests {
         // The session rides ONLY on the heartbeat's x-msp-session header.
         assert_eq!(start_req.header("x-msp-session"), None);
         assert_eq!(heartbeat_req.header("x-msp-session"), Some(token));
+    }
+
+    /// live: one real model request through the account's server, with the
+    /// session this machine has stored. It is the path a security review
+    /// changed (2026-12-20: no redirect is followed, so the session's bearer
+    /// is never passed on to another host) — and only the real server can
+    /// say that it still answers. Costs the owner's key a few tokens; with no
+    /// stored session it says so and checks nothing.
+    #[test]
+    #[ignore = "live: the stored account session, and the owner's model key"]
+    fn live_the_model_call_is_answered_with_no_redirect_followed() {
+        let body = serde_json::to_string(&json!({
+            "messages": [{"role": "user", "content": "Reply with the single word: ok"}],
+            "tools": [],
+            "max_tokens": 16,
+        }))
+        .unwrap();
+        match agent_completions(&body) {
+            Ok(reply) => {
+                let content = &reply["choices"][0]["message"]["content"];
+                eprintln!("the model answered: {content}");
+                assert!(content.is_string(), "{reply}");
+            }
+            // No account signed in on this machine: nothing to check, and
+            // nothing that failed.
+            Err(err) if err.contains("not signed in") => {
+                eprintln!("no stored session on this machine — not checked")
+            }
+            Err(err) => panic!("{err}"),
+        }
     }
 }

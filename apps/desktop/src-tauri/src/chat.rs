@@ -637,19 +637,55 @@ pub const REFUSAL_LOOKALIKE: &str = "that text begins with the words the machine
 
 /// Control (Cc) AND invisible-format (Cf) characters — zero-width spaces,
 /// bidi overrides (U+202E etc.), BOM — the visual-spoofing class the
-/// service schema rejects on the wire and local names must match.
+/// service schema rejects on the wire and local names must match. Tag
+/// characters, variation selectors and the other blanks and marks are in
+/// the class too: text in them shows nothing and orders what is shown
+/// (a security review list, 2026-12-20). Every format character of
+/// Unicode 14 is in it — checked against the database, after a second
+/// review found eleven ranges missing.
 pub(crate) fn is_invisible_char(c: char) -> bool {
     if c.is_control() {
         return true;
     }
     matches!(c as u32,
-        0x00AD            // soft hyphen
-        | 0x200B..=0x200F // zero-width + LRM/RLM
-        | 0x2028..=0x202E // line/para sep + bidi overrides
-        | 0x2060..=0x206F // word joiner + invisible operators
-        | 0xFEFF          // BOM
-        | 0xFFF9..=0xFFFB // interlinear annotation
+        0x00AD              // soft hyphen
+        | 0x034F            // combining grapheme joiner
+        | 0x0600..=0x0605   // Arabic number signs
+        | 0x061C            // Arabic letter mark
+        | 0x06DD            // Arabic end of ayah
+        | 0x070F            // Syriac abbreviation mark
+        | 0x0890..=0x0891   // Arabic pound and piastre marks above
+        | 0x08E2            // displaced Arabic indicator
+        | 0x115F            // Hangul choseong filler: a blank that counts as a letter
+        | 0x1160            // Hangul jungseong filler: the same
+        | 0x17B4..=0x17B5   // Khmer vowel inherent AQ and AA: marks nothing is drawn for
+        | 0x180B..=0x180D   // Mongolian free variation selectors: nothing is drawn for them
+        | 0x180E            // Mongolian vowel separator
+        | 0x180F            // Mongolian free variation selector four: as the others
+        | 0x200B..=0x200F   // zero-width + LRM/RLM
+        | 0x2028..=0x202E   // line/para sep + bidi overrides
+        | 0x2060..=0x206F   // word joiner + invisible operators
+        | 0x3164            // Hangul filler: a blank that counts as a letter
+        | 0xFE00..=0xFE0F   // variation selectors
+        | 0xFEFF            // BOM
+        | 0xFFA0            // halfwidth Hangul filler: the same
+        | 0xFFF9..=0xFFFB   // interlinear annotation
+        | 0x110BD           // Kaithi number sign
+        | 0x110CD           // Kaithi number sign above
+        | 0x13430..=0x1343F // Egyptian hieroglyph format controls
+        | 0x1BCA0..=0x1BCA3 // shorthand format controls
+        | 0x1D173..=0x1D17A // musical symbol begin/end controls
+        | 0xE0001           // language tag
+        | 0xE0020..=0xE007F // tag characters: text that displays as nothing
+        | 0xE0100..=0xE01EF // variation selectors, supplement
     )
+}
+
+/// Whether `c` is an invisible character that is not a line break or a
+/// tab: what is taken out of text that keeps its layout, as a page's or
+/// the clipboard's text does.
+pub(crate) fn is_hidden_char(c: char) -> bool {
+    !matches!(c, '\n' | '\r' | '\t') && is_invisible_char(c)
 }
 
 #[cfg(test)]
@@ -674,6 +710,88 @@ mod tests {
             sender: sender.to_owned(),
             body: "x".to_owned(),
             fleet_call_id: None,
+        }
+    }
+
+    #[test]
+    fn hidden_text_is_in_the_invisible_class_and_layout_is_not() {
+        // Tag characters spell invisible words; variation selectors and
+        // the blanks show nothing.
+        for hidden in [
+            '\u{034F}',
+            '\u{061C}',
+            '\u{180E}',
+            '\u{3164}',
+            '\u{FE0F}',
+            '\u{E0001}',
+            '\u{E0020}',
+            '\u{E0074}',
+            '\u{E0100}',
+            '\u{E01EF}',
+            '\u{200B}',
+            '\u{202E}',
+            '\u{FEFF}',
+            '\u{00AD}',
+        ] {
+            assert!(is_invisible_char(hidden), "U+{:04X}", hidden as u32);
+            assert!(is_hidden_char(hidden), "U+{:04X}", hidden as u32);
+        }
+        // Letters, digits, spaces, emoji and the CJK filler's neighbours are text.
+        for shown in [
+            'a',
+            'Z',
+            '7',
+            ' ',
+            '\u{00A0}',
+            '\u{2764}',
+            '\u{3163}',
+            '\u{E01F0}',
+            '\u{061B}',
+            '\u{0350}',
+        ] {
+            assert!(!is_invisible_char(shown), "U+{:04X}", shown as u32);
+        }
+        // A line break and a tab are layout: hidden nowhere, invisible only as names count them.
+        for layout in ['\n', '\r', '\t'] {
+            assert!(!is_hidden_char(layout));
+            assert!(is_invisible_char(layout));
+        }
+    }
+
+    /// Every format character (general category Cf) of Unicode 14 is in the
+    /// class. The ranges are that category's whole content, read from the
+    /// database: a second review (2026-12-20) found eleven of them missing
+    /// from the table.
+    #[test]
+    fn every_format_character_is_in_the_invisible_class() {
+        let class = [
+            (0x00AD, 0x00AD),
+            (0x0600, 0x0605),
+            (0x061C, 0x061C),
+            (0x06DD, 0x06DD),
+            (0x070F, 0x070F),
+            (0x0890, 0x0891),
+            (0x08E2, 0x08E2),
+            (0x180E, 0x180E),
+            (0x200B, 0x200F),
+            (0x202A, 0x202E),
+            (0x2060, 0x2064),
+            (0x2066, 0x206F),
+            (0xFEFF, 0xFEFF),
+            (0xFFF9, 0xFFFB),
+            (0x110BD, 0x110BD),
+            (0x110CD, 0x110CD),
+            (0x13430, 0x13438),
+            (0x1BCA0, 0x1BCA3),
+            (0x1D173, 0x1D17A),
+            (0xE0001, 0xE0001),
+            (0xE0020, 0xE007F),
+        ];
+        for (from, to) in class {
+            for point in from..=to {
+                let hidden = char::from_u32(point).expect("a scalar value");
+                assert!(is_hidden_char(hidden), "U+{point:04X}");
+            }
         }
     }
 

@@ -33,7 +33,6 @@ function rail(machines: MachineRow[], listening: ReadonlySet<string> = new Set()
   render(
     <MachinesRail
       machines={machines}
-      thisName="This PC"
       onPick={() => {}}
       listening={listening}
       onToggleListen={wired ? onToggleListen : undefined}
@@ -42,8 +41,9 @@ function rail(machines: MachineRow[], listening: ReadonlySet<string> = new Set()
   return onToggleListen;
 }
 
-/** Every switch, in the order the rows are drawn. */
-const switches = () => screen.queryAllByRole("button", { name: "Agent listens" });
+/** Every switch, in the order the rows are drawn. Its name carries the
+ * machine and the state; the visible word is the state alone. */
+const switches = () => screen.queryAllByRole("button", { name: /agent listens/ });
 
 /** A switch's state, as the assistive technology reads it. */
 const pressed = (button: HTMLElement) => button.getAttribute("aria-pressed");
@@ -54,9 +54,12 @@ describe("Agent Listens (ADR-020)", () => {
     const all = switches();
     expect(all).toHaveLength(1);
     expect(pressed(all[0]!)).toBe("false");
+    // The owner's design (2026-12-19): the switch is the small red "off" pill.
+    expect(all[0]!.textContent).toBe("off");
+    expect(all[0]!.className).toContain("off");
     fireEvent.click(all[0]!);
     expect(onToggle).toHaveBeenCalledTimes(1);
-    // The key is the machine's own, the one the assistant's tools take.
+    // The key is the machine's own, the one the agent's tools take.
     expect(onToggle).toHaveBeenCalledWith("laptop", true);
   });
 
@@ -64,6 +67,9 @@ describe("Agent Listens (ADR-020)", () => {
     const onToggle = rail([row()], new Set(["install-laptop"]));
     const toggle = switches()[0]!;
     expect(pressed(toggle)).toBe("true");
+    // …and it is the green "on" pill.
+    expect(toggle.textContent).toBe("on");
+    expect(toggle.className).toContain("on");
     fireEvent.click(toggle);
     expect(onToggle).toHaveBeenCalledWith("laptop", false);
   });

@@ -208,7 +208,7 @@ describe("AgentChat — a message that could not be sent", () => {
     refresh: vi.fn(async () => {}),
   });
   const type = (text: string) => {
-    const input = screen.getByLabelText("Instruction for their assistant") as HTMLInputElement;
+    const input = screen.getByLabelText("Instruction for their agent") as HTMLInputElement;
     fireEvent.change(input, { target: { value: text } });
     fireEvent.keyDown(input, { key: "Enter" });
   };
@@ -224,7 +224,7 @@ describe("AgentChat — a message that could not be sent", () => {
       "that machine has not joined this room's chat yet — try again in a minute",
     );
     // The text came back, to send again.
-    const input = screen.getByLabelText("Instruction for their assistant") as HTMLInputElement;
+    const input = screen.getByLabelText("Instruction for their agent") as HTMLInputElement;
     expect(input.value).toBe("open Notepad");
     expect(screen.queryByText("open Notepad")).toBeNull();
     // The next try that goes out clears it.
@@ -237,19 +237,19 @@ describe("AgentChat — a message that could not be sent", () => {
     render(
       <AgentChat
         name="LAPTOP"
-        chat={binding(vi.fn(async () => Promise.reject("their assistant only answers during a session")))}
+        chat={binding(vi.fn(async () => Promise.reject("their agent only answers during a session")))}
       />,
     );
     type("run this");
     expect((await screen.findByRole("alert")).textContent).toBe(
-      "their assistant only answers during a session",
+      "their agent only answers during a session",
     );
   });
 });
 
 describe("a machine's page in the app (ADR-019 step 3)", () => {
   const rail = () => screen.getByRole("navigation", { name: "Machines" });
-  const agentBox = () => screen.queryByLabelText("Assistant on the remote machine");
+  const agentBox = () => screen.queryByLabelText("Agent on the remote machine");
   const waitingLine = () => screen.queryByText(`LAPTOP ${TALK_WAITING}`);
 
   /** Signed in, the account's chat up, with LAPTOP in the account's machine list. */
@@ -269,8 +269,8 @@ describe("a machine's page in the app (ADR-019 step 3)", () => {
     // Online: the account's list saw it now.
     expect(screen.getByText("online")).toBeTruthy();
     expect(agentBox()).toBeTruthy();
-    expect(screen.getByText("LAPTOP's assistant")).toBeTruthy();
-    expect(screen.getByText("Tell LAPTOP's assistant what to do.")).toBeTruthy();
+    expect(screen.getByText("LAPTOP's agent")).toBeTruthy();
+    expect(screen.getByText("Tell LAPTOP's agent what to do.")).toBeTruthy();
     // The engine's verbs are gone from the page…
     expect(screen.queryByRole("button", { name: "Control" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Show screen" })).toBeNull();
@@ -296,14 +296,14 @@ describe("a machine's page in the app (ADR-019 step 3)", () => {
   it("typing in that box reaches chat_send with the agent flag — the direct message", async () => {
     vi.mocked(api.chatSend).mockReset().mockResolvedValue(undefined);
     await roomApp();
-    const input = within(agentBox()!).getByLabelText("Instruction for their assistant");
+    const input = within(agentBox()!).getByLabelText("Instruction for their agent");
     fireEvent.change(input, { target: { value: "empty the recycle bin" } });
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
       expect(api.chatSend).toHaveBeenCalledWith("11275e319b21a48c", "empty the recycle bin", true),
     );
     expect(within(agentBox()!).queryByRole("alert")).toBeNull();
-    expect(within(agentBox()!).getByText("you → their assistant")).toBeTruthy();
+    expect(within(agentBox()!).getByText("you → their agent")).toBeTruthy();
   });
 
   it("a refusal is said in the box, and the text stays", async () => {
@@ -311,7 +311,7 @@ describe("a machine's page in the app (ADR-019 step 3)", () => {
       .mockReset()
       .mockRejectedValue(new Error("that machine has not joined this room's chat yet — try again in a minute"));
     await roomApp();
-    const input = within(agentBox()!).getByLabelText("Instruction for their assistant");
+    const input = within(agentBox()!).getByLabelText("Instruction for their agent");
     fireEvent.change(input, { target: { value: "hello" } });
     fireEvent.keyDown(input, { key: "Enter" });
     expect((await within(agentBox()!).findByRole("alert")).textContent).toBe(
@@ -343,7 +343,7 @@ describe("a machine's page in the app (ADR-019 step 3)", () => {
 // with the agent box. It is addressed by its installation id.
 describe("a machine of this account that the list names no code for (ADR-019 step 4)", () => {
   const rail = () => screen.getByRole("navigation", { name: "Machines" });
-  const agentBox = () => screen.queryByLabelText("Assistant on the remote machine");
+  const agentBox = () => screen.queryByLabelText("Agent on the remote machine");
   /** Its key: an installation id with an L in it — base58 keeps its case. */
   const key = "7Qz2yBhrVbYhAKYbSGGtQpEAxaY1eLoRgu8w1qWqBnFM1";
   const bare: AccountMachine = {
@@ -354,7 +354,7 @@ describe("a machine of this account that the list names no code for (ADR-019 ste
     is_self: false,
   };
   const type = (text: string) => {
-    const input = within(agentBox()!).getByLabelText("Instruction for their assistant");
+    const input = within(agentBox()!).getByLabelText("Instruction for their agent");
     fireEvent.change(input, { target: { value: text } });
     fireEvent.keyDown(input, { key: "Enter" });
   };
@@ -380,7 +380,7 @@ describe("a machine of this account that the list names no code for (ADR-019 ste
     expect(within(rail()).queryByRole("button", { name: "Control STUDY-PC" })).toBeNull();
     expect(within(rail()).queryByRole("button", { name: /^Forget/ })).toBeNull();
     expect(agentBox()).toBeTruthy();
-    expect(screen.getByText("STUDY-PC's assistant")).toBeTruthy();
+    expect(screen.getByText("STUDY-PC's agent")).toBeTruthy();
     // ADR-020: nothing on the page speaks of screens — no code chip, and
     // not the "no screen" chip that stood in its place either.
     expect(document.querySelector(".machine-head .code-chip")).toBeNull();
@@ -396,7 +396,7 @@ describe("a machine of this account that the list names no code for (ADR-019 ste
     expect(within(agentBox()!).queryByRole("alert")).toBeNull();
   });
 
-  it("their assistant's ask to ours is in the box, said to be the assistant's; our own ask is never shown twice", async () => {
+  it("their agent's ask to ours is in the box, said to be the agent's; our own ask is never shown twice", async () => {
     const peer = key.toLowerCase(); // the backend names the machine in lower case
     vi.mocked(api.chatSend).mockImplementationOnce(async () => {
       // The backend tells the window about our own line as the command
@@ -408,11 +408,11 @@ describe("a machine of this account that the list names no code for (ADR-019 ste
     await open();
     type("ping");
     await waitFor(() => expect(within(agentBox()!).getAllByText("ping")).toHaveLength(1));
-    expect(within(agentBox()!).getByText("you → their assistant")).toBeTruthy();
+    expect(within(agentBox()!).getByText("you → their agent")).toBeTruthy();
     act(() =>
       emit("engine://chat", { peer, id: 502, ts_ms: 2, sender: "agent-ask", body: "and you — uptime?" }),
     );
-    expect(within(agentBox()!).getByText("their assistant → your assistant")).toBeTruthy();
+    expect(within(agentBox()!).getByText("their agent → your agent")).toBeTruthy();
     expect(within(agentBox()!).getByText("and you — uptime?")).toBeTruthy();
     // Another machine's line is not this page's.
     act(() =>
@@ -438,10 +438,10 @@ describe("the agent box names who each line is from (ADR-019 step 4)", () => {
   it("the assistants' exchange is the box's, each line said to be whose it is", () => {
     const { container } = render(<AgentChat name="STUDY-PC" chat={chat} />);
     expect([...container.querySelectorAll(".chat-who")].map((who) => who.textContent)).toEqual([
-      "you → their assistant",
-      "their assistant",
-      "their assistant → your assistant",
-      "your assistant → theirs",
+      "you → their agent",
+      "their agent",
+      "their agent → your agent",
+      "your agent → theirs",
     ]);
     expect(screen.queryByText("open Notepad")).toBeNull();
     expect(screen.queryByText("opened it")).toBeNull();
@@ -454,13 +454,13 @@ describe("the agent box names who each line is from (ADR-019 step 4)", () => {
     ]);
   });
 
-  it("every word of the box has its name, and one it does not know reads as their assistant's", () => {
-    expect(agentLineWho("to-agent")).toBe("you → their assistant");
-    expect(agentLineWho("peer-agent")).toBe("their assistant");
-    expect(agentLineWho("peer-agent-ask")).toBe("their assistant → your assistant");
-    expect(agentLineWho("agent-answer")).toBe("your assistant → theirs");
+  it("every word of the box has its name, and one it does not know reads as their agent's", () => {
+    expect(agentLineWho("to-agent")).toBe("you → their agent");
+    expect(agentLineWho("peer-agent")).toBe("their agent");
+    expect(agentLineWho("peer-agent-ask")).toBe("their agent → your agent");
+    expect(agentLineWho("agent-answer")).toBe("your agent → theirs");
     expect(agentLineWho("agent-unsent")).toBe("not sent");
-    expect(agentLineWho("something-new")).toBe("their assistant");
+    expect(agentLineWho("something-new")).toBe("their agent");
   });
 
   it("an ask of this machine's that never went out is in the box, said so — and is no answer", () => {
@@ -482,7 +482,7 @@ describe("the agent box names who each line is from (ADR-019 step 4)", () => {
     };
     const { container } = render(<AgentChat name="STUDY-PC" chat={closed} />);
     expect([...container.querySelectorAll(".chat-who")].map((who) => who.textContent)).toEqual([
-      "you → their assistant",
+      "you → their agent",
       "not sent",
     ]);
     expect(container.querySelectorAll(".chat-msg.unsent")).toHaveLength(1);
@@ -500,12 +500,12 @@ describe("the box says while this machine waits for an answer (ADR-019 step 4)",
     refresh: vi.fn(async () => {}),
   });
 
-  it("from this machine's own ask until their assistant's answer", () => {
+  it("from this machine's own ask until their agent's answer", () => {
     expect(waitingForAnswer([])).toBe(false);
     expect(waitingForAnswer([ask])).toBe(true);
     expect(waitingForAnswer([ask, line(2, "peer-agent", "done: freed 2 GB")])).toBe(false);
     // Their assistant's "not taken" is an answer too.
-    expect(waitingForAnswer([ask, line(2, "peer-agent", "this machine's assistant is busy…")])).toBe(
+    expect(waitingForAnswer([ask, line(2, "peer-agent", "this machine's agent is busy…")])).toBe(
       false,
     );
     // The assistants' own exchange in between is neither.

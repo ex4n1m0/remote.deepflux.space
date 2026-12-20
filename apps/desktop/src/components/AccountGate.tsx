@@ -8,6 +8,11 @@
  * state is the quiet "Checking…" card (the first `swarm_status` pull is on
  * its way).
  *
+ * Creating an account says the account server's password rule under the
+ * field. The server alone judges the password — nothing is checked here —
+ * and its sentence comes back as the error line. Signing in says nothing
+ * about a rule: an account made before it keeps its password.
+ *
  * The password is a form draft held by this component only, for as long as
  * the attempt needs it: it goes to the Rust command and is never stored,
  * logged, or repeated in an error message. */
@@ -16,6 +21,11 @@ import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import { signInProblem } from "../state/swarm";
 import mark from "../assets/mark.png";
 import type { SwarmState } from "../types";
+
+/** The account server's password rule in one sentence. The rule itself is
+ *  the server's (apps/tracker/lib/password-policy.ts, in the tracker repo). */
+const PASSWORD_RULE_TEXT =
+  "At least 12 characters, and not your user name — three or four unrelated words, or a long random one.";
 
 export function AccountGate({
   state,
@@ -152,8 +162,14 @@ export function AccountGate({
                 onChange={edit(setPassword)}
                 disabled={busy}
                 autoComplete={creating ? "new-password" : "current-password"}
+                aria-describedby={creating ? "gate-password-rule" : undefined}
               />
             </label>
+            {creating ? (
+              <p className="hint" id="gate-password-rule">
+                {PASSWORD_RULE_TEXT}
+              </p>
+            ) : null}
             {problemLine}
             <div className="gate-actions">
               <button type="submit" className="primary" disabled={busy}>

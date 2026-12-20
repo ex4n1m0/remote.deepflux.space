@@ -19,7 +19,6 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { HumanChatCard } from "../components/HumanChatCard";
 import { HumanRoomConversation } from "../components/HumanRoomConversation";
 import { MachinesRail } from "../components/MachinesRail";
 import { useHumanRooms, type HumanRoomsBinding } from "../hooks/useHumanRooms";
@@ -155,42 +154,45 @@ const SLOW_SENTENCE =
   "Still not connected. A new room takes about a minute; if this stays, the chat service is not answering — your machines are still grouped by your account.";
 const NINETY_SECONDS = 90_000;
 
-describe("HumanChatCard (rail entry)", () => {
-  it("the chat not up yet: it says it is starting and the Open verb fires — there is nothing to join (ADR-020)", () => {
+describe("the rail's chat entry", () => {
+  it("is one icon — pressed while the chat is the main view — and it fires the verb; the rail says nothing about the chat's state (the owner's design, 2026-12-19)", () => {
     const onOpen = vi.fn();
-    render(<HumanChatCard room={idle} active={false} onOpen={onOpen} />);
-    expect(screen.getByRole("status").textContent).toBe("connecting");
-    // No epoch before the chat is up: it would read as a room that exists.
-    expect(screen.queryByText(/epoch/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /Open chat/i }));
+    const { rerender } = render(
+      <MachinesRail machines={[]} humanRoomActive={false} onOpenHumanRoom={onOpen} onPick={() => {}} />,
+    );
+    const entry = screen.getByRole("button", { name: "Human chat" });
+    expect(entry.getAttribute("aria-pressed")).toBe("false");
+    // No status word, no epoch, no member count: no text at all.
+    expect(entry.textContent).toBe("");
+    expect(document.querySelector(".rail")?.textContent).toBe("");
+    fireEvent.click(entry);
     expect(onOpen).toHaveBeenCalledTimes(1);
+    // No verb ever asks for a room word or a join (ADR-020).
     expect(screen.queryByRole("button", { name: /join|word|leave/i })).toBeNull();
-  });
-
-  it("joined: shows the epoch + status and the Open verb fires", () => {
-    const onOpen = vi.fn();
-    render(<HumanChatCard room={hosting} active={false} onOpen={onOpen} />);
-    expect(screen.getByText("epoch 1")).toBeTruthy();
-    expect(screen.getByText("hosting")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /Open chat/i }));
-    expect(onOpen).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole("button", { name: /join|word|leave/i })).toBeNull();
-  });
-
-  it("while the chat is the main view its verb says so", () => {
-    render(<HumanChatCard room={hosting} active onOpen={() => {}} />);
-    expect(screen.getByRole("button", { name: /Viewing chat/i })).toBeTruthy();
+    rerender(
+      <MachinesRail machines={[]} humanRoomActive onOpenHumanRoom={onOpen} onPick={() => {}} />,
+    );
+    expect(screen.getByRole("button", { name: "Human chat" }).getAttribute("aria-pressed")).toBe("true");
   });
 });
 
 describe("HumanRoomConversation", () => {
-  it("shows the epoch indicator and bumps it on a rotation", () => {
+  it("the header is the title alone — no epoch, no stage word, no member count (the owner's design, 2026-12-19)", () => {
     const { rerender } = render(<HumanRoomConversation rooms={binding()} onClose={() => {}} />);
-    expect(screen.getByText("epoch 1")).toBeTruthy();
+    const head = document.querySelector(".human-room-head") as HTMLElement;
+    expect(head.textContent).toBe("Human chatRotate keyClose");
+    expect(screen.queryByText(/epoch/)).toBeNull();
+    expect(screen.queryByText("hosting")).toBeNull();
+    // The count read "3 members" for an account with one machine: it
+    // counted the chat layer's peers.
+    expect(screen.queryByText(/member/)).toBeNull();
+    // A rotation changes nothing a person reads here.
     rerender(
       <HumanRoomConversation rooms={binding({ state: { ...hosting, epoch: 2 } })} onClose={() => {}} />,
     );
-    expect(screen.getByText("epoch 2")).toBeTruthy();
+    expect(document.querySelector(".human-room-head")?.textContent).toBe(
+      "Human chatRotate keyClose",
+    );
   });
 
   it("renders incoming lines with the member name and own lines as you", () => {
@@ -315,7 +317,9 @@ describe("HumanRoomConversation", () => {
         onClose={() => {}}
       />,
     );
-    expect(screen.getByText(/Room is searching…/)).toBeTruthy();
+    // One plain sentence: the node's stage word stays on its tooltip.
+    const line = screen.getByText(/The chat is connecting… messages can be sent once it's ready/);
+    expect(line.getAttribute("title")).toBe("searching");
     // The retry line is a failure's alone.
     expect(screen.queryByText(RETRY_HINT)).toBeNull();
     expect(screen.queryByText(NODE_FAILED)).toBeNull();
@@ -335,7 +339,7 @@ describe("HumanRoomConversation", () => {
     vi.useFakeTimers();
     render(<HumanRoomConversation rooms={binding({ state: slowRoom })} onClose={() => {}} />);
     // Until then only the progress line.
-    expect(screen.getByText(/Room is connecting…/)).toBeTruthy();
+    expect(screen.getByText(/The chat is connecting…/)).toBeTruthy();
     expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
     act(() => {
       vi.advanceTimersByTime(NINETY_SECONDS - 1);
@@ -346,7 +350,7 @@ describe("HumanRoomConversation", () => {
     });
     // ONE extra sentence, under the progress line — which stays.
     expect(screen.getAllByText(SLOW_SENTENCE)).toHaveLength(1);
-    expect(screen.getByText(/Room is connecting…/)).toBeTruthy();
+    expect(screen.getByText(/The chat is connecting…/)).toBeTruthy();
   });
 
   it("the 90 s sentence goes once the room is ready", () => {
@@ -361,7 +365,7 @@ describe("HumanRoomConversation", () => {
     // The node reported the room.
     rerender(<HumanRoomConversation rooms={binding()} onClose={() => {}} />);
     expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
-    expect(screen.queryByText(/Room is connecting…/)).toBeNull();
+    expect(screen.queryByText(/The chat is connecting…/)).toBeNull();
   });
 
   it("the 90 s sentence goes once the node fails", () => {
@@ -440,7 +444,7 @@ describe("HumanRoomConversation on a server without the chat hub (ADR-019)", () 
     expect(within(log).queryByText(/not in a room/i)).toBeNull();
     // Not the generic progress line the pane prints for a not-ready room,
     // nor the slow sentence, nor the local one.
-    expect(screen.queryByText(/Room is unavailable…/)).toBeNull();
+    expect(screen.queryByText(/The chat is connecting…/)).toBeNull();
     expect(screen.queryByText(/messages can be sent once it's ready/)).toBeNull();
     expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
     expect(screen.queryByText(NODE_FAILED)).toBeNull();
@@ -453,8 +457,9 @@ describe("HumanRoomConversation on a server without the chat hub (ADR-019)", () 
     expect(input).toHaveProperty("disabled", true);
     expect(input).toHaveProperty("placeholder", "the chat is connecting…");
     expect(screen.getByRole("button", { name: "Send" })).toHaveProperty("disabled", true);
-    // The header's chip says the status as it is.
-    expect(screen.getByText("unavailable")).toBeTruthy();
+    // The header shows no stage word (the owner's design of 2026-12-19):
+    // the sentence in the log is the whole of it.
+    expect(screen.queryByText("unavailable")).toBeNull();
   });
 
   it("the 90 s sentence never joins it: two minutes on, the server sentence stands alone", () => {
@@ -466,7 +471,7 @@ describe("HumanRoomConversation on a server without the chat hub (ADR-019)", () 
     expect(screen.getByText(SERVER_SENTENCE)).toBeTruthy();
     expect(screen.getByText(SERVER_HINT)).toBeTruthy();
     expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
-    expect(screen.queryByText(/Room is unavailable…/)).toBeNull();
+    expect(screen.queryByText(/The chat is connecting…/)).toBeNull();
   });
 
   it("once the app looked again and the room is ready, the sentence goes and the composer opens", () => {
@@ -499,7 +504,7 @@ describe("HumanRoomConversation on a server without the chat hub (ADR-019)", () 
     });
     rerender(show(slowRoom));
     expect(screen.queryByText(SERVER_SENTENCE)).toBeNull();
-    expect(screen.getByText(/Room is connecting…/)).toBeTruthy();
+    expect(screen.getByText(/The chat is connecting…/)).toBeTruthy();
     expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
     act(() => {
       vi.advanceTimersByTime(NINETY_SECONDS - 1);
@@ -526,12 +531,13 @@ describe("HumanRoomConversation on a room move the account server left for later
     expect([...pane.querySelectorAll("p")].map((p) => p.textContent)).toEqual([
       DEFERRED_SENTENCE,
     ]);
-    expect(screen.queryByText(/Room is deferred…/)).toBeNull();
+    expect(screen.queryByText(/The chat is connecting…/)).toBeNull();
     expect(screen.queryByText(/messages can be sent once it's ready/)).toBeNull();
     expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
     expect(screen.queryByText(SERVER_SENTENCE)).toBeNull();
     expect(screen.getByLabelText("Room message")).toHaveProperty("disabled", true);
-    expect(screen.getByText("deferred")).toBeTruthy();
+    // No stage word in the header either: the sentence in the log is all.
+    expect(screen.queryByText("deferred")).toBeNull();
   });
 
   it("the 90 s sentence never joins it, and once the move is taken and the room ready, the sentence goes", () => {
@@ -553,23 +559,22 @@ describe("MachinesRail human-chat entry (ADR-013 D4/P3)", () => {
     render(
       <MachinesRail
         machines={[]}
-        thisName={null}
         onPick={() => {}}
         {...over}
       />,
     );
 
-  it("carries the chat card and its Open verb when the handler is wired — no join verb (ADR-020)", () => {
+  it("carries the chat icon when the handler is wired — no join verb (ADR-020)", () => {
     const onOpenHumanRoom = vi.fn();
-    rail({ humanRoom: idle, onOpenHumanRoom });
-    fireEvent.click(screen.getByRole("button", { name: /Open chat/i }));
+    rail({ humanRoomActive: false, onOpenHumanRoom });
+    fireEvent.click(screen.getByRole("button", { name: "Human chat" }));
     expect(onOpenHumanRoom).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: /join/i })).toBeNull();
   });
 
-  it("renders no human-chat card without the handler (machine-list-only callers)", () => {
+  it("renders no chat entry without the handler (machine-list-only callers)", () => {
     rail();
-    expect(screen.queryByRole("button", { name: /Open chat/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Human chat" })).toBeNull();
   });
 });
 

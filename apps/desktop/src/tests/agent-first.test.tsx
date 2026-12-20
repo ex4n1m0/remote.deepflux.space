@@ -5,7 +5,7 @@
  * agent box. Components receive data via props and report via callbacks. */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { MachinesRail, filterMachines, machinesFromAccount } from "../components/MachinesRail";
+import { MachinesRail, machinesFromAccount } from "../components/MachinesRail";
 import { AssistantPanel } from "../components/AssistantPanel";
 import { AgentChat } from "../components/AgentChat";
 import type { AssistantBinding } from "../hooks/useAssistant";
@@ -128,27 +128,33 @@ describe("machinesFromAccount (the account's machines, one row each)", () => {
 
 describe("MachinesRail", () => {
   const base = {
-    thisName: "Office PC",
     onPick: vi.fn(),
   };
   const machines: MachineRow[] = [
     { key: "aa", name: "Mom's PC", online: true, active: true, installation: "inst-aa" },
     { key: "bb", name: "Office", online: false, active: false, installation: "inst-bb" },
   ];
+  /** This machine's own box: keyed by its installation id, as the app passes it. */
+  const THIS_MACHINE: MachineRow = {
+    key: "install-self",
+    name: "Office PC",
+    online: true,
+    active: false,
+    installation: "install-self",
+  };
 
-  it("lists the account's machines, marks the selection, and a pick reports the machine's key", () => {
+  it("lists the account's machines top to bottom, marks the selection, and a pick reports the machine's key", () => {
     render(<MachinesRail {...base} machines={machines} />);
     const list = screen.getByRole("list");
     const rows = within(list).getAllByRole("listitem");
-    expect(rows.map((row) => within(row).getByRole("button", { name: /Mom's PC|Office/ }).textContent)).toEqual([
+    expect(rows.map((row) => within(row).getByRole("button").textContent)).toEqual([
       "Mom's PC",
       "Office",
     ]);
-    expect(within(rows[0]).getByRole("button", { name: "Mom's PC" }).className).toContain("active");
-    expect(within(rows[1]).getByRole("button", { name: "Office" }).className).not.toContain("active");
-    fireEvent.click(within(rows[1]).getByRole("button", { name: "Office" }));
+    expect(rows[0]!.className).toContain("active");
+    expect(rows[1]!.className).not.toContain("active");
+    fireEvent.click(within(rows[1]!).getByRole("button", { name: "Office" }));
     expect(base.onPick).toHaveBeenCalledWith("bb");
-    expect(screen.getByText("This machine")).toBeTruthy();
   });
 
   it("shows no connection code, no sharing verbs and no per-row Control button (ADR-020)", () => {
@@ -164,13 +170,68 @@ describe("MachinesRail", () => {
     expect(screen.queryByText(/Sharing off/)).toBeNull();
     // No remote control of another one: not per row, not anywhere.
     expect(screen.queryByRole("button", { name: /Control/ })).toBeNull();
-    // This machine is one plain line: its name.
-    expect(screen.getByText("Office PC")).toBeTruthy();
   });
 
-  it("empty state is one line, and no caption explains the list", () => {
-    render(<MachinesRail {...base} machines={[]} />);
-    expect(screen.getByText(/No other machines yet/i)).toBeTruthy();
+  it("the rail is the machine names and nothing else — no header, no search, no caption (the owner's design, 2026-12-19)", () => {
+    const { container } = render(<MachinesRail {...base} machines={machines} />);
+    expect(container.querySelector("input")).toBeNull();
+    expect(screen.queryByLabelText("Search machines")).toBeNull();
+    // Every word a person can read in it is a machine's name.
+    expect(container.textContent).toBe("Mom's PCOffice");
+  });
+
+  it("this machine is the first box, with a switch of its own (the owner's request of 2026-12-19)", () => {
+    const onToggle = vi.fn();
+    render(
+      <MachinesRail
+        {...base}
+        machines={machines}
+        thisMachine={THIS_MACHINE}
+        listening={new Set([THIS_MACHINE.installation])}
+        onToggleListen={onToggle}
+      />,
+    );
+    const rows = within(screen.getByRole("list")).getAllByRole("listitem");
+    expect(rows.map((row) => row.querySelector(".rail-name")?.textContent)).toEqual([
+      "Office PC",
+      "Mom's PC",
+      "Office",
+    ]);
+    // Its name is a label — this machine has no page — and its switch is
+    // the box's one control, on from the first turn.
+    expect(within(rows[0]!).queryByRole("button", { name: "Office PC" })).toBeNull();
+    const own = within(rows[0]!).getByRole("button", { name: "Office PC: this machine's agent on" });
+    expect(own.textContent).toBe("on");
+    fireEvent.click(own);
+    // By this machine's own installation id.
+    expect(onToggle).toHaveBeenCalledWith("install-self", false);
+  });
+
+  it("this machine turned off reads off, red, like any other", () => {
+    render(
+      <MachinesRail
+        {...base}
+        machines={[]}
+        thisMachine={THIS_MACHINE}
+        listening={new Set()}
+        onToggleListen={vi.fn()}
+      />,
+    );
+    const own = screen.getByRole("button", { name: "Office PC: this machine's agent off" });
+    expect(own.textContent).toBe("off");
+    expect(own.className).toContain("off");
+  });
+
+  it("with no other machine in the account the rail is this machine's box — never an empty list", () => {
+    render(<MachinesRail {...base} machines={[]} thisMachine={THIS_MACHINE} />);
+    expect(screen.getByRole("list").textContent).toBe("Office PC");
+  });
+
+  it("empty: nothing is drawn, and no caption explains the list", () => {
+    const { container } = render(<MachinesRail {...base} machines={[]} />);
+    expect(container.querySelectorAll("li")).toHaveLength(0);
+    expect(container.textContent).toBe("");
+    expect(screen.queryByText(/No other machines yet/i)).toBeNull();
     // 2026-11-27 simplicity pass: the how-it-works sentences moved onto
     // the controls themselves (title tooltips) or went away.
     expect(screen.queryByText(/message or control/i)).toBeNull();
@@ -192,10 +253,15 @@ describe("AssistantPanel", () => {
     ...over,
   });
 
-  it("shows prompt starters when configured and idle", () => {
-    render(<AssistantPanel assistant={makeAssistant()} />);
-    expect(screen.getByText("Tell another machine's assistant what to do")).toBeTruthy();
-    expect(screen.getByText("Show me what's running on this machine")).toBeTruthy();
+  it("idle: the panel is its title and the composer — no tips, no status chip (the owner's design, 2026-12-19)", () => {
+    const { container } = render(<AssistantPanel assistant={makeAssistant()} />);
+    expect(screen.getByRole("complementary", { name: "Agent" })).toBeTruthy();
+    expect(screen.getByText("Agent")).toBeTruthy();
+    // Nothing is in the log before the first message, and nothing asks to
+    // be pressed: no starters, no ready chip.
+    expect(container.querySelector(".assistant-log")?.textContent).toBe("");
+    expect(container.querySelector(".starter, .chip")).toBeNull();
+    expect(screen.getByRole("button", { name: "Clear the conversation" })).toBeTruthy();
     expect(screen.getByPlaceholderText(/ask anything/i)).toBeTruthy();
   });
 
@@ -204,7 +270,7 @@ describe("AssistantPanel", () => {
     // ADR-020: no API-key input, no provider setup button, no model name.
     expect(document.querySelector('input[type="password"]')).toBeNull();
     expect(screen.queryByLabelText("Setup")).toBeNull();
-    expect(screen.getByText("ready")).toBeTruthy();
+    expect(screen.getByLabelText("Message the agent")).toHaveProperty("disabled", false);
   });
 
   it("asks for a sign-in when not configured and disables the composer", () => {
@@ -215,9 +281,10 @@ describe("AssistantPanel", () => {
         })}
       />,
     );
-    expect(screen.getByText(/Sign in to your account/)).toBeTruthy();
     expect(screen.queryByText(/API key/i)).toBeNull();
-    expect(screen.getByLabelText("Message the assistant")).toHaveProperty("disabled", true);
+    const composer = screen.getByLabelText("Message the agent");
+    expect(composer).toHaveProperty("disabled", true);
+    expect(composer).toHaveProperty("placeholder", "sign in to your account first");
   });
 
   it("renders the download-confirmation card with the three answers", () => {
@@ -228,7 +295,7 @@ describe("AssistantPanel", () => {
           confirm: {
             id: 7,
             question: "Allow downloading from example.com?",
-            detail: "The assistant wants to download https://example.com/a.zip",
+            detail: "The agent wants to download https://example.com/a.zip",
           },
           answerConfirm,
         })}
@@ -260,7 +327,7 @@ describe("AssistantPanel", () => {
     expect(screen.getByText("list my machines")).toBeTruthy();
     // A tool call reads as a plain-English line; the raw name and the
     // result stay on the row's tooltip (2026-11-27 simplicity pass).
-    const tool = screen.getByText("machines list");
+    const tool = screen.getByText("Lists the account's machines");
     expect(tool.closest(".tool-msg")?.getAttribute("title")).toBe(
       "machines_list: 1 trusted machine",
     );
@@ -268,7 +335,7 @@ describe("AssistantPanel", () => {
     expect(screen.getByText("provider down")).toBeTruthy();
   });
 
-  it("tool lines say what the assistant did, in plain words", () => {
+  it("tool lines say what the agent did, in plain words", () => {
     render(
       <AssistantPanel
         assistant={makeAssistant({
@@ -283,7 +350,7 @@ describe("AssistantPanel", () => {
     );
     expect(screen.getByText("Looks at this screen")).toBeTruthy();
     expect(screen.getByText("Runs a command")).toBeTruthy();
-    expect(screen.getByText("Waits for the other assistant's answer")).toBeTruthy();
+    expect(screen.getByText("Waits for the other agent's answer")).toBeTruthy();
     expect(screen.getByText("Sends a task to several machines")).toBeTruthy();
     // The raw result text is not printed as a second line.
     expect(screen.queryByText("exit code 0")).toBeNull();
@@ -303,21 +370,8 @@ describe("AssistantPanel", () => {
   });
 });
 
-describe("filterMachines (search)", () => {
-  const rows: MachineRow[] = [
-    { key: "aaaaaaaaaaaaaaaa", name: "Mom's PC", online: true, active: false, installation: "inst-a" },
-    { key: "bbbbbbbbbbbbbbbb", name: "Lab", online: false, active: false, installation: "inst-b" },
-  ];
-  it("matches name case-insensitively, key substrings, and clears on empty", () => {
-    expect(filterMachines(rows, "mom")).toHaveLength(1);
-    expect(filterMachines(rows, "BBBB")).toHaveLength(1);
-    expect(filterMachines(rows, "")).toHaveLength(2);
-    expect(filterMachines(rows, "zzz")).toHaveLength(0);
-  });
-});
-
 /** The agent box: the one box of a machine's page (ADR-020: the human
- * machine Conversation went with the engine). It carries the assistant
+ * machine Conversation went with the engine). It carries the agent
  * traffic only, and always sends with the agent flag. */
 describe("AgentChat", () => {
   const chatBinding = (
@@ -337,17 +391,17 @@ describe("AgentChat", () => {
   ];
 
   const type = (text: string) => {
-    const input = screen.getByLabelText("Instruction for their assistant") as HTMLInputElement;
+    const input = screen.getByLabelText("Instruction for their agent") as HTMLInputElement;
     fireEvent.change(input, { target: { value: text } });
     fireEvent.keyDown(input, { key: "Enter" });
   };
 
-  it("carries only the assistant traffic and always sends with the agent flag", () => {
+  it("carries only the agent traffic and always sends with the agent flag", () => {
     const chat = chatBinding(mixed);
     render(<AgentChat name="Office" chat={chat} />);
-    expect(screen.getByText("Office's assistant")).toBeTruthy();
-    expect(screen.getByText("you → their assistant")).toBeTruthy();
-    expect(screen.getByText("their assistant")).toBeTruthy();
+    expect(screen.getByText("Office's agent")).toBeTruthy();
+    expect(screen.getByText("you → their agent")).toBeTruthy();
+    expect(screen.getByText("their agent")).toBeTruthy();
     expect(screen.getByText("done, freed 3 GB")).toBeTruthy();
     // A person's lines are not the box's (they have no box any more).
     expect(screen.queryByText("hi mom")).toBeNull();
@@ -358,6 +412,6 @@ describe("AgentChat", () => {
 
   it("says its purpose in one short line when empty", () => {
     render(<AgentChat name="Office" chat={chatBinding()} />);
-    expect(screen.getByText(/Tell Office's assistant what to do/i)).toBeTruthy();
+    expect(screen.getByText(/Tell Office's agent what to do/i)).toBeTruthy();
   });
 });

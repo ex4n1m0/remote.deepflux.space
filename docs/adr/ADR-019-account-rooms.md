@@ -45,7 +45,11 @@ to it." — and to the proposal that followed ("The account key" below):
 
 2026-12-01, asked (after the account key was live) whether the sign-up's
 10-character password rule should be stronger, or use a list of blocked
-passwords: "only 10 characters rule is fine".
+passwords: "only 10 characters rule is fine". **Superseded on 2026-12-20:**
+"remember this is account secured, so security is only an issue if the
+account information is lost, make sure that is well secured, perhaps a
+strong password requirement" — the rule is now ADR-021's (12 characters or
+more, not the user name, rated very unguessable).
 
 ## Decision
 

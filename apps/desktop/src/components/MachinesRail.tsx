@@ -1,16 +1,27 @@
 /** Machines rail (ADR-005, simplified by ADR-009, re-sourced by ADR-013
  * P2): the IM-style left column and THE machine list — the account's
- * machines (the website account's), one row each, with the person's
+ * machines (the website account's), one box each, with the person's
  * per-machine "Agent Listens" switch. ADR-020: the remote-control engine
  * is gone, and with it the pairing list, the connection-code box and the
- * Control verbs — every row is a machine of the account, and its assistant
- * is the way to it. Also home to the pinned "This machine" line and the
- * account's human-chat card. */
-import { useState } from "react";
-import { HumanChatCard } from "./HumanChatCard";
+ * Control verbs — every box is a machine of the account, and its agent is
+ * the way to it.
+ *
+ * The owner's design (2026-12-19): every machine of the account, top to
+ * bottom, and nothing else. A machine is a box holding its name and one
+ * small switch that reads "on" (green) or "off" (red). No search, no
+ * header, no caption; the only other thing in the rail is the account's
+ * chat — one tile above the list. This machine itself is the first box
+ * (the owner's review the same day: an account with no other machine made
+ * the rail an empty box), with a switch of its own: off leaves this
+ * machine out of what the person asks from here — their agent then only
+ * reaches the other machines. Every switch in this list is this window's
+ * alone: it says what THIS machine's agent does, and binds no other
+ * machine of the account, which decides for itself. A machine last seen
+ * outside the heartbeat window has a dimmed name: the one sign of it
+ * here. */
 import { Icon } from "./Icon";
 import { ACCOUNT_ONLINE_WINDOW_MS } from "../types";
-import type { AccountMachine, HumanRoomState } from "../types";
+import type { AccountMachine } from "../types";
 
 /** ADR-019 step 4: a machine is addressed by its key — its connection
  * code, or, while the account's list names none, its installation id. The
@@ -38,7 +49,7 @@ export interface MachineRow {
 }
 
 /** The account's machines as rail rows — the one machine list. Self is not
- * a contact: the pinned "This machine" line is self (the `is_self` flag is
+ * a contact: it is the machine the person is at (the `is_self` flag is
  * authoritative; the installation id is the belt-and-braces filter for
  * older payloads). A machine the list names no code for is addressed by its
  * installation id — only while that is usable as one (the backend's own
@@ -67,20 +78,9 @@ export function machinesFromAccount(
   return rows;
 }
 
-/** Client-side search: case-insensitive name or key (code or installation
- * id) substring. */
-export function filterMachines(rows: MachineRow[], query: string): MachineRow[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return rows;
-  return rows.filter(
-    (m) => m.name.toLowerCase().includes(q) || m.key.toLowerCase().includes(q),
-  );
-}
-
 export function MachinesRail({
   machines,
-  thisName,
-  humanRoom,
+  thisMachine,
   humanRoomActive,
   onOpenHumanRoom,
   onPick,
@@ -88,54 +88,55 @@ export function MachinesRail({
   onToggleListen,
 }: {
   machines: MachineRow[];
-  /** This machine's display name. */
-  thisName: string | null;
-  /** ADR-013 D4/P3 human chat: the chat state for the rail card (null
-   * before the first state). Optional — the card renders only when the
+  /** This machine itself — the first box of the list, so the rail is never
+   * empty for a signed-in account. Its `key` and `installation` are this
+   * machine's installation id, the one its switch goes by. Null until the
+   * directory (or the local device name) has its name. */
+  thisMachine?: MachineRow | null;
+  /** ADR-013 D4/P3 human chat: the center pane is currently showing the
+   * account's chat. Optional — the chat's entry renders only where the
    * handler is wired (App), so the machine-list-only callers are
    * unchanged. */
-  humanRoom?: HumanRoomState | null;
   humanRoomActive?: boolean;
   onOpenHumanRoom?: () => void;
   onPick: (key: string) => void;
-  /** ADR-020 "Agent Listens": the account installations whose agent prompts
-   * to this machine's assistant may reach (by installation id), and the verb
-   * that turns one on (`on`) or off. Optional: the toggle renders only where
-   * it is wired, so other callers of the rail are unchanged. */
+  /** ADR-020 "Agent Listens": the account installations whose agent this
+   * machine's agent may hand tasks to (by installation id) — and this
+   * machine itself while the person has not turned it off — and the verb
+   * that turns one on (`on`) or off. Optional: the switch renders only
+   * where it is wired, so other callers of the rail are unchanged. */
   listening?: ReadonlySet<string>;
   onToggleListen?: (key: string, on: boolean) => void;
 }) {
-  const [query, setQuery] = useState("");
-
-  const visible = filterMachines(machines, query);
-  const filtering = query.trim().length > 0;
-
   return (
     <nav className="rail" aria-label="Machines">
-      <div className="rail-head">
-        <span>Machines</span>
-      </div>
-
-      <input
-        type="search"
-        className="rail-search"
-        value={query}
-        placeholder="Search"
-        aria-label="Search machines"
-        onChange={(e) => setQuery(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") setQuery("");
-        }}
-      />
-      {filtering ? (
-        <p className="hint" role="status">
-          {visible.length} machine{visible.length === 1 ? "" : "s"}
-        </p>
+      {onOpenHumanRoom ? (
+        // The account's chat: the one tile above the list. Pressed while the
+        // center pane shows the conversation.
+        <button
+          type="button"
+          className="ghost icon-btn rail-chat"
+          aria-label="Human chat"
+          aria-pressed={humanRoomActive ?? false}
+          onClick={onOpenHumanRoom}
+          title="The account's chat — the people signed in to this account talk here"
+        >
+          <Icon name="message" />
+        </button>
       ) : null}
 
       <ul className="rail-list">
-        {visible.map((m) => (
-          <MachineRowView
+        {thisMachine ? (
+          <MachineBox
+            row={thisMachine}
+            thisMachine
+            onPick={onPick}
+            listening={listening}
+            onToggleListen={onToggleListen}
+          />
+        ) : null}
+        {machines.map((m) => (
+          <MachineBox
             key={m.key}
             row={m}
             onPick={onPick}
@@ -144,72 +145,71 @@ export function MachinesRail({
           />
         ))}
       </ul>
-      {machines.length === 0 ? (
-        <p className="rail-empty muted">
-          No other machines yet — one appears here when it signs in to this account.
-        </p>
-      ) : null}
-
-      <div className="rail-this">
-        <div className="rail-head">
-          <span>This machine</span>
-        </div>
-        {thisName ? <strong>{thisName}</strong> : null}
-      </div>
-
-      {/* ADR-013 D4/P3: the humans-only E2E chat entry — a separate user
-       * surface below the machine list (no agent tool reads/posts rooms). */}
-      {onOpenHumanRoom ? (
-        <HumanChatCard
-          room={humanRoom ?? null}
-          active={humanRoomActive ?? false}
-          onOpen={onOpenHumanRoom}
-        />
-      ) : null}
     </nav>
   );
 }
 
-function MachineRowView({
+function MachineBox({
   row,
+  thisMachine,
   onPick,
   listening,
   onToggleListen,
 }: {
   row: MachineRow;
+  /** This machine's own box: its name is a label (it has no page — its
+   * agent is the panel on the right), and its switch is the person's own. */
+  thisMachine?: boolean;
   onPick: (key: string) => void;
   listening?: ReadonlySet<string>;
   onToggleListen?: (key: string, on: boolean) => void;
 }) {
   // ADR-020 "Agent Listens": the person's switch for a machine of the
-  // account. Off — and so not asked — until they turn it on here.
+  // account — on: this machine's agent may hand it tasks. Off, and so
+  // never asked, until they turn it on here. For THIS machine: on from the
+  // first run; off, the person's own agent leaves it out of what they ask.
   const listens = listening?.has(row.installation) ?? false;
   return (
-    <li className="rail-row-wrap">
-      <button
-        type="button"
-        className={`rail-row${row.active ? " active" : ""}`}
-        onClick={() => onPick(row.key)}
-        title="Open this machine"
-      >
-        <span className={`dot ${row.online ? "on" : "off"}`} aria-hidden="true" />
-        <span className="rail-name">{row.name}</span>
-      </button>
-      {onToggleListen ? (
-        // A toggle in the plain sense: one name, pressed = listening.
+    <li className={`rail-box${row.active ? " active" : ""}`}>
+      {thisMachine ? (
+        <span className="rail-name" title="This machine — you are here">
+          {row.name}
+        </span>
+      ) : (
         <button
           type="button"
-          className="ghost small rail-listen"
+          className={`rail-name${row.online ? "" : " offline"}`}
+          onClick={() => onPick(row.key)}
+          title="Open this machine"
+        >
+          {row.name}
+        </button>
+      )}
+      {onToggleListen ? (
+        // A toggle in the plain sense: the word is its state, pressed =
+        // on. The name carries the machine, so the switch is told apart
+        // from its neighbours' by assistive technology.
+        <button
+          type="button"
+          className={`rail-switch ${listens ? "on" : "off"}`}
           aria-pressed={listens}
+          aria-label={
+            thisMachine
+              ? `${row.name}: this machine's agent ${listens ? "on" : "off"}`
+              : `${row.name}: agent listens ${listens ? "on" : "off"}`
+          }
           onClick={() => onToggleListen(row.key, !listens)}
           title={
-            listens
-              ? "Agent listens: prompts to your assistant can reach this machine — click to stop that"
-              : "Agent listens is off: prompts to your assistant do not reach this machine — click to let them"
+            thisMachine
+              ? listens
+                ? "On: your agent acts on this machine too when you ask for every machine — click to leave this machine out"
+                : "Off: your agent leaves this machine out of what you ask from here — click to include it again"
+              : listens
+                ? "On: your agent may hand tasks to this machine — click to turn off"
+                : "Off: your agent hands this machine nothing — click to let it"
           }
         >
-          <Icon name="bot" size={12} />
-          Agent listens
+          {listens ? "on" : "off"}
         </button>
       ) : null}
     </li>

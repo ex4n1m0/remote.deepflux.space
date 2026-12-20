@@ -22,10 +22,13 @@
 //!   set. This adapter always sets it and translates:
 //!   wire value → monitor pixel ([`crate::normalized_to_px`], the M0
 //!   mapping) → virtual-desktop pixel (monitor origin offset) →
-//!   virtual-desktop normalized coordinate. The last step is the exact
-//!   inverse of the `(a + 1) * extent >> 16` decode the OS applies, so the
-//!   composition is pixel-exact under that convention and within one pixel
-//!   of any other rounding an OS build might use.
+//!   virtual-desktop normalized coordinate. The last step encodes the
+//!   pixel's centre, `floor((2p + 1) * 65536 / (2 * extent))`. Windows
+//!   decodes that coordinate as `floor(a * extent / 65536)` — measured
+//!   2026-12-20 on build 26300, where the encode this crate used to aim at
+//!   the pixel's upper edge put the pointer on `p - 1` — and the centre
+//!   decodes to `p` under that decode and under the `(a + 1) * extent >> 16`
+//!   one this crate had assumed, alike.
 //! * The monitor rectangle must be expressed in the same virtual-desktop
 //!   pixel space `GetSystemMetrics(SM_XVIRTUALSCREEN…)` reports. On
 //!   mixed-DPI systems the runtime must select monitors by their
@@ -610,10 +613,18 @@ fn key_event(scan_code: u16, extended: bool, state: ButtonState) -> INPUT {
 
 /// Wire `0..=65535` over one monitor axis → `MOUSEEVENTF_VIRTUALDESK`
 /// absolute coordinate over the same axis of the virtual desktop. Composes
-/// the M0 monitor decode with the exact inverse of the OS's
-/// `(a + 1) * extent >> 16` virtual-desktop decode:
-/// `a = ceil(px * 65536 / extent) - 1`, clamped. Axis extents are passed
-/// explicitly — x and y have different monitor/desktop extents in general.
+/// the M0 monitor decode with the encode of the pixel's centre:
+/// `a = floor((2p + 1) * 65536 / (2 * extent))` for virtual-desktop pixel
+/// `p`, clamped.
+///
+/// Windows decodes `a` as `floor(a * extent / 65536)` (measured 2026-12-20
+/// on build 26300: the old encode, `ceil(p * 65536 / extent) - 1`, aimed at
+/// the pixel's upper edge and landed every position on `p - 1`). The centre
+/// decodes to `p` under that decode for any edge Windows has, and under the
+/// `(a + 1) * extent >> 16` decode this crate once assumed for a desktop
+/// edge up to 32767 px. Axis
+/// extents are passed explicitly — x and y have different monitor/desktop
+/// extents in general.
 fn normalized_to_virtual_absolute(
     value: u16,
     monitor_offset: i32,
@@ -622,8 +633,8 @@ fn normalized_to_virtual_absolute(
 ) -> i32 {
     let px = i64::from(normalized_to_px(value, monitor_extent as u32)) + i64::from(monitor_offset);
     let extent = i64::from(desktop_extent);
-    let absolute = ((px * 65_536 + extent - 1) / extent - 1).clamp(0, 65_535);
-    absolute as i32
+    let absolute = (2 * px + 1) * 65_536 / (2 * extent);
+    absolute.clamp(0, 65_535) as i32
 }
 
 fn move_event(x: u16, y: u16, monitor: MonitorRect, vdesk: VirtualDesktop) -> INPUT {
@@ -809,10 +820,58 @@ mod tests {
         }
     }
 
-    /// The OS-side decode of a VIRTUALDESK absolute coordinate (the exact
-    /// formula the adapter's encode inverts).
-    fn virtual_absolute_to_px(absolute: i32, extent: i32) -> i64 {
+    /// The OS-side decode of a VIRTUALDESK absolute coordinate, as measured
+    /// through `SendInputSink` on Windows build 26300 (2026-12-20): with the
+    /// old encode, a position meant for pixel `p` put the pointer on
+    /// `p - 1`, on both axes — `floor(a * extent / 65536)`.
+    fn os_decode(absolute: i32, extent: i32) -> i64 {
+        (i64::from(absolute) * i64::from(extent)) >> 16
+    }
+
+    /// The decode this crate's tests long assumed, `(a + 1) * extent >> 16`.
+    /// The centre encode must land on its pixel under it as well.
+    fn edge_decode(absolute: i32, extent: i32) -> i64 {
         ((i64::from(absolute) + 1) * i64::from(extent)) >> 16
+    }
+
+    /// 2026-12-20, Windows build 26300: the old encode (`ceil(p * 65536 /
+    /// extent) - 1`, the inverse of an assumed `(a + 1) * extent >> 16`
+    /// decode) landed every position meant for pixel `p` on `p - 1`, on
+    /// both axes. The encode now aims at the pixel's centre, which decodes
+    /// to `p` under the measured decode and under the assumed one alike.
+    /// Pinned for every pixel of each extent, through the real encoder.
+    #[test]
+    fn every_pixel_encodes_to_its_own_centre_under_both_decodes() {
+        // A one-pixel "monitor" at p on a desktop `extent` wide: wire 0 is
+        // pixel p.
+        for extent in [1i32, 2, 3, 7, 100, 128, 1080, 1920, 3440, 5760] {
+            for p in 0..extent {
+                let encoded = normalized_to_virtual_absolute(0, p, 1, extent);
+                assert!(
+                    (0..=65_535).contains(&encoded),
+                    "extent {extent}, pixel {p}: {encoded}"
+                );
+                assert_eq!(
+                    os_decode(encoded, extent),
+                    i64::from(p),
+                    "measured decode, extent {extent}, pixel {p}"
+                );
+                assert_eq!(
+                    edge_decode(encoded, extent),
+                    i64::from(p),
+                    "assumed decode, extent {extent}, pixel {p}"
+                );
+            }
+        }
+        // What the old encode did, for the record: one short of the pixel,
+        // down to the top-left corner's neighbour.
+        let old = |p: i32, extent: i32| {
+            let extent = i64::from(extent);
+            (((i64::from(p) * 65_536 + extent - 1) / extent - 1) as i32).clamp(0, 65_535)
+        };
+        assert_eq!(os_decode(old(660, 3440), 3440), 659);
+        assert_eq!(os_decode(old(1, 3440), 3440), 0);
+        assert_eq!(os_decode(old(3439, 3440), 3440), 3438);
     }
 
     #[test]
@@ -838,22 +897,36 @@ mod tests {
             };
             let expect_x = normalized_to_px(wire.0, monitor.width as u32);
             let expect_y = normalized_to_px(wire.1, monitor.height as u32);
-            assert_eq!(
-                virtual_absolute_to_px(*dx, vdesk.width),
-                i64::from(expect_x),
-                "x decode mismatch for wire {wire:?}"
-            );
-            assert_eq!(
-                virtual_absolute_to_px(*dy, vdesk.height),
-                i64::from(expect_y),
-                "y decode mismatch for wire {wire:?}"
-            );
+            for decode in [os_decode, edge_decode] {
+                assert_eq!(
+                    decode(*dx, vdesk.width),
+                    i64::from(expect_x),
+                    "x decode mismatch for wire {wire:?}"
+                );
+                assert_eq!(
+                    decode(*dy, vdesk.height),
+                    i64::from(expect_y),
+                    "y decode mismatch for wire {wire:?}"
+                );
+            }
         }
-        // Corners pin exactly: monitor origin and last pixel.
+        // The monitor's origin pixel pins exactly. (The raw coordinate is
+        // no longer 0: the encode aims at the pixel's centre, 8 and 15 here,
+        // which both decodes read as pixel 0.)
         let Recorded::Move { dx, dy } = &batches[0][0] else {
             panic!("expected a move event");
         };
-        assert_eq!((*dx, *dy), (0, 0));
+        assert_eq!(
+            (os_decode(*dx, vdesk.width), os_decode(*dy, vdesk.height)),
+            (0, 0)
+        );
+        assert_eq!(
+            (
+                edge_decode(*dx, vdesk.width),
+                edge_decode(*dy, vdesk.height)
+            ),
+            (0, 0)
+        );
     }
 
     #[test]
@@ -871,11 +944,11 @@ mod tests {
             let wire_x = [0u16, 1, 100, 4_000, 32_767, 60_000, 65_535][i];
             let wire_y = (65_535 - wire_x) % 4096;
             assert_eq!(
-                virtual_absolute_to_px(*dx, vdesk.width),
+                os_decode(*dx, vdesk.width),
                 i64::from(normalized_to_px(wire_x, monitor.width as u32))
             );
             assert_eq!(
-                virtual_absolute_to_px(*dy, vdesk.height),
+                os_decode(*dy, vdesk.height),
                 i64::from(normalized_to_px(wire_y, monitor.height as u32))
             );
         }
@@ -1314,8 +1387,8 @@ mod tests {
             };
             // Decode is vdesk-relative: must land inside the desktop, and
             // inside the clamped monitor slice [-960, 1920) for x.
-            let px_x = virtual_absolute_to_px(*dx, 3840);
-            let px_y = virtual_absolute_to_px(*dy, 1080);
+            let px_x = os_decode(*dx, 3840);
+            let px_y = os_decode(*dy, 1080);
             assert!(
                 (960..3840).contains(&px_x),
                 "clamped monitor produced x {px_x}"

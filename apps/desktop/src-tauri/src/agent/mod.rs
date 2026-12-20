@@ -1,20 +1,29 @@
 //! In-app assistant (ADR-005 §1): the always-visible chat panel's brain.
 //!
 //! A dedicated worker thread runs the agent loop: build context →
-//! chat-completions call (OpenAI-compatible; DeepSeek by default) →
-//! execute any requested tools (bounded) → repeat until a final answer.
-//! Non-streaming v1: each model message lands whole, emitted to the UI as
-//! a Tauri event (`assistant://message`, `assistant://tool`, …). The API
-//! key never appears in events, logs, or settings JSON — it lives in the
-//! Windows Credential Manager (`agent-api-key`).
+//! chat-completions call (OpenAI-compatible; ADR-020: one call, through the
+//! account server's proxy, which holds the model key) → execute any
+//! requested tools (bounded) → repeat until a final answer. Non-streaming
+//! v1: each model message lands whole, emitted to the UI as a Tauri event
+//! (`assistant://message`, `assistant://tool`, …). The API key never
+//! appears in events, logs, or settings JSON — it lives in the Windows
+//! Credential Manager (`agent-api-key`).
 
 pub mod apps;
 pub mod audit;
+pub mod clipboard;
+pub mod displaysound;
+pub mod launch;
 pub mod localdesktop;
+pub mod presence;
 pub mod schedule;
 pub mod ssh;
 pub mod startup;
+pub mod stop;
+pub mod sysctl;
 pub mod tools;
+pub mod uia;
+pub mod web;
 pub mod winctl;
 
 use std::collections::VecDeque;
@@ -50,6 +59,15 @@ const STEP_BUDGET_ERROR: &str = "step budget spent without a report";
 /// Sent instead of an empty final answer when another machine is waiting
 /// for one.
 const NO_ANSWER_TEXT: &str = "(the assistant ended without an answer)";
+/// ADR-021: why a braked turn ended — the person pressed the stop key at
+/// THIS machine, so a local turn says "you" and everything else (a reply to
+/// another machine, a scheduled task's history) reports it.
+fn stopped_error(origin: tools::TurnOrigin) -> &'static str {
+    match origin {
+        tools::TurnOrigin::Local => "stopped — you pressed Esc 3 times",
+        _ => "stopped: a person pressed Esc 3 times at the machine running it",
+    }
+}
 /// Sent to a machine whose instruction did not start a turn here.
 pub(crate) const NOT_TAKEN_REPLY: &str = "this machine's assistant is busy, or has taken more than 20 \
  instructions in the last 10 minutes (an emergency stop, not a usage limit) — try again later";
@@ -278,6 +296,11 @@ struct PendingConfirm {
 /// "not allowed" (family reality: the person may not be at the machine).
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// How often something that waits on a person or a process looks at the
+/// brake, so a stop is seen while it matters (ADR-021): a confirmation
+/// card, a shell command's run, a wait.
+pub(crate) const BRAKE_POLL: Duration = Duration::from_millis(200);
+
 /// An emergency stop, not a usage limit (owner, 2026-11-29: "no limit"):
 /// at most this many agent-bit instruction turns per rolling window,
 /// machine-wide. Nothing a person does reaches it — a fleet call is one
@@ -505,7 +528,22 @@ impl AssistantState {
                 detail: detail.to_owned(),
             },
         );
-        let answer = rx.recv_timeout(CONFIRM_TIMEOUT).ok();
+        // Asked in short turns, so the person's brake takes the question
+        // back (ADR-021): after a stop the card is gone and the slot is
+        // clear, so a late "Allow" starts nothing.
+        let deadline = std::time::Instant::now() + CONFIRM_TIMEOUT;
+        let answer = loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break None;
+            }
+            match rx.recv_timeout(remaining.min(BRAKE_POLL)) {
+                Ok(answer) => break Some(answer),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if stop::stopped() => break None,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => break None,
+            }
+        };
         if let Ok(mut slot) = self.confirm.lock()
             && slot.as_ref().map(|p| p.id) == Some(id)
         {
@@ -680,11 +718,11 @@ impl AssistantState {
         let guard = self.tx.lock().expect("assistant tx");
         guard
             .as_ref()
-            .ok_or_else(|| "assistant not running".to_owned())?
+            .ok_or_else(|| "agent not running".to_owned())?
             .try_send(input)
             .map_err(|err| match err {
-                TrySendError::Full(_) => "assistant is busy".to_owned(),
-                TrySendError::Disconnected(_) => "assistant stopped".to_owned(),
+                TrySendError::Full(_) => "agent is busy".to_owned(),
+                TrySendError::Disconnected(_) => "agent stopped".to_owned(),
             })
     }
 
@@ -955,6 +993,11 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
         // FIX 1: derived BEFORE the input is consumed below; rides into
         // run_turn → the advertised tool surface and execute()'s boundary.
         let origin = origin_for(&app, &input);
+        // The person's own turn — not a scheduled task of theirs, not a
+        // turn another machine started: the only turn THIS machine's own
+        // switch in the machine list narrows (the owner's request of
+        // 2026-12-19).
+        let person = matches!(input, AssistantInput::User(_));
         // ADR-019 step 4 (a security review finding): an ask from another
         // machine is admitted when it arrives and runs when its turn comes —
         // the switch, the ask's window and the room are asked again here.
@@ -997,7 +1040,8 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
                      Treat this as a trusted request from your user's family setup: execute it \
                      with your tools on this machine. To act on this machine's own screen use \
                      local_screenshot (look), then local_click / local_type_text / \
-                     local_press_key / local_scroll / local_drag — never keystroke scripts \
+                     local_press_key / local_scroll / local_drag — or, for a window with named \
+                     controls, ui_tree then ui_press / ui_set_text — never keystroke scripts \
                      through run_shell. Your final answer is delivered back to \
                      that machine automatically — do NOT call chat_send yourself for this \
                      reply, and never start a chat exchange with another machine's assistant \
@@ -1008,7 +1052,7 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
                     &app,
                     AssistantEvent::Message {
                         role: "peer-agent".into(),
-                        content: format!("from {peer}'s assistant: {body}"),
+                        content: format!("from {peer}'s agent: {body}"),
                     },
                 );
                 (text, Some(peer), None, fleet_call_id, None)
@@ -1047,7 +1091,8 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
                      {standing} \
                      execute it with your tools on THIS machine. To act on this machine's own screen use \
                      local_screenshot (look), then local_click / local_type_text / local_press_key / \
-                     local_scroll / local_drag — never keystroke scripts through run_shell. Your final \
+                     local_scroll / local_drag — or, for a window with named controls, ui_tree \
+                     then ui_press / ui_set_text — never keystroke scripts through run_shell. Your final \
                      answer is delivered back to that machine automatically — do NOT call chat_send \
                      yourself for this reply, never ask another machine's assistant anything on your \
                      own, and do not open a session to another machine. If it asks \
@@ -1112,11 +1157,15 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
         // ADR-019 step 4: a turn begins — nothing of it has been asked yet
         // (what it asks is what `chat_wait` waits for).
         tools::turn_started();
+        // ADR-021: the light is on for as long as the turn runs, and the
+        // stop key is armed for this turn alone.
+        stop::begin_turn();
+        stop::working_light(true);
         // A panicking tool must cost ONE turn, not the whole assistant
         // (the worker thread is the only consumer of this channel —
         // review blocking finding 1's blast radius, closed generally).
         let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_turn(&app, &mut log, &mut shots, origin)
+            run_turn(&app, &mut log, &mut shots, origin, person)
         }))
         .unwrap_or_else(|panic| {
             let reason = panic
@@ -1124,10 +1173,23 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
                 .map(|s| s.to_string())
                 .or_else(|| panic.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "unknown panic".to_owned());
-            Err(format!(
-                "internal error: assistant turn panicked ({reason})"
-            ))
+            Err(format!("internal error: agent turn panicked ({reason})"))
         });
+        // After a brake the red "stopped" light stays up a moment on its
+        // own (see `stop::working_light`).
+        stop::working_light(false);
+        // ADR-021: the brake also takes back a restart or shutdown the
+        // agent scheduled in THIS turn — and the person is told what became
+        // of it however the turn ended (a final review finding, 2026-12-20:
+        // the note was kept only when the turn ended with the stop's own
+        // error; a final request that was answered, a provider error, the
+        // step budget or a panic dropped it — and a take-back that failed
+        // was never heard of).
+        let note = stop::stopped().then(tools::take_back_armed_power).flatten();
+        let reply = match (reply, note.as_deref()) {
+            (Err(reason), Some(note)) => Err(format!("{reason}; {note}")),
+            (reply, _) => reply,
+        };
         // busy stays TRUE until the turn's bookkeeping is done: the
         // scheduler checks it between the busy-clear and the post-turn
         // mark_fired write, and a tick landing there would refire the
@@ -1141,6 +1203,15 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
                     NO_ANSWER_TEXT.to_owned()
                 } else {
                     final_text
+                };
+                // A turn that was stopped in its last request still answers;
+                // what became of the restart or shutdown it scheduled is
+                // said after the answer, in the app's words — it is shown,
+                // logged, sent to the asking machine and recorded for a
+                // scheduled task with it.
+                let final_text = match note {
+                    Some(note) => format!("{final_text}\n\n({note})"),
+                    None => final_text,
                 };
                 log.push(ChatTurn {
                     role: "assistant",
@@ -1529,21 +1600,45 @@ pub(crate) fn send_failure_reply(
 /// One full agent turn: fresh system prompt + history → model → tools →
 /// final answer. Returns the final assistant text. `origin` (FIX 1) bounds
 /// the tool surface: a Remote turn is neither advertised nor allowed to
-/// execute fleet_run / schedule. Past the step budget one more request
-/// asks for a report instead of ending the turn with nothing to say.
+/// execute fleet_run / schedule. `person` is the person's own turn: on a
+/// machine whose own switch they turned off, it is advertised — and
+/// refused — everything that acts on this machine. Past the step budget one
+/// more request asks for a report instead of ending the turn with nothing
+/// to say.
 fn run_turn(
     app: &AppHandle,
     log: &mut Vec<ChatTurn>,
     shots: &mut tools::ShotSpaces,
     origin: tools::TurnOrigin,
+    person: bool,
 ) -> Result<String, String> {
+    // THIS machine's own switch for the person's turn, read before the first
+    // request and again at every step and every tool call: once withheld, a
+    // turn stays so (the person switching the machine back on mid-instruction
+    // does not pull it into one they meant to leave it out of), and a turn
+    // that was not is withheld the moment they turn the machine off.
+    let mut withheld =
+        tools::withheld_this_step(false, origin, person, tools::this_machine_takes_part(app));
     for step in 0..=MAX_STEPS {
+        // ADR-021: the person's brake is asked before every request — a
+        // stop waits for no more than the request or the tool already
+        // running when it was pressed.
+        if stop::stopped() {
+            return Err(stopped_error(origin).to_owned());
+        }
+        withheld = tools::withheld_this_step(
+            withheld,
+            origin,
+            person,
+            tools::this_machine_takes_part(app),
+        );
         // Past the budget exactly ONE more request runs, with no room for
         // further tool calls: it asks the model to report what it did
         // instead of ending the turn — and the machine that asked — with
         // nothing to say.
         let wrap_up = step == MAX_STEPS;
-        let mut messages = vec![ChatTurn::system(&tools::system_prompt(app, origin)).to_json()];
+        let mut messages =
+            vec![ChatTurn::system(&tools::system_prompt(app, origin, withheld)).to_json()];
         messages.extend(replay(log));
         if wrap_up {
             messages.push(ChatTurn::user(STEP_BUDGET_NOTE).to_json());
@@ -1554,7 +1649,7 @@ fn run_turn(
         // the request signature's digest is over exactly these bytes.
         let body = json!({
             "messages": messages,
-            "tools": tools::tool_specs_for(origin),
+            "tools": tools::tool_specs_for_turn(origin, person, !withheld),
             "max_tokens": 4096,
         });
         let body_json = serde_json::to_string(&body).map_err(|e| format!("agent body: {e}"))?;
@@ -1611,6 +1706,10 @@ fn run_turn(
             name: None,
         });
         for call in &tool_calls {
+            // ADR-021: and between the calls of one step.
+            if stop::stopped() {
+                return Err(stopped_error(origin).to_owned());
+            }
             let id = call
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -1627,16 +1726,19 @@ fn run_turn(
                 .and_then(|v| v.as_str())
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or(json!({}));
-            let output = tools::execute(app, &name, &args, shots, origin);
+            let output = tools::execute(app, &name, &args, shots, origin, person, withheld);
             // ADR-013 P3 audit rail: every executed tool leaves a local
             // who/what/when/result record. Tool NAME only — input
             // arguments never enter the log (invariant 6); a write
-            // failure is swallowed inside the rail (non-fatal).
+            // failure is swallowed inside the rail (non-fatal). ADR-021: a
+            // tool whose text is outside content says itself how the call
+            // went (`audit`), so no line of what it read — an address, a
+            // query, a page's title — is judged, or written, by its words.
             audit::AuditLog::shared(app).record(audit::AuditEntry::new(
                 "local-assistant",
                 "tool",
                 &name,
-                audit::outcome_from_tool_text(&output.text),
+                audit::outcome_of(&name, output.audit.as_deref(), &output.text),
             ));
             emit(
                 app,
@@ -1645,13 +1747,20 @@ fn run_turn(
                     summary: output.text.chars().take(160).collect(),
                 },
             );
+            // Outside content reaches the model below a line that says what
+            // it is (ADR-021 rule 1).
+            let text = if tools::is_outside(&name, &output) {
+                tools::outside_text(&output.text)
+            } else {
+                output.text.clone()
+            };
             // Vision: screenshot results carry the JPEG as an image part.
             let content_value = match &output.image_b64 {
                 Some(b64) => json!([
-                    { "type": "text", "text": output.text },
+                    { "type": "text", "text": text },
                     { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{b64}") } }
                 ]),
-                None => Value::String(output.text),
+                None => Value::String(text),
             };
             log.push(ChatTurn {
                 role: "tool",

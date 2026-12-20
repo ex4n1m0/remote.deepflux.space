@@ -169,6 +169,22 @@ pub fn outcome_from_tool_text(text: &str) -> String {
     }
 }
 
+/// The outcome of one tool call for the rail. `given` is what the tool's
+/// arm knows of its own call (ADR-021: a tool whose text is outside content
+/// says how the call went itself — no word of that text is judged, or
+/// written). Without it, one shape more is known on top of
+/// [`outcome_from_tool_text`]: an arm's "<tool> requires …" is an argument
+/// error answered before anything ran, not a success.
+pub fn outcome_of(tool: &str, given: Option<&str>, text: &str) -> String {
+    match given {
+        Some(outcome) => outcome.to_owned(),
+        None if text.starts_with(&format!("{tool} requires")) => {
+            format!("error:{tool} needs its arguments")
+        }
+        None => outcome_from_tool_text(text),
+    }
+}
+
 /// Bound a caller-supplied field (chars, so no panic mid-multibyte-char).
 fn clip(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
@@ -202,6 +218,43 @@ mod tests {
             action: action.to_owned(),
             outcome: "ok".to_owned(),
         }
+    }
+
+    #[test]
+    fn what_the_arm_knows_wins_and_a_missing_argument_is_an_error() {
+        // A page read whose title says "failed": the call succeeded.
+        assert_eq!(
+            outcome_of("web_read", Some("ok"), "https://x.test — Sign in failed\n…"),
+            "ok"
+        );
+        assert_eq!(
+            outcome_of(
+                "web_search",
+                Some("error:web_search failed"),
+                "web_search failed: …"
+            ),
+            "error:web_search failed"
+        );
+        // Without the arm's word: "<tool> requires …" is an argument error,
+        // and everything else is read from the text as before.
+        assert_eq!(
+            outcome_of("local_click", None, "local_click requires {\"x\": ...}"),
+            "error:local_click needs its arguments"
+        );
+        assert_eq!(outcome_of("run_shell", None, "exit code 0"), "ok");
+        assert_eq!(
+            outcome_of(
+                "local_click",
+                None,
+                "local_click: not done: that point is inside"
+            ),
+            "denied"
+        );
+        // Another tool's "requires" line is not this tool's.
+        assert_eq!(
+            outcome_of("local_move", None, "local_click requires {\"x\": ...}"),
+            "ok"
+        );
     }
 
     #[test]

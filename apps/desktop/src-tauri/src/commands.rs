@@ -207,13 +207,17 @@ pub fn account_directory_machines(
 
 // -- Agent Listens (ADR-020) ------------------------------------------------
 
-/// ADR-020: at most this many machines listen at once — a bound on the saved
-/// map, far above any fleet's size.
-const AGENT_LISTENS_MAX: usize = 256;
-
-/// The machines (by installation id) whose Agent Listens is on here, sorted.
+/// The machines (by installation id) whose switch is on here, sorted: the
+/// other machines the person turned on, and this machine itself from the
+/// first run until they turn it off (the owner's request of 2026-12-19).
 fn listening_now(app: &AppHandle) -> Vec<String> {
     let services = app.state::<AppServices>();
+    let own = match services.swarm.current() {
+        crate::swarm::SwarmState::Joined {
+            installation_id, ..
+        } => Some(installation_id),
+        _ => None,
+    };
     let store = services
         .store
         .lock()
@@ -225,12 +229,19 @@ fn listening_now(app: &AppHandle) -> Vec<String> {
         .filter(|(_, on)| **on)
         .map(|(installation, _)| installation.clone())
         .collect();
+    if let Some(installation) = own
+        && crate::agent::tools::this_machine_on(&store.settings().agent_listens, &installation)
+    {
+        saved.push(installation);
+    }
     saved.sort();
+    saved.dedup();
     saved
 }
 
 /// ADR-020 "Agent Listens": the machines of this account (by installation
-/// id) whose agent prompts given to THIS machine's assistant may reach.
+/// id) this machine's agent may hand tasks to — and this machine itself
+/// while the person has not turned it off.
 #[tauri::command]
 pub fn agent_listen_list(app: AppHandle) -> CmdResult<Vec<String>> {
     Ok(listening_now(&app))
@@ -238,33 +249,46 @@ pub fn agent_listen_list(app: AppHandle) -> CmdResult<Vec<String>> {
 
 /// ADR-020 "Agent Listens": turn the person's per-machine switch on or off.
 /// `key` is the machine's own key as the machine list shows it (the same the
-/// tools take as `code`). On: the machine is remembered as listening. Off:
-/// its entry is removed — off is the absence, so a machine nobody turned on
-/// is never asked. An unknown key, and this machine's own row, are refused
-/// and change nothing. Returns the list as it is now, so the window needs
-/// no event to show it.
+/// tools take as `code`), or — for THIS machine's own switch — its
+/// installation id. On: the machine is remembered as listening. Off: its
+/// entry is removed — off is the absence, so a machine nobody turned on is
+/// never asked (this machine's off is kept as an entry: for it, absence
+/// means on). An unknown key is refused and changes nothing. The switch is
+/// this machine's alone: it says what THIS machine's agent does, and binds
+/// no other machine. Returns the list as it is now, so the window needs no
+/// event to show it.
 #[tauri::command]
 pub fn agent_listen_set(app: AppHandle, key: String, on: bool) -> CmdResult<Vec<String>> {
     let services = app.state::<AppServices>();
-    // `machine_by_key` answers another machine of this account only.
-    let Some(machine) = services.account_directory.machine_by_key(&key) else {
-        return Err("that is not a machine of this account".to_owned());
+    let key = key.trim();
+    // This machine's own switch is by its installation id — `machine_by_key`
+    // answers another machine of this account only.
+    let this = match services.swarm.current() {
+        crate::swarm::SwarmState::Joined {
+            installation_id, ..
+        } if !installation_id.is_empty() && installation_id.eq_ignore_ascii_case(key) => {
+            Some(installation_id)
+        }
+        _ => None,
     };
-    let installation = machine.installation_id;
+    let this_machine = this.is_some();
+    let installation = match this {
+        Some(installation) => installation,
+        None => {
+            services
+                .account_directory
+                .machine_by_key(key)
+                .ok_or_else(|| "that is not a machine of this account".to_owned())?
+                .installation_id
+        }
+    };
     let mut store = services
         .store
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut next = store.settings().clone();
-    if on {
-        if !next.agent_listens.contains_key(&installation)
-            && next.agent_listens.len() >= AGENT_LISTENS_MAX
-        {
-            return Err("too many machines listen already — turn one off first".to_owned());
-        }
-        next.agent_listens.insert(installation, true);
-    } else {
-        next.agent_listens.remove(&installation);
+    if !crate::agent::tools::set_switch(&mut next.agent_listens, &installation, on, this_machine) {
+        return Err("too many machines listen already — turn one off first".to_owned());
     }
     store.update_settings(next).map_err(|e| e.to_string())?;
     drop(store);

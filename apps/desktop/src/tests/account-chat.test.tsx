@@ -204,7 +204,7 @@ describe("the account's chat opens with the sign-in (ADR-020)", () => {
     await screen.findByRole("heading", { name: "Human chat" });
     expect(rail()).toBeTruthy();
     expect(screen.getByRole("menubar", { name: "Application menu" })).toBeTruthy();
-    expect(screen.getByText(/Room is connecting…/)).toBeTruthy();
+    expect(screen.getByText(/The chat is connecting…/)).toBeTruthy();
     noRoomWordAnywhere();
     // The chat started by itself: no verb was pressed for it.
     expect(api.roomsRotate).not.toHaveBeenCalled();
@@ -257,14 +257,14 @@ describe("the account's chat opens with the sign-in (ADR-020)", () => {
     expect(rail()).toBeNull();
   });
 
-  it("Close hides the chat for the machine page; the rail's Open chat brings it back", async () => {
+  it("Close hides the chat for the machine page; the rail's chat icon brings it back", async () => {
     vi.mocked(api.roomsState).mockResolvedValue(roomJoined);
     render(<App />);
     await screen.findByRole("heading", { name: "Human chat" });
     fireEvent.click(screen.getByRole("button", { name: "Close human chat" }));
     expect(chatHeading()).toBeNull();
     expect(screen.getByRole("heading", { name: "Pick a machine" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Open chat" }));
+    fireEvent.click(screen.getByRole("button", { name: "Human chat" }));
     expect(chatHeading()).toBeTruthy();
   });
 
@@ -332,7 +332,7 @@ describe("the account's chat opens with the sign-in (ADR-020)", () => {
     expect(screen.getByText(SERVER_SENTENCE)).toBeTruthy();
     expect(screen.getByText(SERVER_HINT)).toBeTruthy();
     // Not the generic line of a chat that is merely not ready.
-    expect(screen.queryByText(/Room is unavailable…/)).toBeNull();
+    expect(screen.queryByText(/The chat is connecting…/)).toBeNull();
     noRoomWordAnywhere();
     expect(rail()).toBeTruthy();
   });

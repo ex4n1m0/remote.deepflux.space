@@ -2,14 +2,19 @@
  * humans-only E2E chat. Reuses the machine Conversation styling (the
  * `.conversation` / `.chat-msg` / `.conversation-compose` tokens) but is a
  * SEPARATE surface — room messages never mix with machine chat, and no agent
- * tool reads or posts here (D4). The epoch indicator shows the current key
- * epoch and bumps on a rotation; only the host can rotate. ADR-020: the
- * chat is the account's own room, started by the sign-in — there is no
- * word to type, no other room to move to, and nothing to leave (it ends
- * with the account). A chat node that could not start on this machine says
- * so in one sentence, with the node's reason as the smaller line under it;
- * so does a server without the chat hub, at once; and a chat that stays not
- * ready for another reason says so once the wait is long (ADR-019). */
+ * tool reads or posts here (D4). The key epoch is tracked in the state (it
+ * keys the lines) and bumps on a rotation; only the host can rotate — and
+ * since the owner's design of 2026-12-19 neither it nor the node's stage
+ * word ("founding", "hosting") is shown: a person reading them learns
+ * nothing. Nor is a member count (their review the same day): it counted
+ * the chat layer's peers, which read "3 members" for an account with one
+ * machine. ADR-020: the chat is the account's own room, started by the
+ * sign-in — there is no word to type, no other room to move to, and
+ * nothing to leave (it ends with the account). A chat node that could not
+ * start on this machine says so in one sentence, with the node's reason as
+ * the smaller line under it; so does a server without the chat hub, at
+ * once; and a chat that stays not ready for another reason says so once
+ * the wait is long (ADR-019). */
 
 import { useEffect, useRef, useState } from "react";
 import type { HumanRoomsBinding } from "../hooks/useHumanRooms";
@@ -137,19 +142,6 @@ export function HumanRoomConversation({
       <div className="human-room-head">
         <div className="human-room-title">
           <h2>Human chat</h2>
-          <span className="chip chip-neutral human-epoch" title="Current key epoch — bumps when the host rotates the room key">
-            epoch {state?.epoch ?? 0}
-          </span>
-          {joined ? (
-            <span className="chip chip-neutral" role="status">
-              {state?.status ?? "connecting"}
-            </span>
-          ) : null}
-          {joined ? (
-            <span className="muted small">
-              {(state?.peers.length ?? 0)} member{(state?.peers.length ?? 0) === 1 ? "" : "s"}
-            </span>
-          ) : null}
         </div>
         {/* The header's verbs: the host's key rotation, and Close (the
             chat ends with the account — ADR-020: nothing to leave). */}
@@ -219,8 +211,10 @@ export function HumanRoomConversation({
         </p>
       ) : /* a deferred move's sentence sits in the log; nothing else */ deferred ? null : joined &&
         !ready ? (
-        <p className="hint human-room-status" role="status">
-          {`Room is ${state?.status ?? "connecting"}… messages can be sent once it's ready.`}
+        /* One plain sentence while the node is still joining: its stage
+         * word (searching, founding…) is on the tooltip, for diagnosis. */
+        <p className="hint human-room-status" role="status" title={state?.status}>
+          The chat is connecting… messages can be sent once it's ready.
         </p>
       ) : lastLog ? (
         <p className="hint human-room-status" role="status">

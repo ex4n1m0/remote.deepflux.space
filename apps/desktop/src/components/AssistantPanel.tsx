@@ -1,21 +1,13 @@
-/** Assistant panel (ADR-005): the always-visible right rail. Shows the
- * chat log (user / assistant / tool cards) and the composer. ADR-020: no
- * provider setup here or anywhere — the one model key and the model are
- * the account server's; the agent is ready once this machine is signed in. */
+/** Agent panel (ADR-005): the always-visible right rail. Shows the chat
+ * log (user / agent / tool cards) and the composer — and nothing else until
+ * there is something to show (the owner's design, 2026-12-19: no tips, no
+ * status chip, and it is called Agent). ADR-020: no provider setup here or
+ * anywhere — the one model key and the model are the account server's; the
+ * agent is ready once this machine is signed in. */
 import { useEffect, useRef, useState } from "react";
 import type { AssistantBinding } from "../hooks/useAssistant";
 import { Icon } from "./Icon";
 import type { IconName } from "./Icon";
-
-/** One-tap tasks: each says exactly what will happen, and each names a
- * thing the assistant can really do (ADR-020: connecting to a machine and
- * sharing a screen are gone). */
-const STARTERS: ReadonlyArray<{ icon: IconName; text: string }> = [
-  { icon: "bot", text: "Tell another machine's assistant what to do" },
-  { icon: "terminal", text: "Show me what's running on this machine" },
-  { icon: "file", text: "Find a file for me" },
-  { icon: "sparkle", text: "What can you do here?" },
-];
 
 const THIS_SCREEN = "this screen";
 
@@ -38,10 +30,56 @@ export function toolLine(name: string): { icon: IconName; label: string } {
       return { icon: "keyboard", label: "Presses a key on this machine" };
     case "local_wait":
       return { icon: "clock", label: "Waits" };
+    case "local_move":
+      return { icon: "pointer", label: `Moves the pointer on ${THIS_SCREEN}` };
+    case "monitors_list":
+      return { icon: "monitor", label: "Lists the displays" };
+    case "ui_tree":
+      return { icon: "list", label: "Reads a window's controls" };
+    case "ui_find":
+      return { icon: "search", label: "Finds a control in a window" };
+    case "ui_press":
+      return { icon: "pointer", label: "Presses a control" };
+    case "ui_set_text":
+      return { icon: "keyboard", label: "Types into a control" };
+    case "window_arrange":
+      return { icon: "monitor", label: "Moves or resizes a window" };
+    case "open":
+      return { icon: "link", label: "Opens a file, app or address" };
+    case "clipboard_get":
+      return { icon: "copy", label: "Reads the clipboard" };
+    case "clipboard_set":
+      return { icon: "copy", label: "Copies to the clipboard" };
+    case "volume":
+      return { icon: "sliders", label: "Sets the volume" };
+    case "brightness":
+      return { icon: "sliders", label: "Sets the brightness" };
+    case "display_mode":
+      return { icon: "monitor", label: "Changes the display mode" };
+    case "screen_warmth":
+      return { icon: "sliders", label: "Sets the screen warmth" };
+    case "session_state":
+      return { icon: "users", label: "Checks who is at this machine" };
+    case "system_status":
+      return { icon: "list", label: "Checks this machine's status" };
+    case "service_list":
+      return { icon: "list", label: "Lists services" };
+    case "service_start":
+      return { icon: "power", label: "Starts a service" };
+    case "service_stop":
+      return { icon: "power", label: "Stops a service" };
+    case "wifi":
+      return { icon: "link", label: "Changes the Wi-Fi" };
+    case "bluetooth":
+      return { icon: "link", label: "Turns Bluetooth on or off" };
+    case "web_read":
+      return { icon: "link", label: "Reads a web page" };
+    case "web_search":
+      return { icon: "search", label: "Searches the web" };
     case "chat_send":
       return { icon: "send", label: "Sends a message" };
     case "chat_wait":
-      return { icon: "clock", label: "Waits for the other assistant's answer" };
+      return { icon: "clock", label: "Waits for the other agent's answer" };
     case "chat_read":
       return { icon: "message", label: "Reads the chat" };
     case "fleet_run":
@@ -94,6 +132,31 @@ export function toolLine(name: string): { icon: IconName; label: string } {
       return { icon: "clock", label: "Schedules a task" };
     case "ask_the_human":
       return { icon: "users", label: "Asks you" };
+    // The rest of what the agent is advertised (`tests/tool-lines.test.ts`
+    // holds this switch to the tool list): before, these showed as their
+    // raw names.
+    case "machines_list":
+      return { icon: "users", label: "Lists the account's machines" };
+    case "settings_get":
+      return { icon: "sliders", label: "Reads this app's settings" };
+    case "settings_set":
+      return { icon: "sliders", label: "Changes this app's settings" };
+    case "windows_update_check":
+      return { icon: "refresh", label: "Checks for Windows updates" };
+    case "windows_update_install":
+      return { icon: "refresh", label: "Installs Windows updates" };
+    case "local_task":
+      return { icon: "terminal", label: "Runs a maintenance task" };
+    case "schedule_list":
+      return { icon: "clock", label: "Lists scheduled tasks" };
+    case "schedule_remove":
+      return { icon: "clock", label: "Removes a scheduled task" };
+    case "startup_list":
+      return { icon: "list", label: "Lists startup programs" };
+    case "startup_toggle":
+      return { icon: "power", label: "Turns a startup program on or off" };
+    case "download_cancel":
+      return { icon: "download", label: "Cancels a download" };
     default:
       return { icon: "tool", label: name.replaceAll("_", " ") };
   }
@@ -120,15 +183,9 @@ export function AssistantPanel({ assistant }: { assistant: AssistantBinding }) {
   const configured = assistant.status?.configured ?? false;
 
   return (
-    <aside className="assistant" aria-label="Assistant">
+    <aside className="assistant" aria-label="Agent">
       <header className="assistant-head">
-        <span className="assistant-title">Assistant</span>
-        {assistant.status ? (
-          <span className={`chip ${configured ? "chip-good" : "chip-warn"}`}>
-            <span className="chip-dot" aria-hidden="true" />
-            {configured ? "ready" : "sign in"}
-          </span>
-        ) : null}
+        <span className="assistant-title">Agent</span>
       </header>
 
       {assistant.confirm ? (
@@ -162,73 +219,50 @@ export function AssistantPanel({ assistant }: { assistant: AssistantBinding }) {
         </div>
       ) : null}
 
-      {!configured ? (
-        <div className="assistant-setup">
-          <p className="muted">Sign in to your account to use the assistant.</p>
-        </div>
-      ) : null}
-
+      {/* Nothing is drawn before the first message: an idle panel is its
+       * title and the composer. */}
       <div className="assistant-log" ref={logRef}>
-        {assistant.messages.length === 0 ? (
-          <div className="assistant-empty">
-            <div className="starter-col">
-              {STARTERS.map((s) => (
-                <button
-                  key={s.text}
-                  type="button"
-                  className="starter"
-                  onClick={() => void assistant.send(s.text)}
-                  disabled={!configured}
-                >
-                  <Icon name={s.icon} />
-                  {s.text}
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : (
-          assistant.messages.map((m) => {
-            if (m.kind === "user") {
-              return (
-                <div key={m.id} className="msg user">
-                  {m.content}
-                </div>
-              );
-            }
-            if (m.kind === "assistant") {
-              return (
-                <div key={m.id} className="msg assistant-msg">
-                  {m.content}
-                </div>
-              );
-            }
-            if (m.kind === "tool") {
-              const line = toolLine(m.name);
-              return (
-                <div
-                  key={m.id}
-                  className="msg tool-msg"
-                  title={`${m.name}: ${m.summary}`}
-                  data-tool={m.name}
-                >
-                  <Icon name={line.icon} />
-                  <span className="tool-name">{line.label}</span>
-                </div>
-              );
-            }
+        {assistant.messages.map((m) => {
+          if (m.kind === "user") {
             return (
-              <div key={m.id} className="msg error-msg" role="alert">
-                <span className="err-glyph" aria-hidden="true">
-                  <Icon name="alert" />
-                </span>
-                <span className="err-body">
-                  <b>Something went wrong</b>
-                  {m.message}
-                </span>
+              <div key={m.id} className="msg user">
+                {m.content}
               </div>
             );
-          })
-        )}
+          }
+          if (m.kind === "assistant") {
+            return (
+              <div key={m.id} className="msg assistant-msg">
+                {m.content}
+              </div>
+            );
+          }
+          if (m.kind === "tool") {
+            const line = toolLine(m.name);
+            return (
+              <div
+                key={m.id}
+                className="msg tool-msg"
+                title={`${m.name}: ${m.summary}`}
+                data-tool={m.name}
+              >
+                <Icon name={line.icon} />
+                <span className="tool-name">{line.label}</span>
+              </div>
+            );
+          }
+          return (
+            <div key={m.id} className="msg error-msg" role="alert">
+              <span className="err-glyph" aria-hidden="true">
+                <Icon name="alert" />
+              </span>
+              <span className="err-body">
+                <b>Something went wrong</b>
+                {m.message}
+              </span>
+            </div>
+          );
+        })}
         {assistant.busy ? (
           <div className="msg assistant-msg pending" aria-live="polite">
             working…
@@ -248,17 +282,17 @@ export function AssistantPanel({ assistant }: { assistant: AssistantBinding }) {
               void submit();
             }
           }}
-          aria-label="Message the assistant"
+          aria-label="Message the agent"
         />
         <div className="row compose-actions">
           <button
             type="button"
-            className="ghost small"
+            className="ghost small icon-btn"
             onClick={() => void assistant.reset()}
             title="Clear the conversation"
+            aria-label="Clear the conversation"
           >
             <Icon name="x" />
-            Clear
           </button>
           <button
             type="button"

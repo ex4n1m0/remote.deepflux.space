@@ -257,7 +257,22 @@ like `crates/session/tests/two_peers.rs` (the executable reference model).
   foreground guards). Input itself still goes through
   `input-windows::SendInputSink`. The still capture is deliberately not a
   `CaptureSource`: it is a single copy made for the model, never the
-  real-time pipeline.
+  real-time pipeline. **Added 2026-12-20 (ADR-021, owner request; see
+  `docs/adr/ADR-021-more-computer-control.md`):** `agent/localdesktop.rs`
+  grew from the one-shot still to monitor / region / window capture
+  (`EnumDisplayMonitors`, `PrintWindow` on a time-limited thread),
+  modifiers on clicks, key holds, horizontal scroll, drag buttons and
+  pointer moves; `agent/winctl.rs` gained window rectangles, process names
+  and arranging; and the new modules `agent/uia.rs` (UI Automation: tree,
+  find, press, set text), `agent/launch.rs` (open a file, app or address),
+  `agent/clipboard.rs`, `agent/displaysound.rs` (volume, DDC/CI brightness,
+  display mode, gamma-ramp warmth), `agent/presence.rs`, `agent/sysctl.rs`
+  (services, netsh Wi-Fi, Windows.Devices.Radios Bluetooth, status, and
+  the interface, address and route tables behind the radio guard),
+  `agent/web.rs` and `agent/stop.rs` (the working-light window and the
+  `WH_KEYBOARD_LL` stop key) contain reviewed Win32 unsafe. Each module's
+  doc comment says what it touches and why; the crate features each needs
+  are listed with a reason in `apps/desktop/src-tauri/Cargo.toml`.
 
 ## Workflow for agents
 

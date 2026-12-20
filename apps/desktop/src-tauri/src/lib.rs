@@ -91,12 +91,17 @@ pub fn run() {
                             .unwrap_or(0)
                     );
                     // Backtraces in release builds are long address walls;
-                    // keep the file bounded (8 KiB per entry).
-                    if backtrace.len() > 8192 {
-                        entry.push_str(&backtrace[..8192]);
+                    // keep the file bounded (8 KiB per entry). Cut where a
+                    // character begins: a cut inside one would itself panic
+                    // — inside the panic hook (a final security review note,
+                    // 2026-12-20).
+                    let cut = backtrace
+                        .char_indices()
+                        .find(|&(at, _)| at >= 8192)
+                        .map_or(backtrace.len(), |(at, _)| at);
+                    entry.push_str(&backtrace[..cut]);
+                    if cut < backtrace.len() {
                         entry.push_str("…\n");
-                    } else {
-                        entry.push_str(&backtrace);
                     }
                     entry.push('\n');
                     let path = panic_dir.join("panics.log");
@@ -197,6 +202,11 @@ pub fn run() {
             // ADR-012 release B: the scheduled-task scheduler (fires due
             // tasks as assistant turns).
             agent::spawn_scheduler(app.handle().clone());
+            // ADR-021: the working light and the stop key (Esc 3 times) —
+            // one thread, best-effort; started here, after the event loop
+            // has set the process's DPI awareness (the light is sized in
+            // real pixels).
+            agent::stop::start();
             // Startup sweep: dead chat threads (`chat/<key>.json` for a key
             // that names no machine) and dead pairing rows left by older
             // builds — one sweep per launch.

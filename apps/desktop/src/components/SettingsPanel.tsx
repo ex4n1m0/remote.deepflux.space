@@ -85,7 +85,7 @@ export function SettingsPanel({
             <span className="hint">the name the others in this account see for this machine — e.g. "Mom's laptop"</span>
           </label>
           <label>
-            Assistant download sites
+            Agent download sites
             <input
               value={domains}
               onChange={(event) => setDomains(event.target.value)}
@@ -95,7 +95,7 @@ export function SettingsPanel({
             />
           </label>
           <p className="muted">
-            Sites the assistant may download from without asking. The first
+            Sites the agent may download from without asking. The first
             download from any other site asks you once (Allow once / Always
             allow / Deny).
           </p>
@@ -113,7 +113,7 @@ export function SettingsPanel({
               checked={agentAdmin}
               onChange={(event) => setAgentAdmin(event.target.checked)}
             />
-            Run with administrator rights — the assistant can manage
+            Run with administrator rights — the agent can manage
             anything on this computer (shell, files, programs). Takes
             effect the next time Deeparzak starts; Windows may ask once.
           </label>

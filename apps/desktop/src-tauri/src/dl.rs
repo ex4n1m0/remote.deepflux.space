@@ -978,6 +978,18 @@ pub fn validate_url(url: &str, enforce_https: bool) -> Result<(String, String), 
             "only HTTPS URLs can be downloaded (keeps plaintext off family machines)".into(),
         );
     }
+    // A backslash is nowhere in a URL: the HTTP client reads one as a
+    // slash, so `https://evil.test\github.com/x` GOES to evil.test — while a
+    // host read to the next slash would have said "evil.test\github.com" in
+    // the one prompt this product has (a final security review finding,
+    // 2026-12-20). Refused, as it is for the agent's own page reads.
+    if url.contains('\\') {
+        return Err(
+            "a URL with a backslash in it is not accepted — write the address as the browser's \
+             address bar shows it"
+                .into(),
+        );
+    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.contains('@') {
         return Err("URLs with embedded credentials are not allowed".into());
@@ -1242,6 +1254,10 @@ mod tests {
         assert!(validate_url("ftp://example.com/a", false).is_err());
         assert!(validate_url("https://user:pass@example.com/a", true).is_err());
         assert!(validate_url("not a url", true).is_err());
+        // A backslash is read as a slash by the client, so the host it goes
+        // to is not the one the prompt would show: refused outright.
+        assert!(validate_url(r"https://evil.test\github.com/x", true).is_err());
+        assert!(validate_url(r"https://github.com/a\b.zip", true).is_err());
         let (url, host) = validate_url("https://CDN.Example.COM:8443/x", true).unwrap();
         assert_eq!(host, "cdn.example.com");
         assert!(url.contains("CDN.Example.COM"));

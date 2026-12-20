@@ -58,6 +58,63 @@ windows = { workspace = true, features = [
     "Win32_System_Registry",
     # ADR-012 release B: scheduler local-time reads (agent/schedule.rs).
     "Win32_System_SystemInformation",
+    # --- ADR-021: the agent's wider reach (each module's doc says what it
+    # touches) -------------------------------------------------------------
+    # The stop key's own virtual-key code, and the last-input tick that says
+    # whether someone is at the PC (agent/stop.rs, agent/presence.rs).
+    "Win32_UI_Input_KeyboardAndMouse",
+    # The session's lock state (agent/presence.rs).
+    "Win32_System_RemoteDesktop",
+    # Text clipboard (agent/clipboard.rs): OpenClipboard and friends, the
+    # clipboard's memory block (GlobalAlloc), CF_UNICODETEXT.
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    # Sound (agent/displaysound.rs): the default playback device's
+    # enumerator and its volume control; COM for both — and for the threads
+    # that read and switch the Bluetooth radio (agent/sysctl.rs).
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com",
+    # only because windows 0.62 gates IMMDevice::Activate on these two.
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    # Monitor brightness over DDC/CI, and the gamma ramps of the warm tint
+    # (agent/displaysound.rs).
+    "Win32_Devices_Display",
+    "Win32_UI_ColorSystem",
+    # A capture of one window, covered or not: PrintWindow lives there
+    # (agent/localdesktop.rs).
+    "Win32_Storage_Xps",
+    # Reading and operating a window's controls through UI Automation
+    # (agent/uia.rs).
+    "Win32_UI_Accessibility",
+    # Machine status: battery, charging and charge (agent/sysctl.rs).
+    "Win32_System_Power",
+    # Machine status: the DRIVE_* and BATTERY_FLAG_* constants (agent/sysctl.rs).
+    "Win32_System_WindowsProgramming",
+    # Machine status: drives with their label and free space (agent/sysctl.rs).
+    "Win32_Storage_FileSystem",
+    # Windows services: enumerate, query, start and stop (agent/sysctl.rs).
+    "Win32_System_Services",
+    # Bluetooth radio state and switching: Windows.Devices.Radios.Radio (agent/sysctl.rs).
+    "Devices_Radios",
+    # Only the clipboard's live test (agent/clipboard.rs): a window station
+    # of the helper's own, so the test's clipboard is nobody's.
+    "Win32_System_StationsAndDesktops",
+    # Whether a window is cloaked — visible to Windows, shown to nobody
+    # (agent/winctl.rs).
+    "Win32_Graphics_Dwm",
+    # Which network interfaces are real hardware, for the guard that refuses
+    # to switch Wi-Fi off while it is the machine's only connection
+    # (agent/sysctl.rs): the interface table (GetIfTable2) and its row type —
+    # and, to tell a connection that leads somewhere from one that is merely
+    # up, the address table and the route table (GetUnicastIpAddressTable,
+    # GetIpForwardTable2), whose rows are laid out with the socket address
+    # type of WinSock.
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
 ] }
 # CSPRNG for device ids (store.rs).
 getrandom = { workspace = true }

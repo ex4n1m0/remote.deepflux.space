@@ -18,7 +18,7 @@ import { useChat } from "./hooks/useChat";
 import { useAccountDirectory } from "./hooks/useAccountDirectory";
 import { useSwarm } from "./hooks/useSwarm";
 import { useHumanRooms } from "./hooks/useHumanRooms";
-import { MachinesRail, machinesFromAccount } from "./components/MachinesRail";
+import { MachinesRail, machinesFromAccount, type MachineRow } from "./components/MachinesRail";
 import { HumanRoomConversation } from "./components/HumanRoomConversation";
 import { MenuBar } from "./components/MenuBar";
 import { ConfigDialog, type ConfigSection } from "./components/ConfigDialog";
@@ -104,16 +104,33 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [update.state?.status]);
 
-  // The machine list: the account's machines, one row each. This machine's
-  // own row never becomes a contact — the pinned "This machine" line
-  // already represents self.
+  // The machine list: the account's machines, one box each. This machine's
+  // own row never becomes a contact — it is the machine the person is at.
+  const selfInstallationId = swarm.state?.status === "joined" ? swarm.state.installation_id : null;
   const machines = accountDirectory.loaded
-    ? machinesFromAccount(
-        accountDirectory.machines,
-        selectedKey,
-        swarm.state?.status === "joined" ? swarm.state.installation_id : null,
-      )
+    ? machinesFromAccount(accountDirectory.machines, selectedKey, selfInstallationId)
     : [];
+  // …and it is the rail's FIRST box (the owner's review of 2026-12-19: with
+  // no other machine in the account the rail was an empty box), with a
+  // switch of its own. Its own row of the directory by the same two signs,
+  // else the local device name; its key is its installation id, the one its
+  // switch goes by.
+  const thisMachineName =
+    accountDirectory.machines.find(
+      (m) => m.is_self || (selfInstallationId !== null && m.installation_id === selfInstallationId),
+    )?.label ||
+    app.identity?.device_name ||
+    null;
+  const thisMachine: MachineRow | null =
+    thisMachineName && selfInstallationId
+      ? {
+          key: selfInstallationId,
+          name: thisMachineName,
+          online: true,
+          active: false,
+          installation: selfInstallationId,
+        }
+      : null;
   const selected = machines.find((m) => m.key === selectedKey) ?? null;
   // Landing with machines but no selection: open the first one — the
   // center column should never be an empty "pick something" screen when
@@ -227,8 +244,7 @@ export default function App() {
       <main className="workspace">
         <MachinesRail
           machines={machines}
-          thisName={app.identity?.device_name ?? null}
-          humanRoom={humanRooms.state}
+          thisMachine={thisMachine}
           humanRoomActive={roomViewOpen}
           onOpenHumanRoom={() => setHumanRoomOpen(true)}
           onPick={(key) => {
@@ -242,8 +258,8 @@ export default function App() {
         <section className="center" aria-label="Selected machine">
           {/* ADR-013 D4/P3: the humans-only E2E room conversation replaces
            * the machine page while the user is viewing the room (ADR-019:
-           * open by default — the room is the main view; the rail card's
-           * Open verb brings it back). Picking a machine switches back. */}
+           * open by default — the room is the main view; the rail's chat
+           * icon brings it back). Picking a machine switches back. */}
           {roomViewOpen ? (
             <HumanRoomConversation
               rooms={humanRooms}

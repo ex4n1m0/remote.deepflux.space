@@ -76,7 +76,7 @@ describe("SettingsPanel", () => {
   it("carries only the live settings — no signaling URL, quality, viewer scale, share switch or task switches (ADR-020)", () => {
     render(<SettingsPanel settings={settings} onSave={vi.fn(async () => null)} version={null} initiallyOpen />);
     expect(screen.getByLabelText(/This machine's display name/)).toBeTruthy();
-    expect(screen.getByLabelText("Assistant download sites")).toBeTruthy();
+    expect(screen.getByLabelText("Agent download sites")).toBeTruthy();
     // The viewer's and the connection service's controls are gone.
     expect(screen.queryByLabelText(/Signaling service URL/)).toBeNull();
     expect(screen.queryByLabelText(/Signaling service:/)).toBeNull();

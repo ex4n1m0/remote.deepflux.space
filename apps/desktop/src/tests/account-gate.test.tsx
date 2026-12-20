@@ -236,6 +236,20 @@ describe("AccountGate (the card on its own)", () => {
     expect(onSignIn).not.toHaveBeenCalled();
   });
 
+  it("Create account says the server's password rule under the field; sign-in says nothing about a rule", () => {
+    card(notJoined);
+    expect(document.getElementById("gate-password-rule")).toBeNull();
+    expect(screen.getByLabelText("Password").getAttribute("aria-describedby")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+    expect(document.getElementById("gate-password-rule")?.textContent).toBe(
+      "At least 12 characters, and not your user name — three or four unrelated words, or a long random one.",
+    );
+    // The rule is the field's description, never part of its name.
+    expect(screen.getByLabelText("Password").getAttribute("aria-describedby")).toBe("gate-password-rule");
+    fireEvent.click(screen.getByRole("button", { name: "Sign in instead" }));
+    expect(document.getElementById("gate-password-rule")).toBeNull();
+  });
+
   it("Sign in instead returns to the sign-in form", () => {
     card(notJoined);
     fireEvent.click(screen.getByRole("button", { name: "Create account" }));
@@ -352,13 +366,13 @@ describe("App behind the gate", () => {
     await screen.findByRole("heading", { name: "Sign in" });
   };
 
-  it("signed out: only the sign-in card renders — no menu bar, no rail, no assistant", async () => {
+  it("signed out: only the sign-in card renders — no menu bar, no rail, no agent", async () => {
     await signedOutApp();
     expect(rail()).toBeNull();
     expect(screen.queryByRole("menubar", { name: "Application menu" })).toBeNull();
     expect(screen.queryByRole("button", { name: "File" })).toBeNull();
-    // The app's own input (the assistant) is not on the page.
-    expect(screen.queryByLabelText("Message the assistant")).toBeNull();
+    // The app's own input (the agent) is not on the page.
+    expect(screen.queryByLabelText("Message the agent")).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 

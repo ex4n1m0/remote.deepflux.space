@@ -293,6 +293,7 @@ input:focus {
 .form-error {
   color: var(--bad);
   margin: 6px 0 0;
+  overflow-wrap: anywhere;
 }
 
 .banner {
@@ -348,7 +349,8 @@ input:focus {
   margin-top: 12px;
 }
 
-/* Left rail: machines */
+/* Left rail: machines — one box per machine (the owner's design of
+ * 2026-12-19), and nothing else but the account's chat icon above them. */
 .rail {
   background: var(--panel);
   border: 1px solid var(--line);
@@ -357,17 +359,6 @@ input:focus {
   display: flex;
   flex-direction: column;
   min-height: 0;
-}
-
-.rail-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12px;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--muted);
-  padding: 2px 4px 8px;
 }
 
 .rail-sub {
@@ -385,7 +376,7 @@ input:focus {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
 }
 
 .rail-group {
@@ -398,65 +389,88 @@ input:focus {
   user-select: none;
 }
 
-.rail-empty {
-  padding: 10px;
-  font-size: 12px;
-}
-
-.rail-row {
+/* A machine: a box with its name and the small "on"/"off" switch. The box
+ * of the machine the center pane shows has the accent edge. */
+.rail-box {
   display: flex;
   align-items: center;
-  gap: 8px;
-  width: 100%;
-  background: transparent;
-  border: 1px solid transparent;
+  gap: 6px;
+  border: 1px solid var(--line);
   border-radius: 8px;
-  color: var(--text);
-  padding: 7px 8px;
-  cursor: pointer;
-  text-align: left;
+  padding: 3px 3px 3px 10px;
 }
 
-.rail-row:hover {
-  background: var(--panel-2);
-}
-
-.rail-row.active {
-  background: var(--panel-2);
+.rail-box:hover,
+.rail-box.active {
   border-color: var(--accent);
 }
 
-.rail-row .dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  flex: none;
-}
-
-.rail-row .dot.on {
-  background: var(--good);
-}
-
-.rail-row .dot.off {
-  background: var(--line);
-}
-
-.rail-name {
+/* The name is the part that opens the machine; the box is what shows, so
+ * the button itself draws nothing. A machine last seen outside the
+ * heartbeat window has a dimmed name. */
+.rail-box .rail-name {
   flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  padding: 5px 0;
+  color: var(--text);
+  font-weight: 600;
+  text-align: left;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.rail-this {
-  border-top: 1px solid var(--line);
-  padding-top: 10px;
-  margin-top: 8px;
+.rail-box .rail-name.offline {
+  color: var(--muted);
 }
 
-.rail-this .rail-head {
-  text-transform: none;
-  letter-spacing: 0;
+/* The switch: a small pill in one flat color — "on" green, "off" red. */
+.rail-switch {
+  flex: none;
+  min-width: 42px;
+  padding: 2px 0;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.rail-switch.on {
+  background: var(--good);
+  border-color: var(--good);
+  color: #06281c;
+}
+
+.rail-switch.off {
+  background: var(--bad);
+  border-color: var(--bad);
+  color: #3b0d0d;
+}
+
+/* The generic hover edge must not put an accent ring on a colored pill. */
+.rail-switch.on:hover:not(:disabled) {
+  border-color: var(--good);
+}
+
+.rail-switch.off:hover:not(:disabled) {
+  border-color: var(--bad);
+}
+
+/* The account's chat: one tile above the list — as wide as a machine's box,
+ * its icon centered; pressed (accent) while the center pane shows the
+ * conversation. */
+.rail-chat {
+  align-self: stretch;
+  justify-content: center;
+  margin-bottom: 8px;
+  padding: 8px 0;
+}
+
+.rail-chat[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .chip-neutral {
@@ -509,7 +523,7 @@ input:focus {
   background: var(--line);
 }
 
-/* Right: assistant panel */
+/* Right: agent panel */
 .assistant {
   background: var(--panel);
   border: 1px solid var(--line);
@@ -531,16 +545,7 @@ input:focus {
   font-weight: 600;
 }
 
-.assistant-head .chip {
-  margin-left: auto;
-}
-
-.assistant-setup {
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--line);
-}
-
-/* Download/judgment confirmation card: the one interruption the assistant
+/* Download/judgment confirmation card: the one interruption the agent
  * is allowed to ask for (Allow once / Always allow / Deny). */
 .assistant-confirm {
   padding: 10px 12px;
@@ -564,32 +569,6 @@ input:focus {
   display: flex;
   flex-direction: column;
   gap: 8px;
-}
-
-.assistant-empty {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.starter-col {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.starter {
-  background: var(--panel-2);
-  border: 1px solid var(--line);
-  color: var(--text);
-  border-radius: 8px;
-  padding: 7px 10px;
-  text-align: left;
-  cursor: pointer;
-}
-
-.starter:hover {
-  border-color: var(--accent);
 }
 
 .msg {
@@ -1018,17 +997,6 @@ button.link {
   transition: width 0.3s ease;
 }
 
-.rail-row-wrap {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.rail-row-wrap .rail-row {
-  flex: 1;
-  min-width: 0;
-}
-
 /* ── Account sign-in gate (ADR-019; the pairing-code join modal is gone) ── */
 
 /* The card is the whole window until the sign-in succeeds. */
@@ -1097,20 +1065,8 @@ button.link {
 
 /* ADR-013 D4/P3 human chat (humans-only E2E rooms). */
 
-/* The rail's human-chat card sits below the "This machine" card; the active
- * room (center pane showing it) gets a subtle accent edge. */
-.rail-human.active {
-  border-left: 2px solid var(--accent);
-  padding-left: 8px;
-}
-
-/* The epoch indicator — a monospace chip so the number reads as a counter. */
-.human-epoch {
-  font-family: Consolas, "Cascadia Mono", monospace;
-}
-
 /* The room conversation reuses the machine Conversation tokens; the head
- * carries the title, epoch, status, and the rotate/leave/close verbs. */
+ * carries the title and the rotate/close verbs. */
 .human-conversation {
   flex: 1;
 }
@@ -1135,10 +1091,6 @@ button.link {
 .human-room-title h2 {
   margin: 0;
   font-size: 15px;
-}
-
-.human-room-title .small {
-  font-size: 11px;
 }
 
 .human-room-head .row {
@@ -1181,8 +1133,7 @@ button.link {
   vertical-align: -0.15em;
 }
 
-button > .icon,
-.starter > .icon {
+button > .icon {
   margin-right: 6px;
 }
 
@@ -1209,31 +1160,6 @@ button > .icon:only-child {
   overflow: visible;
 }
 
-.rail-row {
-  padding: 9px 10px;
-}
-
-.rail-name {
-  font-weight: 600;
-}
-
-/* ADR-020 "Agent Listens": always visible on a machine's row — it is the
- * way to let prompts reach that machine. A toggle in the plain sense: one
- * name, pressed = listening. */
-.rail-listen {
-  padding: 5px 7px;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-  white-space: nowrap;
-}
-
-.rail-listen[aria-pressed="true"] {
-  border-color: var(--good);
-  color: var(--good);
-}
-
 /* The machine page's one status line: dot, word. */
 .machine-head .machine-meta {
   flex-wrap: wrap;
@@ -1250,17 +1176,6 @@ button > .icon:only-child {
 .tool-name {
   font-family: inherit;
   color: var(--text);
-}
-
-.starter {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.starter > .icon {
-  margin-right: 0;
-  color: var(--accent);
 }
 
 .agent-box-title {
