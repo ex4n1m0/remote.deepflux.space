@@ -1,10 +1,9 @@
 # ADR-023 — The machine's name reaches every list and the chat; the agent's downloads are not gated (owner's findings, 2026-12-20)
 
-Status: **implemented** on branch `feat/deepclaw`, NOT released when this was
-written — 0.16.5 is the owner's word. The one change it needs on the account
-server is live already (tracker `865d7aa` + `c24380e`, production
-`tracker-abo4uw0oh`, 2026-12-20 23:10 and 23:25 — additive: nothing sends the
-new field until an app does).
+Status: **released as 0.16.5** (the owner's word, 2026-12-20 23:30), on
+branch `feat/deepclaw`. The one change it needs on the account server went
+out first (tracker `865d7aa` + `c24380e`), then the release's own manifest
+(`8e3219a`).
 Extends ADR-019 (the account's machines and its chat) and ADR-020.
 
 ## The owner's words (2026-12-20)
@@ -144,7 +143,24 @@ with.
 | Independent review | of the whole diff in both repos, by reading (it had no shell, ran nothing): **no blocker**. Two should-fix, both taken: the model was still told of the download approval (the tool's description and a line of its instructions); a typed name could not be taken back (clearing it is a rename now, and a settings file from before the flag with a blank setting loads told). Taken too: the name flag is written only after the tick's "still this account's thread" check; which fields a refused heartbeat's taken try blames is one tested function (`fields_refused`); `Ctrl::Rename` in the isolation test; the server logs the heartbeat's rename like the website's (`c24380e`); the Config dialog reads the settings again as it opens. Left as they are, known: the flag is not per account (a machine moved back to an account whose row keeps an older name shows that name until its next rename in the app); a chat that joined before the first directory read starts once more if the server's word differs; a name of more than 64 UTF-16 units is refused by the server's rule (the heartbeat's own `displayName` always was) |
 
 Not verified by the agent: the name landing on the owner's machines (it
-needs 0.16.5 on them; the tracker side is live) — in the other
+needs 0.16.5 on both of them) — in the other
 machine's rail, and the chat under the new name; the Yes/No card in a live
 app; the Postgres store (the two store methods the route reuses are the ones
 the website's rename and the directory already use in production).
+
+## The release (0.16.5)
+
+App `abb66fa`, tag `v0.16.5` (`1bf3355` the owner's two findings, `4b7f311`
+the review's fixes, `abb66fa` the version); installer
+`Deeparzak_0.16.5_x64-setup.exe`, 7 035 726 bytes, SHA-256
+`06e34e3fa94ff22c3b21a5f950307d794f666ad325ffcc3d468820600fcafc0b`; tracker
+manifest `8e3219a`; production `tracker-kfzbmkfc8` (after `tracker-abo4uw0oh`
+and `tracker-oqjbjnt0g`, the server change of this record). One real agent
+turn with the 69 tools on the release tree, through the account server.
+Checked from the site: the manifest says 0.16.5 and its url is the counted
+route; a whole download at that address has the manifest's size and hash
+(and is this release's first counted download); the 0.16.4 installer is a
+404 on both its paths; the landing names 0.16.5. The server went out first,
+so no machine meets a tracker that refuses the name. Neither repository was
+pushed when this was written. What is left to the owner's machines: the
+update itself (two presses each), and seeing the names already typed land.
