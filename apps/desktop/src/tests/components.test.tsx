@@ -110,4 +110,27 @@ describe("SettingsPanel", () => {
     // Everything else is the form's.
     expect(saved).toMatchObject({ device_id: "0011223344556677", device_name: "Office" });
   });
+
+  it("a new settings object seeds the form again — a name changed meanwhile is shown, not typed over (2026-12-20)", async () => {
+    const onSave = vi.fn(async (_patch: Settings): Promise<Settings | null> => null);
+    const { rerender } = render(
+      <SettingsPanel settings={settings} onSave={onSave} version={null} initiallyOpen />,
+    );
+    const field = () => screen.getByLabelText(/This machine's display name/) as HTMLInputElement;
+    expect(field().value).toBe("Office");
+    // The dialog opens on settings read again: another object, another name
+    // (the agent's settings_set may have changed it since the first read).
+    rerender(
+      <SettingsPanel
+        settings={{ ...settings, device_name: "Studio PC" }}
+        onSave={onSave}
+        version={null}
+        initiallyOpen
+      />,
+    );
+    expect(field().value).toBe("Studio PC");
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(onSave.mock.calls[0]![0].device_name).toBe("Studio PC");
+  });
 });

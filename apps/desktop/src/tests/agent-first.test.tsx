@@ -273,6 +273,16 @@ describe("AssistantPanel", () => {
     expect(toolsSource).not.toContain('"You are the Deeparzak assistant');
   });
 
+  it("downloads are not gated: what the model is told names no approval and no site list (the owner, 2026-12-20)", () => {
+    // The tool's own description and the instructions above it, read as
+    // text — the gate itself is gone from the Rust side; these words would
+    // have the model promise an approval that never comes.
+    expect(toolsSource).toContain('"download_file",');
+    for (const gone of ["approve a new domain", "allow the domain", "one-time approval", "download sites"]) {
+      expect(toolsSource).not.toContain(gone);
+    }
+  });
+
   it("offers no key field anywhere: readiness is the sign-in", () => {
     render(<AssistantPanel assistant={makeAssistant()} />);
     // ADR-020: no API-key input, no provider setup button, no model name.

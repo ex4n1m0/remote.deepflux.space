@@ -29,10 +29,13 @@ export function SettingsPanel({
   const [agentAdmin, setAgentAdmin] = useState(true);
   const [autoUpdate, setAutoUpdate] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [loadedFor, setLoadedFor] = useState<string | null>(null);
+  // The settings object the form was seeded from. Each NEW one seeds it
+  // again — the first, the one a save returns, the one read when the dialog
+  // opens — and nothing seeds it while the person is typing.
+  const [seededFrom, setSeededFrom] = useState<Settings | null>(null);
 
-  if (settings && loadedFor !== settings.device_id) {
-    setLoadedFor(settings.device_id);
+  if (settings && seededFrom !== settings) {
+    setSeededFrom(settings);
     setName(settings.device_name);
     setLaunchAtLogin(settings.launch_at_login);
     setAgentAdmin(settings.agent_admin);

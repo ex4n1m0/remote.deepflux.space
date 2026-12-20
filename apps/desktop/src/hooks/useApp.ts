@@ -13,6 +13,10 @@ export interface AppBinding {
   identity: Identity | null;
   settings: Settings | null;
   saveSettings: (patch: Settings) => Promise<Settings | null>;
+  /** Read identity and settings again (2026-12-20: as the Config dialog
+   * opens — the agent may have changed a setting since the first read, and
+   * the dialog's form is seeded from this copy). */
+  reload: () => Promise<void>;
   commandError: string | null;
   clearCommandError: () => void;
   /** Run a command, surfacing its error string in the UI. */
@@ -47,6 +51,16 @@ export function useApp(): AppBinding {
     return () => {
       cancelled = true;
     };
+  }, []);
+
+  const reload = useCallback(async () => {
+    try {
+      const [identity, settings] = await Promise.all([api.getIdentity(), api.getSettings()]);
+      setIdentity(identity);
+      setSettings(settings);
+    } catch (err) {
+      setCommandError(String(err));
+    }
   }, []);
 
   const saveSettings = useCallback(async (patch: Settings) => {
@@ -102,6 +116,7 @@ export function useApp(): AppBinding {
     identity,
     settings,
     saveSettings,
+    reload,
     commandError,
     clearCommandError: () => setCommandError(null),
     run,

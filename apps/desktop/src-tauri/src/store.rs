@@ -207,6 +207,17 @@ impl LocalStore {
         let settings_path = dir.join(SETTINGS_FILE);
         let had_settings = settings_path.exists();
         let mut settings = read_json::<AppSettings>(&settings_path)?.unwrap_or_default();
+        // 2026-12-20: a file from before the name flag carries no key. One
+        // with a BLANK setting owes the account server no name — the
+        // computer's own fills an unnamed row by itself, and another name
+        // there was set on the website — so it loads told; one with a typed
+        // name does not (the default): it is told once, by itself.
+        if had_settings
+            && std::fs::read_to_string(&settings_path).is_ok_and(|raw| !raw.contains("name_told"))
+            && settings.device_name.trim().is_empty()
+        {
+            settings.name_told = true;
+        }
         // Identity is never absent after first load. `default()` already
         // mints a random device_id, so the empty check only catches old
         // files parsed without that key — the missing-file case is
@@ -419,28 +430,41 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// 2026-12-20: a settings file from before the name flag loads with the
-    /// name not told (so it is told once), and the flag is kept once set.
+    /// 2026-12-20: a settings file from before the name flag carries no
+    /// key. One with a typed name loads with it not told (so it is told
+    /// once); one with a blank setting loads told — the computer's own name
+    /// fills an unnamed row by itself, and a name set on the website stays.
+    /// The flag is kept once written.
     #[test]
-    fn a_settings_file_from_before_the_name_flag_loads_with_the_name_untold() {
-        let dir = temp_dir("old-name-flag");
-        std::fs::write(
-            dir.join(SETTINGS_FILE),
-            serde_json::json!({
-                "device_id": "0123456789abcdef",
-                "device_name": "Studio PC"
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let mut store = LocalStore::load(&dir).unwrap();
+    fn a_settings_file_from_before_the_name_flag_loads_by_its_name() {
+        let write = |dir: &Path, name: &str| {
+            std::fs::write(
+                dir.join(SETTINGS_FILE),
+                serde_json::json!({ "device_id": "0123456789abcdef", "device_name": name })
+                    .to_string(),
+            )
+            .unwrap();
+        };
+        let typed = temp_dir("old-name-flag");
+        write(&typed, "Studio PC");
+        let mut store = LocalStore::load(&typed).unwrap();
         assert_eq!(store.settings().device_name, "Studio PC");
         assert!(!store.settings().name_told, "not told yet");
         let mut next = store.settings().clone();
         next.name_told = true;
         store.update_settings(next).unwrap();
-        assert!(LocalStore::load(&dir).unwrap().settings().name_told);
-        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            LocalStore::load(&typed).unwrap().settings().name_told,
+            "kept once written"
+        );
+        let blank = temp_dir("old-name-flag-blank");
+        write(&blank, "");
+        assert!(
+            LocalStore::load(&blank).unwrap().settings().name_told,
+            "nothing to tell"
+        );
+        std::fs::remove_dir_all(&typed).ok();
+        std::fs::remove_dir_all(&blank).ok();
     }
 
     /// ADR-019 step 4: a settings file that predates the room's switch

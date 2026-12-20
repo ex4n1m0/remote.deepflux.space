@@ -257,6 +257,7 @@ fn the_direct_message_module_never_touches_the_room() {
             "Ctrl::Join",
             "Ctrl::Rotate",
             "Ctrl::Leave",
+            "Ctrl::Rename",
             "Command::",
             "HUMAN_ROOM",
             "rooms_join",

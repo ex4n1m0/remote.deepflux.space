@@ -2,8 +2,9 @@
 
 Status: **implemented** on branch `feat/deepclaw`, NOT released when this was
 written — 0.16.5 is the owner's word. The one change it needs on the account
-server is live already (tracker `865d7aa`, production `tracker-oqjbjnt0g`,
-2026-12-20 23:10 — additive: nothing sends the new field until an app does).
+server is live already (tracker `865d7aa` + `c24380e`, production
+`tracker-abo4uw0oh`, 2026-12-20 23:10 and 23:25 — additive: nothing sends the
+new field until an app does).
 Extends ADR-019 (the account's machines and its chat) and ADR-020.
 
 ## The owner's words (2026-12-20)
@@ -58,9 +59,12 @@ website's rename and the directory already use. An older app sends no
 
 In the app:
 
-- `AppSettings::name_told` — persisted; false in a settings file from before
-  it. **The name is owed** while the flag is false and a name is typed (a
-  blank setting is the computer's own name, never owed).
+- `AppSettings::name_told` — persisted. **The name is owed while the flag is
+  false** — a typed one, or the computer's own once a typed one was cleared
+  (a rename either way). A settings file from before the flag loads with a
+  typed name owed and a blank setting told: a machine that never had a typed
+  name does not override what the website gave it. A name the server's rule
+  has no room for (its limit counts UTF-16 units) is not asked for.
 - While owed, every heartbeat carries `label` = the name this machine goes
   by — at once on the tick a rename wakes it, then with every heartbeat
   until the directory reads it there.
@@ -97,8 +101,10 @@ starts again under it at its next tick.
   in the app. Saving it unchanged changes nothing.
 - **Once, on the first run of this build, a typed name wins** — so the names
   typed under 0.16.4 land by themselves, on each machine that runs 0.16.5.
-  A blank setting never wins: a name given to such a machine on the website
-  stays.
+  A machine that never had a typed name never wins: a name given to it on
+  the website stays. Clearing a typed name in Settings is a rename like any
+  other — the computer's own name goes everywhere (the independent review's
+  finding: as first written, a typed name could never be taken back).
 - A chat that starts again under a new name closes what waited in it as
   "not sent — the chat restarted", as every restart does. Renames are rare.
 - The per-download question goes with the list (it asked about the list).
@@ -115,6 +121,16 @@ Kept: `ask_the_human` — a question the agent asks, not a gate on a tool. Its
 card is Yes / No ("No answer in 5 minutes counts as no."); the IPC names are
 unchanged.
 
+What the model is told names neither the list nor an approval: the tool's
+description and a line of the agent's instructions still did after the code
+was removed — the independent review caught it, and a window test now reads
+the Rust source as text and holds it. (Plain-HTTP downloads stay refused, as
+before: that rule is not the site list.)
+
+The Config dialog reads the settings again as it opens, and its form is
+seeded from each new copy: a name the agent changed meanwhile is shown as it
+is, and a later Save does not send the old one back (the same review).
+
 ## Verification
 
 All on the dev machine, 2026-12-20, on the tree this record was written
@@ -123,11 +139,12 @@ with.
 | Gate | Result |
 | --- | --- |
 | Tracker | `npm run typecheck` clean; `npx vitest run` — 34 files passed, 2 skipped (the Postgres suite, which runs in CI alone): **386 passed, 12 skipped**. New: a heartbeat that carries `label` sets it over a name given on the website, and the directory reads it; absent keeps it; malformed (empty, blank, 65 characters) is 400 `invalid_body` with nothing written; a revoked machine's heartbeat is 404 and names nothing |
-| Window | `npm run typecheck`, `eslint .`, `npx vitest run` — pass, pass, 16 files / 214 tests (unchanged by the name work; the download-gate removal's tests are in it) |
-| Rust | `cargo fmt --all --check`, `cargo clippy --release --workspace --all-targets -- -D warnings`, `cargo test --release --workspace` — clean, exit 0, **533 passed, 0 failed, 41 ignored** (app lib 420). Six new for the name: when it is owed; when the directory says the server holds it; the name shown; the tries of a refused heartbeat; the heartbeat body with the name (signed, to this machine's own route) and without it; a settings file from before the flag |
+| Window | `npm run typecheck`, `eslint .`, `npx vitest run` — pass, pass, 16 files / 216 tests. Two of the review: what the model is told names no approval and no site list (the Rust source read as text); the Settings form is seeded again by each new settings copy |
+| Rust | `cargo fmt --all --check`, `cargo clippy --release --workspace --all-targets -- -D warnings`, `cargo test --release --workspace` — clean, exit 0, **534 passed, 0 failed, 41 ignored** (app lib 421). Seven new for the name: when it is owed (a typed one; the computer's own after a cleared one; one too long for the server's rule is not); when the directory says the server holds it; the name shown; the tries of a refused heartbeat, and what the try that was taken says about the tracker; the heartbeat body with the name (signed, to this machine's own route) and without it; a settings file from before the flag, by its name. The direct-message module's isolation test now forbids it `Ctrl::Rename` too |
+| Independent review | of the whole diff in both repos, by reading (it had no shell, ran nothing): **no blocker**. Two should-fix, both taken: the model was still told of the download approval (the tool's description and a line of its instructions); a typed name could not be taken back (clearing it is a rename now, and a settings file from before the flag with a blank setting loads told). Taken too: the name flag is written only after the tick's "still this account's thread" check; which fields a refused heartbeat's taken try blames is one tested function (`fields_refused`); `Ctrl::Rename` in the isolation test; the server logs the heartbeat's rename like the website's (`c24380e`); the Config dialog reads the settings again as it opens. Left as they are, known: the flag is not per account (a machine moved back to an account whose row keeps an older name shows that name until its next rename in the app); a chat that joined before the first directory read starts once more if the server's word differs; a name of more than 64 UTF-16 units is refused by the server's rule (the heartbeat's own `displayName` always was) |
 
 Not verified by the agent: the name landing on the owner's machines (it
-needs 0.16.5 on them and the tracker change deployed first) — in the other
+needs 0.16.5 on them; the tracker side is live) — in the other
 machine's rail, and the chat under the new name; the Yes/No card in a live
 app; the Postgres store (the two store methods the route reuses are the ones
 the website's rename and the directory already use in production).

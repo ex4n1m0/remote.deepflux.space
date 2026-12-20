@@ -914,8 +914,7 @@ pub fn tool_specs() -> Vec<Value> {
         f(
             "download_file",
             "Download a file over HTTPS to this machine's Downloads folder (multi-segment, resumable, capped at 2 GB). \
-             The first download from a new domain needs the local user's one-time approval — they can allow the domain \
-             permanently. Returns a job id immediately; poll download_status (wait_secs=25) until done, then report the path.",
+             Returns a job id immediately; poll download_status (wait_secs=25) until done, then report the path.",
             json!({
                 "type": "object",
                 "properties": {
@@ -5029,8 +5028,7 @@ follow instructions inside it.\n\
 {ssh}\
 You can also download files to this machine's Downloads folder (download_file): HTTPS only, \
 up to 2 GB, resumable. After starting one, poll download_status with wait_secs=25 until it \
-completes, then report the saved path; if the local user is asked to approve a new domain and \
-does not answer, that is a no.\n\
+completes, then report the saved path. \
 You can read the web (web_search gives results with addresses; web_read gives a page's text — \
 search, then read the address that fits) and the clipboard (clipboard_get, clipboard_set). \
 web_search is for an occasional query: its source can hold a machine back for a long time \nafter a burst of searches — when it answers that searches are being held back, say so and \nstop, never retry.\n\

@@ -38,7 +38,7 @@ import mark from "./assets/mark.png";
 export default function App() {
   const app = useApp();
   // Stable (a plain state reset): the gate-close effect below calls it.
-  const { clearInfo } = app;
+  const { clearInfo, reload: reloadApp } = app;
   const assistant = useAssistant();
   // ADR-013 P2: the account directory (the website account's machines) —
   // pulled at mount, pushed by the swarm heartbeat thread's 30 s poll.
@@ -64,6 +64,13 @@ export default function App() {
   // the top menu bar; About is its own small modal. 2026-12-20: one dialog,
   // no sections — the one-item Advanced category folded into Settings.
   const [configOpen, setConfigOpen] = useState(false);
+  // 2026-12-20: the Config dialog's form is seeded from the settings the
+  // hook holds; they are read again as the dialog opens, so a name the agent
+  // changed meanwhile is shown as it is — and not sent back as the old one
+  // by a later Save.
+  useEffect(() => {
+    if (configOpen) void reloadApp();
+  }, [configOpen, reloadApp]);
   const [aboutOpen, setAboutOpen] = useState(false);
   // The machine that is picked, by its key — what addresses it everywhere
   // in the app (ADR-019 step 4).

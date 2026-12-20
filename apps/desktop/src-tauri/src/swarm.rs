@@ -1448,14 +1448,16 @@ impl TrackerClient {
     }
 }
 
-/// 2026-12-20: does this machine owe the account server its name? A typed
-/// name the server has not been told (never, or since a rename) is — it is
-/// said in the heartbeats until the directory reads it there. A blank
-/// setting (the computer's own name) never is: the heartbeat's own
-/// `displayName` fills an unnamed row by itself, and another name there was
-/// set on the website.
-pub(crate) fn name_owed(told: bool, typed: &str) -> bool {
-    !told && !typed.trim().is_empty()
+/// 2026-12-20: does this machine owe the account server its name? Any name
+/// the server has not been told is — never, or since a rename: a typed one,
+/// or the computer's own once a typed one was cleared. It is said in the
+/// heartbeats until the directory reads it there. (A file from before the
+/// flag with a BLANK setting owes nothing — [`crate::store::LocalStore::load`]
+/// marks it told: another name on the server was set on the website.) A name
+/// longer than the server's rule has room for is not owed: its limit counts
+/// UTF-16 units, and no retry would land it.
+pub(crate) fn name_owed(told: bool, name: &str) -> bool {
+    !told && name.encode_utf16().count() <= 64
 }
 
 /// 2026-12-20: does this directory read say the account server holds this
@@ -1513,6 +1515,18 @@ fn heartbeat_attempts(say_chat: bool, say_name: bool, say_room: bool) -> Vec<(bo
         tries.push((false, false, false));
     }
     tries
+}
+
+/// Read off the try that was taken (2026-12-20): which of the said fields
+/// the tracker is from before — `(name, chat identity, room)`. The room's
+/// drop comes last and takes the chat identity with it, so the chat identity
+/// is known to be the refused one only while the room was still said.
+fn fields_refused(said: (bool, bool, bool), taken: (bool, bool, bool)) -> (bool, bool, bool) {
+    (
+        said.1 && !taken.1,
+        said.0 && !taken.0 && taken.2 == said.2,
+        said.2 && !taken.2,
+    )
 }
 
 /// Read an error response's body, bounded — the tracker's error JSON is
@@ -2313,7 +2327,7 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             let name = crate::commands::display_name(settings).to_owned();
                             // 2026-12-20: a typed name the account server
                             // has not been told.
-                            let name_owed = name_owed(settings.name_told, &settings.device_name);
+                            let name_owed = name_owed(settings.name_told, &name);
                             // ADR-019: only a session that came from the
                             // sign-in carries account trust to end.
                             let from_sign_in = session.account.is_some();
@@ -2449,18 +2463,18 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             }
                         }
                     }
-                    if say_name && !taken.1 {
+                    let (no_name, no_chat, no_room) =
+                        fields_refused((say_chat, say_name, say_room), taken);
+                    if no_name {
                         eprintln!(
                             "[swarm] the account server does not know the name field — the name is not said for the next few minutes"
                         );
                         name_refused_at = Some(tick);
                     }
-                    // The chat identity was the refused one only if the
-                    // heartbeat was taken with the room still said.
-                    if say_chat && !taken.0 && taken.2 == say_room {
+                    if no_chat {
                         chat_refused_at = Some(tick);
                     }
-                    if say_room && !taken.2 {
+                    if no_room {
                         eprintln!(
                             "[swarm] the account server refused the room field — it has no \
                              rooms; the room is not reported for the next few minutes"
@@ -2594,11 +2608,6 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             .iter()
                             .find(|machine| machine.installation_id == identity.installation_id())
                             .and_then(|machine| machine.label.clone());
-                        // 2026-12-20: the account server holds this machine's
-                        // name — nothing of it is owed from now on.
-                        if name_taken(contact.2, &contact.1, own_label.as_deref()) {
-                            name_told(&app, &contact.1);
-                        }
                         let present: Vec<String> =
                             machines.iter().map(|m| m.installation_id.clone()).collect();
                         {
@@ -2612,6 +2621,13 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             services
                                 .account_directory
                                 .update(&identity.installation_id(), machines.clone());
+                        }
+                        // 2026-12-20: the account server holds this machine's
+                        // name — nothing of it is owed from now on. (After
+                        // the check above: a thread a sign-out superseded
+                        // writes nothing.)
+                        if name_taken(contact.2, &contact.1, own_label.as_deref()) {
+                            name_told(&app, &contact.1);
                         }
                         // 2026-12-20: the chat goes by the name the others
                         // read for this machine — the account server's word,
@@ -3538,20 +3554,52 @@ mod tests {
         );
     }
 
-    /// 2026-12-20: a typed name the account server has not been told is
-    /// owed — never, or since a rename; the computer's own name never is.
+    /// 2026-12-20: a name the account server has not been told is owed —
+    /// a typed one, and the computer's own once a typed one was cleared;
+    /// one the server's rule has no room for is not.
     #[test]
-    fn a_typed_name_the_account_server_has_not_been_told_is_owed() {
-        // A file from before the flag: a typed name is owed by itself.
+    fn a_name_the_account_server_has_not_been_told_is_owed() {
+        // A file from before the flag, a typed name: owed by itself.
         assert!(name_owed(false, "Studio PC"));
-        assert!(name_owed(false, " Studio PC "));
         // Told: nothing is owed — a rename sets the flag back.
         assert!(!name_owed(true, "Studio PC"));
-        // A blank setting is the computer's own name: the heartbeat's
-        // displayName fills an unnamed row, and another name there was set
-        // on the website.
-        assert!(!name_owed(false, ""));
-        assert!(!name_owed(false, "   "));
+        // A typed name cleared in Settings: the computer's own name is owed
+        // now, or every list would keep the typed one for good.
+        assert!(name_owed(false, "DESKTOP-PC"));
+        // The server's rule counts UTF-16 units: 32 of these fit, 33 do not
+        // — and one that does not fit is not asked for.
+        let emoji = String::from_utf8(vec![0xF0, 0x9F, 0x98, 0x80]).unwrap();
+        assert!(name_owed(false, &emoji.repeat(32)));
+        assert!(!name_owed(false, &emoji.repeat(33)));
+    }
+
+    /// 2026-12-20: the try that was taken says which fields the tracker is
+    /// from before — the vintages a machine can meet.
+    #[test]
+    fn the_try_that_was_taken_says_what_the_tracker_is_from_before() {
+        let said = (true, true, true);
+        // Taken as said: the tracker knows all three.
+        assert_eq!(fields_refused(said, said), (false, false, false));
+        // No name field: the second try.
+        assert_eq!(
+            fields_refused(said, (true, false, true)),
+            (true, false, false)
+        );
+        // No chat identity: the third — the name went with it.
+        assert_eq!(
+            fields_refused(said, (false, false, true)),
+            (true, true, false)
+        );
+        // No rooms: the bare heartbeat; the room alone is to blame.
+        assert_eq!(
+            fields_refused(said, (false, false, false)),
+            (true, false, true)
+        );
+        // Nothing was said of the name or the chat identity; no rooms.
+        assert_eq!(
+            fields_refused((false, false, true), (false, false, false)),
+            (false, false, true)
+        );
     }
 
     /// 2026-12-20: the directory read says when the account server holds
