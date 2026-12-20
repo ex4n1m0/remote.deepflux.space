@@ -138,6 +138,16 @@ keeps its own names (`AssistantPanel`, `human_chat`). **The app keeps its
 name, Deearzak** — the owner weighed "Arzak" for the app and ruled it stays,
 to match the other apps; only the agent is Arzak.
 
+**The app talks to the site at its own address (0.16.3).** Right after the
+release of 0.16.2 the owner's agent on a second machine could not reach the
+model: every call went to `https://modelswarm.deepflux.space` — the same
+service under its old name — and timed out (`os error 10060`). That name
+resolves to another address range than `remote.deepflux.space`, which that
+machine's network apparently could not reach (from the dev machine both
+answered in about 70 ms at the time). `DEFAULT_TRACKER_URL` and the window's
+dashboard link now say `https://remote.deepflux.space`; the updater always
+did. Nothing is stored per install: the update moves every machine at once.
+
 **The owner's ruling the same evening:** the brown stays — it is the logo's
 own. (It is 4.25:1 on the paper and 3.75:1 on the tinted panel, where WCAG AA
 asks 4.5:1 for text; the owner chose it knowing.) The dark theme's agent box

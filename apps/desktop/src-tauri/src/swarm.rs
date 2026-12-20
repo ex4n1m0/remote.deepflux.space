@@ -41,11 +41,14 @@ use crate::credstore::SessionStore;
 use modelswarm_identity::canonical_json;
 use modelswarm_identity::{InstallationIdentity, SignedEnvelope, new_nonce, rfc3339_now};
 
-/// Where the tracker lives. Override for dev/tests with the
+/// Where the tracker lives: the site's own address. (Until 0.16.3 this was
+/// the old name, `modelswarm.deepflux.space` — the same service, but it
+/// resolves to another address range, and a machine on a network that cannot
+/// reach it saw every model call time out.) Override for dev/tests with the
 /// `DEEPFLUX_TRACKER_URL` env var (the updater's `DEEPFLUX_UPDATE_MANIFEST`
 /// pattern — e.g. a loopback server; https required outside loopback, see
 /// [`allow_tracker_url`]).
-pub const DEFAULT_TRACKER_URL: &str = "https://modelswarm.deepflux.space";
+pub const DEFAULT_TRACKER_URL: &str = "https://remote.deepflux.space";
 
 /// Credential-manager synthetic user for the 32-byte device seed (hex).
 const SEED_USER: &str = "swarm-device-seed";
@@ -4113,10 +4116,7 @@ mod tests {
     fn tracker_url_gate_allows_https_loopback_and_debug_only() {
         // Release-build rules (the pure decision; tracker_url itself sees
         // this build's cfg!(debug_assertions)).
-        assert!(allow_tracker_url(
-            "https://modelswarm.deepflux.space",
-            false
-        ));
+        assert!(allow_tracker_url("https://remote.deepflux.space", false));
         assert!(allow_tracker_url("https://example.com/path", false));
         assert!(
             allow_tracker_url("http://127.0.0.1:1234", false),
@@ -4129,7 +4129,7 @@ mod tests {
             !allow_tracker_url("http://10.0.0.5:8443", false),
             "private ≠ loopback"
         );
-        assert!(!allow_tracker_url("ftp://modelswarm.deepflux.space", false));
+        assert!(!allow_tracker_url("ftp://remote.deepflux.space", false));
         assert!(!allow_tracker_url("no-schema-here", false));
         // Debug builds keep the escape hatch for any dev target.
         assert!(allow_tracker_url("http://staging.example.com", true));

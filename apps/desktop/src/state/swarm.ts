@@ -7,10 +7,11 @@
 
 import type { SwarmState } from "../types";
 
-/** The tracker's account dashboard (the Config → Advanced section's link).
+/** The tracker's account dashboard (the Config → Advanced section's link):
+ * the site's own address, as the Rust side's `DEFAULT_TRACKER_URL`.
  * Production constant (the Rust side's DEEPFLUX_TRACKER_URL env override
  * exists for dev/test loops, not for the shipped UI). */
-export const SWARM_DASHBOARD_URL = "https://modelswarm.deepflux.space/account";
+export const SWARM_DASHBOARD_URL = "https://remote.deepflux.space/account";
 
 /** What the window shows: the app (`open`), the sign-in card and nothing
  * else (`closed` — ADR-019: nothing can be used before the sign-in), or
