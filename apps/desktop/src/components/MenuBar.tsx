@@ -1,10 +1,14 @@
 /** Top menu bar (0.8.0 GUI restructure): File / Config / Help. Everything
- * configurable moves off the main surface into these menus — the workspace
- * keeps only machines, chat, and the assistant. In-app HTML (not a native
- * OS menu) so it matches the shell's styling; no extra Tauri permissions.
- * Click-outside and Esc close; items are real buttons. */
+ *  configurable moves off the main surface into these menus — the workspace
+ *  keeps only machines, chat, and the assistant. In-app HTML (not a native
+ *  OS menu) so it matches the shell's styling; no extra Tauri permissions.
+ *  Click-outside and Esc close; items are real buttons. The Config menu
+ *  also carries the two looks of the window (2026-12-20): the dark theme
+ *  and the light one, the current one checked. */
 import { useEffect, useRef, useState } from "react";
+import { Icon } from "./Icon";
 import type { ConfigSection } from "./ConfigDialog";
+import type { Theme } from "../theme";
 
 export type MenuId = "file" | "config" | "help";
 
@@ -14,7 +18,18 @@ export interface MenuItemDef {
   /** Right-aligned hint (shortcut). */
   hint?: string;
   onPick: () => void;
+  /** One of a group of items (the theme): true while it is the current
+   *  one. Such an item reads as chosen, with the check before its label. */
+  checked?: boolean;
 }
+
+/** A line between groups of items. */
+export interface MenuSeparatorDef {
+  id: string;
+  separator: true;
+}
+
+export type MenuEntry = MenuItemDef | MenuSeparatorDef;
 
 export interface MenuBarProps {
   version: string | null;
@@ -23,6 +38,9 @@ export interface MenuBarProps {
   /** ADR-008: force an update check now (Help menu). */
   onCheckForUpdates: () => void;
   onQuit: () => void;
+  /** The theme showing, and the way to change it (Config menu). */
+  theme: Theme;
+  onSetTheme: (theme: Theme) => void;
 }
 
 const WEBSITE_URL = "https://remote.deepflux.space";
@@ -33,6 +51,8 @@ export function MenuBar({
   onAbout,
   onCheckForUpdates,
   onQuit,
+  theme,
+  onSetTheme,
 }: MenuBarProps) {
   const [open, setOpen] = useState<MenuId | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
@@ -55,7 +75,7 @@ export function MenuBar({
     };
   }, [open]);
 
-  const menu = (id: MenuId, label: string, items: MenuItemDef[]) => (
+  const menu = (id: MenuId, label: string, entries: MenuEntry[]) => (
     <div className="menu" key={id}>
       <button
         type="button"
@@ -68,21 +88,33 @@ export function MenuBar({
       </button>
       {open === id ? (
         <div className="menu-dropdown" role="menu">
-          {items.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              role="menuitem"
-              className="menu-item"
-              onClick={() => {
-                setOpen(null);
-                item.onPick();
-              }}
-            >
-              <span>{item.label}</span>
-              {item.hint ? <span className="menu-hint">{item.hint}</span> : null}
-            </button>
-          ))}
+          {entries.map((entry) =>
+            "separator" in entry ? (
+              <div key={entry.id} className="menu-sep" role="separator" />
+            ) : (
+              <button
+                key={entry.id}
+                type="button"
+                role={entry.checked === undefined ? "menuitem" : "menuitemradio"}
+                aria-checked={entry.checked}
+                className="menu-item"
+                onClick={() => {
+                  setOpen(null);
+                  entry.onPick();
+                }}
+              >
+                <span className="menu-item-main">
+                  {entry.checked === undefined ? null : (
+                    <span className="menu-check" aria-hidden="true">
+                      {entry.checked ? <Icon name="check" size={14} /> : null}
+                    </span>
+                  )}
+                  {entry.label}
+                </span>
+                {entry.hint ? <span className="menu-hint">{entry.hint}</span> : null}
+              </button>
+            ),
+          )}
         </div>
       ) : null}
     </div>
@@ -95,6 +127,20 @@ export function MenuBar({
         // ADR-020: the pairing list is gone — with it "Trusted machines…".
         { id: "settings", label: "Settings…", onPick: () => onOpenConfig("settings") },
         { id: "swarm", label: "Advanced…", onPick: () => onOpenConfig("swarm") },
+        { id: "theme-sep", separator: true },
+        // The two looks: the current one is the checked one.
+        {
+          id: "theme-dark",
+          label: "Dark theme",
+          checked: theme === "dark",
+          onPick: () => onSetTheme("dark"),
+        },
+        {
+          id: "theme-light",
+          label: "Light theme",
+          checked: theme === "light",
+          onPick: () => onSetTheme("light"),
+        },
       ])}
       {menu("help", "Help", [
         // ADR-020: the remote-control engine is gone — with it Diagnostics.

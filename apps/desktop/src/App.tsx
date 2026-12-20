@@ -10,7 +10,7 @@
  * account by itself. ADR-020: there is no second gate — a room is the
  * account's own, so the app opens on the account's chat as soon as the
  * sign-in is through. */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { useApp } from "./hooks/useApp";
 import { useAssistant } from "./hooks/useAssistant";
@@ -25,10 +25,12 @@ import { ConfigDialog, type ConfigSection } from "./components/ConfigDialog";
 import { AccountGate } from "./components/AccountGate";
 import { AssistantPanel } from "./components/AssistantPanel";
 import { AgentChat } from "./components/AgentChat";
+import { PaneDivider, readAgentWidth, writeAgentWidth } from "./components/PaneDivider";
 import { machineTalk, TALK_WAITING } from "./components/machineTalk";
 import { ErrorBanner } from "./components/Common";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { useUpdate } from "./hooks/useUpdate";
+import { useTheme } from "./hooks/useTheme";
 import { api } from "./ipc";
 import { signInGate } from "./state/swarm";
 import mark from "./assets/mark.png";
@@ -65,6 +67,20 @@ export default function App() {
   // The machine that is picked, by its key — what addresses it everywhere
   // in the app (ADR-019 step 4).
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  // 2026-12-20 (the owner): the width between the human chat and the agent
+  // is the person's to drag. What is kept is the agent pane's width, on this
+  // machine; the chat takes the rest. It starts at the fixed width the
+  // window always had, so nothing moves until the divider is dragged.
+  const [agentWidth, setAgentWidth] = useState(() => readAgentWidth());
+  useEffect(() => {
+    writeAgentWidth(agentWidth);
+  }, [agentWidth]);
+  const workspaceRef = useRef<HTMLElement>(null);
+  const chatRef = useRef<HTMLElement>(null);
+  // 2026-12-20 (the owner): two looks — the dark one the window always had,
+  // and a light one in the website's colors. The Config menu switches; the
+  // choice is this machine's (useTheme).
+  const [theme, setTheme] = useTheme();
   const chat = useChat(selectedKey);
   // ADR-020 "Agent Listens": the account machines whose agent prompts to this
   // machine's assistant may reach (by installation id). Read once at start;
@@ -193,6 +209,8 @@ export default function App() {
           onAbout={() => setAboutOpen(true)}
           onCheckForUpdates={() => update.check()}
           onQuit={() => void api.quitApp()}
+          theme={theme}
+          onSetTheme={setTheme}
         />
         <div className="brand">
           <img className="brand-mark" src={mark} alt="" width="50" height="28" />
@@ -241,7 +259,11 @@ export default function App() {
         />
       ) : null}
 
-      <main className="workspace">
+      <main
+        className="workspace"
+        ref={workspaceRef}
+        style={{ "--agent-w": `${agentWidth}px` } as CSSProperties}
+      >
         <MachinesRail
           machines={machines}
           thisMachine={thisMachine}
@@ -255,7 +277,7 @@ export default function App() {
           onToggleListen={toggleListen}
         />
 
-        <section className="center" aria-label="Selected machine">
+        <section className="center" aria-label="Selected machine" ref={chatRef}>
           {/* ADR-013 D4/P3: the humans-only E2E room conversation replaces
            * the machine page while the user is viewing the room (ADR-019:
            * open by default — the room is the main view; the rail's chat
@@ -301,6 +323,14 @@ export default function App() {
         </section>
 
         <AssistantPanel assistant={assistant} />
+        {/* In the gap between the two panes (it takes no column of its own,
+            so the panes sit exactly where they did). */}
+        <PaneDivider
+          width={agentWidth}
+          onChange={setAgentWidth}
+          gridRef={workspaceRef}
+          chatRef={chatRef}
+        />
       </main>
 
       {configSection ? (

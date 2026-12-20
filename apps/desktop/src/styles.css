@@ -1,5 +1,10 @@
-/* Remote Desktop shell — dark, compact, keyboard-friendly. */
+/* Remote Desktop shell — compact, keyboard-friendly; two looks. The dark
+ * one is the window's since the start; the light one is the website's
+ * colors (the owner, 2026-12-20). Every color a rule uses is one of the
+ * tokens of the two blocks below — a test holds the two sets equal and
+ * lets no other color into the rules — so a rule reads the same in both. */
 
+/* The dark theme. */
 :root {
   color-scheme: dark;
   --bg: #0b1120;
@@ -13,6 +18,74 @@
   --warn: #fbbf24;
   --bad: #f87171;
   --progress: #818cf8;
+  /* The primary button, and what is written on it. */
+  --primary: #38bdf8;
+  --on-primary: #06283a;
+  /* The switch pills — "on" green, "off" red (the owner's design of
+   * 2026-12-19) — and what is written on them. */
+  --pill-on: #34d399;
+  --on-pill-on: #06281c;
+  --pill-off: #f87171;
+  --on-pill-off: #3b0d0d;
+  /* The person's own messages. */
+  --own-bg: #1d4ed833;
+  --own-line: #1d4ed866;
+  /* An error in the assistant's log. */
+  --error-bg: #7f1d1d80;
+  --error-line: #ef4444b3;
+  --error-text: #fecaca;
+  --error-strong: #fca5a5;
+  /* An ask of this machine's own that never went out. */
+  --unsent-bg: #b91c1c0f;
+  --unsent-line: #b91c1c66;
+  /* What dims the window behind a dialog, and the shadows of what lifts. */
+  --scrim: rgba(4, 8, 18, 0.66);
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.5);
+}
+
+/* The light theme: the website's colors (the owner, 2026-12-20) — the paper
+ * that is the logo's own background, the black ink and the brown, measured
+ * from the mark; the landing page's values. As there, the ink carries the
+ * text and the primary button, the brown the labels, the secondary text,
+ * the links and the borders, and a pane is the paper itself, outlined (the
+ * website's cards). Every tint here is ink or brown over the paper: no
+ * fourth color. The status colors are darker than the dark theme's, to
+ * read on paper. */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #eae2d4;
+  --panel: var(--bg);
+  --panel-2: color-mix(in srgb, var(--text) 7%, var(--bg));
+  --line: rgba(150, 92, 24, 0.42);
+  --text: #1a292e;
+  --muted: #965c18;
+  --accent: var(--muted);
+  --good: #15803d;
+  --warn: #a16207;
+  --bad: #b91c1c;
+  --progress: var(--text);
+  /* The primary button is the ink, as on the website. */
+  --primary: var(--text);
+  --on-primary: var(--bg);
+  /* The switch pills are the owner's design: the same in both themes. */
+  --pill-on: #34d399;
+  --on-pill-on: #06281c;
+  --pill-off: #f87171;
+  --on-pill-off: #3b0d0d;
+  /* The person's own messages: brown over the paper, to tell them from
+   * the others' (ink over the paper). */
+  --own-bg: color-mix(in srgb, var(--muted) 14%, var(--bg));
+  --own-line: var(--line);
+  --error-bg: color-mix(in srgb, var(--bad) 8%, var(--bg));
+  --error-line: color-mix(in srgb, var(--bad) 45%, transparent);
+  --error-text: #7f1d1d;
+  --error-strong: #991b1b;
+  --unsent-bg: color-mix(in srgb, var(--bad) 6%, var(--bg));
+  --unsent-line: color-mix(in srgb, var(--bad) 40%, transparent);
+  --scrim: color-mix(in srgb, var(--text) 45%, transparent);
+  --shadow-pop: 0 12px 32px color-mix(in srgb, var(--text) 20%, transparent);
+  --shadow-modal: 0 24px 64px color-mix(in srgb, var(--text) 24%, transparent);
 }
 
 * {
@@ -49,7 +122,7 @@ body {
 
 .brand-version {
   font-size: 11px;
-  color: var(--muted, #8a9aa5);
+  color: var(--muted);
   margin-left: 2px;
   white-space: nowrap;
 }
@@ -210,10 +283,18 @@ button:disabled {
 }
 
 button.primary {
-  background: var(--accent);
-  color: #06283a;
-  border-color: var(--accent);
+  background: var(--primary);
+  color: var(--on-primary);
+  border-color: var(--primary);
   font-weight: 600;
+}
+
+/* The light theme's primary button on hover turns brown, as the website's
+ * does (the dark theme's keeps its color and takes the edge like every
+ * button). */
+:root[data-theme="light"] button.primary:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--accent);
 }
 
 button.danger {
@@ -340,13 +421,66 @@ input:focus {
   flex: none;
 }
 
+/* The two panes' widths are the person's (2026-12-20, PaneDivider.tsx): the
+ * agent's is kept in `--agent-w` — 340 px, the fixed width the window had,
+ * until the divider is dragged — and the chat takes what is left. The agent
+ * is drawn at `--agent-w-now`: the kept width, or less where the window is
+ * too narrow to leave the chat its least width beside it (240: the rail;
+ * 24: the two gaps; 320: the chat's least, CHAT_WIDTH_MIN in the divider). */
 .workspace {
+  --agent-w: 340px;
+  --agent-w-now: min(var(--agent-w), calc(100% - 240px - 24px - 320px));
   flex: 1;
   min-height: 0;
+  position: relative;
   display: grid;
-  grid-template-columns: 240px minmax(0, 1fr) 340px;
+  grid-template-columns: 240px minmax(0, 1fr) var(--agent-w-now);
   gap: 12px;
   margin-top: 12px;
+}
+
+/* The divider between the chat and the agent: it fills the gap between the
+ * two panes, so the panes do not move when it is there. A short grip marks
+ * it; the grip takes the accent under the pointer, while the panes are
+ * dragged, and with keyboard focus (that is its focus mark — no outline). */
+.pane-divider {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: var(--agent-w-now);
+  width: 12px;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 2;
+}
+
+.pane-divider::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 2px;
+  height: 32px;
+  margin: -16px 0 0 -1px;
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
+}
+
+.pane-divider:hover::after,
+.pane-divider.dragging::after,
+.pane-divider:focus-visible::after {
+  background: var(--accent);
+}
+
+.pane-divider:focus-visible {
+  outline: none;
+}
+
+/* While the panes are dragged: the pointer's shape holds wherever the
+ * pointer is over the window, and no text is selected under it. */
+html.pane-dragging body * {
+  cursor: col-resize;
+  user-select: none;
 }
 
 /* Left rail: machines — one box per machine (the owner's design of
@@ -438,24 +572,24 @@ input:focus {
 }
 
 .rail-switch.on {
-  background: var(--good);
-  border-color: var(--good);
-  color: #06281c;
+  background: var(--pill-on);
+  border-color: var(--pill-on);
+  color: var(--on-pill-on);
 }
 
 .rail-switch.off {
-  background: var(--bad);
-  border-color: var(--bad);
-  color: #3b0d0d;
+  background: var(--pill-off);
+  border-color: var(--pill-off);
+  color: var(--on-pill-off);
 }
 
 /* The generic hover edge must not put an accent ring on a colored pill. */
 .rail-switch.on:hover:not(:disabled) {
-  border-color: var(--good);
+  border-color: var(--pill-on);
 }
 
 .rail-switch.off:hover:not(:disabled) {
-  border-color: var(--bad);
+  border-color: var(--pill-off);
 }
 
 /* The account's chat: one tile above the list — as wide as a machine's box,
@@ -550,7 +684,7 @@ input:focus {
 .assistant-confirm {
   padding: 10px 12px;
   border-bottom: 1px solid var(--line);
-  background: color-mix(in srgb, var(--warn, #e8b34b) 8%, transparent);
+  background: color-mix(in srgb, var(--warn) 8%, transparent);
   display: grid;
   gap: 8px;
 }
@@ -582,8 +716,8 @@ input:focus {
 
 .msg.user {
   align-self: flex-end;
-  background: #1d4ed833;
-  border: 1px solid #1d4ed866;
+  background: var(--own-bg);
+  border: 1px solid var(--own-line);
 }
 
 .msg.assistant-msg {
@@ -623,9 +757,9 @@ input:focus {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  background: #7f1d1d80;
-  border: 1px solid #ef4444b3;
-  color: #fecaca;
+  background: var(--error-bg);
+  border: 1px solid var(--error-line);
+  color: var(--error-text);
   padding: 8px 10px;
   border-radius: 8px;
   font-size: 13px;
@@ -645,7 +779,7 @@ input:focus {
 }
 
 .err-body b {
-  color: #fca5a5;
+  color: var(--error-strong);
 }
 
 .assistant-compose {
@@ -674,6 +808,11 @@ input:focus {
   .assistant {
     grid-column: 1 / -1;
     max-height: 40vh;
+  }
+
+  /* Stacked, the agent is a row of its own: there is no width to share. */
+  .pane-divider {
+    display: none;
   }
 }
 
@@ -721,8 +860,8 @@ input:focus {
 
 .chat-msg.outgoing {
   align-self: flex-end;
-  background: #1d4ed833;
-  border: 1px solid #1d4ed866;
+  background: var(--own-bg);
+  border: 1px solid var(--own-line);
 }
 
 .chat-msg.incoming {
@@ -737,8 +876,8 @@ input:focus {
 
 /* ADR-019 step 4: this machine's own ask, closed because it never went out. */
 .chat-msg.unsent {
-  border-color: #b91c1c66;
-  background: #b91c1c0f;
+  border-color: var(--unsent-line);
+  background: var(--unsent-bg);
 }
 
 /* ── Agent chat box: the other machine's assistant, on its page ──────── */
@@ -809,7 +948,7 @@ input:focus {
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 8px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-pop);
   padding: 4px;
   z-index: 60;
   display: flex;
@@ -839,11 +978,32 @@ input:focus {
   font-size: 12px;
 }
 
+/* A line between groups of items in a menu. */
+.menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line);
+}
+
+/* One of a group of items (the theme): the current one carries the check,
+ * in its own column so the labels line up. */
+.menu-check {
+  width: 1.2em;
+  display: inline-flex;
+  color: var(--accent);
+}
+
+.menu-item-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 /* Modal shell (Config, About). */
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(4, 8, 18, 0.66);
+  background: var(--scrim);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -860,7 +1020,7 @@ input:focus {
   max-height: min(84vh, 780px);
   display: flex;
   flex-direction: column;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+  box-shadow: var(--shadow-modal);
 }
 
 .modal-head {
@@ -993,7 +1153,7 @@ button.link {
 .update-progress-fill {
   height: 100%;
   border-radius: 3px;
-  background: linear-gradient(90deg, var(--accent, #5b8cff), var(--progress, #818cf8));
+  background: linear-gradient(90deg, var(--accent), var(--progress));
   transition: width 0.3s ease;
 }
 
@@ -1014,7 +1174,7 @@ button.link {
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 12px;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+  box-shadow: var(--shadow-modal);
   padding: 24px;
   display: flex;
   flex-direction: column;
@@ -1182,4 +1342,23 @@ button > .icon:only-child {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+/* ── What only the light theme needs ────────────────────────────────── */
+
+/* The dark theme leaves the text area to the system's dark look, as it
+ * always has; on the paper it takes the other fields' colors. */
+:root[data-theme="light"] textarea {
+  font: inherit;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+
+/* The system draws checkboxes to the scheme's colors; the check itself
+ * takes the brown. */
+:root[data-theme="light"] input {
+  accent-color: var(--accent);
 }

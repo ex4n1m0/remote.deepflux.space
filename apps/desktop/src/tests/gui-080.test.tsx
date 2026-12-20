@@ -11,7 +11,13 @@ describe("MenuBar (File / Config / Help)", () => {
   const noop = () => {};
 
   function renderBar(
-    picks: { quit?: () => void; config?: () => void; about?: () => void; checkUpdates?: () => void } = {},
+    picks: {
+      quit?: () => void;
+      config?: () => void;
+      about?: () => void;
+      checkUpdates?: () => void;
+      theme?: "dark" | "light";
+    } = {},
   ) {
     return render(
       <MenuBar
@@ -20,6 +26,8 @@ describe("MenuBar (File / Config / Help)", () => {
         onAbout={picks.about ?? noop}
         onCheckForUpdates={picks.checkUpdates ?? noop}
         onQuit={picks.quit ?? noop}
+        theme={picks.theme ?? "dark"}
+        onSetTheme={noop}
       />,
     );
   }
