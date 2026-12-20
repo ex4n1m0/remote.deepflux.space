@@ -87,8 +87,8 @@ All on the dev machine, 2026-12-20.
 | One real agent turn | `live_the_model_call_is_answered_with_no_redirect_followed` on the released tree, against production: 69 tools offered, the model answered |
 | The release (0.16.2) | installer `Deeparzak_0.16.2_x64-setup.exe`, 7 032 415 bytes, SHA-256 `8f899b6b5a4ec1b77736196f7c1270bc3b0f5b273f01ba27a6df5fa3c6336c59`; tracker manifest `6a761c8`; production `tracker-31n14z398-timedivision.vercel.app`; checked from the site: the manifest says 0.16.2, the installer downloads with the manifest's size and hash, the 0.16.1 installer is a 404, the landing page names 0.16.2. Neither repository was pushed when this was written |
 | The in-app update, for real | the owner asked that it be checked. The 0.16.0 installed on the dev machine, started without elevation: 40 s after its start the banner offered 0.16.2 by itself; "Update now" — the download was verified within seconds ("Restart & update" offered); pressed — the app closed, the installer task had replaced the program by +25 s (file version 0.16.2), the launch task reopened the app at +100 s (the admin posture's Windows prompt was answered by the owner), both one-shot tasks were gone afterwards, and the confirmation marker was consumed. So the check is automatic and the two presses are the person's, as ADR-008 has it |
-| The release (0.16.3) | app `d23cd69`, tag `v0.16.3` (`d0be821` the fix and the names, `6051b9b` the version, `d23cd69` the address); installer `Deearzak_0.16.3_x64-setup.exe`, 7 034 355 bytes, SHA-256 `f1a37f819ef8846798fd2b1c216dbc8510598552ae1d80f222849cad6d53b1da`; tracker manifest `09d5d57`; production `tracker-96vabf7dc-timedivision.vercel.app`. Gates on the tagged tree: window typecheck, lint, 16 files / 214 tests; Rust fmt, clippy, 527 passed / 0 failed; one real agent turn with the 69 tools through the new address. Checked from the site: the manifest says 0.16.3, the installer downloads whole with the manifest's size and hash, the 0.16.2 installer is a 404, the landing page names 0.16.3. Neither repository was pushed when this was written |
-| The in-app update to 0.16.3 | not run by the agent: the owner was using the installed app on both machines at the time |
+| The release (0.16.3) | app `d23cd69`, tag `v0.16.3` (`d0be821` the fix and the names, `6051b9b` the version, `d23cd69` the address); installer `Deeparzak_0.16.3_x64-setup.exe`, 7 034 355 bytes, SHA-256 `f1a37f819ef8846798fd2b1c216dbc8510598552ae1d80f222849cad6d53b1da`; tracker manifest `09d5d57`; production `tracker-96vabf7dc-timedivision.vercel.app` — its installer sat under a misspelled name (see below; superseded by `tracker-gxxbu5zhq`). Gates on the tagged tree: window typecheck, lint, 16 files / 214 tests; Rust fmt, clippy, 527 passed / 0 failed; one real agent turn with the 69 tools through the new address. Checked from the site: the manifest says 0.16.3, the installer downloads whole with the manifest's size and hash, the 0.16.2 installer is a 404, the landing page names 0.16.3. Neither repository was pushed when this was written |
+| The in-app update to 0.16.3 | run on the dev machine by the agent after the repair: offered by itself, downloaded and verified in about six seconds, installed, the app reopened by the launch task, both one-shot tasks gone, the updater's log "update 0.16.2 -> 0.16.3 confirmed". The owner updated the second machine the same evening (their report, not verified by the agent) |
 
 **A dev-machine oddity, recorded because it cost an hour (2026-12-20, from
 about 16:28):** the built installer files became intermittently unreachable
@@ -102,6 +102,27 @@ carried it. The copy into the site's folder was made through a short name
 and held against the build's hash, and what the site serves was checked by a
 whole download. Lesson: after a deploy, fetch the installer itself, not only
 the manifest.
+
+**The misnamed installer, found and repaired the same evening.** The 0.16.3
+installer had been published under a misspelled name —
+`Deearzak-0.16.3-x64-setup.exe` — while the manifest and the landing page
+pointed at `Deeparzak-0.16.3-x64-setup.exe`; from 16:53 to 19:52 the
+manifest's address was a 404. The in-app update on the dev machine failed
+twice with "the downloaded update was incomplete": for a file the site does
+not have, the edge answers a ranged request with `206` over the error page,
+so the engine's probe trusts a size that is not the installer's, saves the
+error page, and the updater's size-and-hash gate deletes it — nothing wrong
+was ever installed, but the message blames the download instead of the
+missing file. The release check had passed because it typed the same wrong
+spelling; the repair check takes the address from the manifest itself. The
+file was renamed in the tracker's download folder (its content held against
+the manifest's hash) and deployed (`tracker-gxxbu5zhq`, 19:52); verified from
+the site: a whole download at the manifest's own address with its size and
+hash, and the landing page's link. On the way, a second finding: Vercel's
+automatic DDoS protection had challenged the dev machine's address for ten
+minutes (19:28–19:38) after the burst of test downloads — every request
+from it to the site was 403 until the challenge expired by itself; no
+setting of the project was changed.
 
 Not done by the agent, left to the owner's review: a drag and the menu click
 by a person in the real app; the light theme with an account signed in.
@@ -147,10 +168,10 @@ put back.
 Humans Chat** in the window — its heading, the rail button's name, the Close
 button's name — and the agent pane is **Arzak** (its label and its accessible
 name; the divider reads "Resize chat and Arzak"; and the opening of what the
-model is told names it too — "You are Arzak, the Deearzak assistant inside a
+model is told names it too — "You are Arzak, the Deeparzak assistant inside a
 Windows app…", so it does not introduce itself by another name). The code
 keeps its own names (`AssistantPanel`, `human_chat`). **The app keeps its
-name, Deearzak** — the owner weighed "Arzak" for the app and ruled it stays,
+name, Deeparzak** — the owner weighed "Arzak" for the app and ruled it stays,
 to match the other apps; only the agent is Arzak.
 
 **The app talks to the site at its own address (0.16.3).** Right after the
