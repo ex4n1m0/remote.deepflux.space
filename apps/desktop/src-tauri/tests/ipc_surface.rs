@@ -132,7 +132,6 @@ fn command_argument_dtos_carry_metadata_only() {
     let dtos: Vec<(&str, serde_json::Value)> = vec![(
         "SettingsPatch",
         serde_json::to_value(SettingsPatch {
-            agent_download_domains: vec!["example.com".to_owned()],
             device_name: "Office PC".into(),
             launch_at_login: false,
             host_sharing: true,

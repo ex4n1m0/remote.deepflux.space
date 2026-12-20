@@ -28,7 +28,6 @@ export function SettingsPanel({
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
   const [agentAdmin, setAgentAdmin] = useState(true);
   const [autoUpdate, setAutoUpdate] = useState(true);
-  const [domains, setDomains] = useState("");
   const [saving, setSaving] = useState(false);
   const [loadedFor, setLoadedFor] = useState<string | null>(null);
 
@@ -38,7 +37,6 @@ export function SettingsPanel({
     setLaunchAtLogin(settings.launch_at_login);
     setAgentAdmin(settings.agent_admin);
     setAutoUpdate(settings.auto_update);
-    setDomains((settings.agent_download_domains ?? []).join(", "));
   }
 
   return (
@@ -71,10 +69,6 @@ export function SettingsPanel({
               launch_at_login: launchAtLogin,
               agent_admin: agentAdmin,
               auto_update: autoUpdate,
-              agent_download_domains: domains
-                .split(",")
-                .map((d) => d.trim().toLowerCase())
-                .filter((d) => d.length > 0),
             });
             setSaving(false);
           }}
@@ -84,21 +78,6 @@ export function SettingsPanel({
             <input value={name} onChange={(event) => setName(event.target.value)} placeholder="Office PC" maxLength={64} />
             <span className="hint">the name the others in this account see for this machine — e.g. "Mom's laptop"</span>
           </label>
-          <label>
-            Agent download sites
-            <input
-              value={domains}
-              onChange={(event) => setDomains(event.target.value)}
-              placeholder="example.com, cdn.example.com"
-              spellCheck={false}
-              autoComplete="off"
-            />
-          </label>
-          <p className="muted">
-            Sites the agent may download from without asking. The first
-            download from any other site asks you once (Allow once / Always
-            allow / Deny).
-          </p>
           <label className="settings-check">
             <input
               type="checkbox"

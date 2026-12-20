@@ -44,7 +44,6 @@ describe("SettingsPanel", () => {
     launch_at_login: false,
     host_sharing: false,
     agent_admin: true,
-    agent_download_domains: [],
     allow_remote_agent_instructions: false,
     room_agent_instructions: true,
     auto_update: true,
@@ -76,7 +75,9 @@ describe("SettingsPanel", () => {
   it("carries only the live settings — no signaling URL, quality, viewer scale, share switch or task switches (ADR-020)", () => {
     render(<SettingsPanel settings={settings} onSave={vi.fn(async () => null)} version={null} initiallyOpen />);
     expect(screen.getByLabelText(/This machine's display name/)).toBeTruthy();
-    expect(screen.getByLabelText("Agent download sites")).toBeTruthy();
+    // The agent downloads from whatever site the person asks for (2026-12-20):
+    // there is no site list to keep.
+    expect(screen.queryByLabelText("Agent download sites")).toBeNull();
     // The viewer's and the connection service's controls are gone.
     expect(screen.queryByLabelText(/Signaling service URL/)).toBeNull();
     expect(screen.queryByLabelText(/Signaling service:/)).toBeNull();
@@ -105,6 +106,7 @@ describe("SettingsPanel", () => {
     expect(saved).not.toHaveProperty("signaling_base_url");
     expect(saved).not.toHaveProperty("default_quality");
     expect(saved).not.toHaveProperty("default_viewer_scale");
+    expect(saved).not.toHaveProperty("agent_download_domains");
     // Everything else is the form's.
     expect(saved).toMatchObject({ device_id: "0011223344556677", device_name: "Office" });
   });

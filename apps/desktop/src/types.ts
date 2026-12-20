@@ -24,9 +24,6 @@ export interface Settings {
   host_sharing: boolean;
   /** ADR-011: run elevated — the agent has admin rights. */
   agent_admin: boolean;
-  /** Domains the local user allowed the assistant to download from
-   * without asking again ("always allow" on the confirm card). */
-  agent_download_domains: string[];
   /** ADR-013 P3: the old remote-instructions opt-in (inbox messages from
    * paired machines). ADR-020: the inbox went with the engine; the field
    * stays because Rust still has it — never shown, sent back untouched. */

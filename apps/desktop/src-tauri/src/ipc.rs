@@ -25,10 +25,6 @@ pub struct SettingsPatch {
     /// the next launch).
     #[serde(default = "default_true")]
     pub agent_admin: bool,
-    /// Domains allowed for assistant downloads without asking (Settings
-    /// UI editable; `agent_download_domains` in the store).
-    #[serde(default)]
-    pub agent_download_domains: Vec<String>,
     /// ADR-013 P3 fleet slice 2: opt-in to remote agent instructions
     /// (paired machines' agent-bit inbox messages wake the assistant).
     /// Defaults OFF for callers that predate the field — never auto-on.
@@ -75,8 +71,6 @@ pub struct SettingsDto {
     /// ADR-011: run elevated so the agent has admin rights.
     #[serde(default = "default_true")]
     pub agent_admin: bool,
-    #[serde(default)]
-    pub agent_download_domains: Vec<String>,
     /// ADR-013 P3 fleet slice 2: remote agent instructions opt-in
     /// (Settings toggle; default off).
     #[serde(default)]

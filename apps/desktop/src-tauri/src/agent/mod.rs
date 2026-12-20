@@ -262,9 +262,9 @@ pub enum AssistantEvent {
     Error {
         message: String,
     },
-    /// The assistant needs the local human's judgment (ask_the_human /
-    /// confirmation-gated tools). One at a time; resolved by
-    /// `agent_confirm` or the 5-minute timeout (default deny).
+    /// The assistant asks the local human a yes/no question (`ask_the_human`).
+    /// One at a time; answered by `agent_confirm`, or left with no answer by
+    /// the 5-minute timeout.
     Confirm {
         id: u64,
         question: String,
@@ -275,25 +275,21 @@ pub enum AssistantEvent {
     },
 }
 
-/// The human's answer to a pending confirmation.
+/// The human's answer to a pending question: yes or no.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConfirmAnswer {
     pub allowed: bool,
-    /// "Always allow this domain" — persists the domain to settings.
-    pub remember: bool,
 }
 
 /// A confirmation parked in the UI. The worker thread blocks on the
 /// receiver; `agent_confirm` (or the timeout) resolves it.
 struct PendingConfirm {
     id: u64,
-    /// Domain to persist on allow+remember (download gating).
-    domain: Option<String>,
     tx: Option<std::sync::mpsc::SyncSender<ConfirmAnswer>>,
 }
 
-/// How long the assistant waits for the human before defaulting to
-/// "not allowed" (family reality: the person may not be at the machine).
+/// How long the assistant waits for the human's answer to a question before
+/// giving up on it (family reality: the person may not be at the machine).
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How often something that waits on a person or a process looks at the
@@ -498,27 +494,16 @@ impl AssistantState {
     }
 
     /// Park a yes/no question in front of the local user and block until
-    /// they answer (or the timeout denies). `domain` rides along so
-    /// allow+remember can persist it (download gating). Returns `None`
+    /// they answer (or the timeout ends it with no answer). Returns `None`
     /// when nobody answered in time.
-    pub fn ask(
-        &self,
-        app: &AppHandle,
-        question: &str,
-        detail: &str,
-        domain: Option<String>,
-    ) -> Option<ConfirmAnswer> {
+    pub fn ask(&self, app: &AppHandle, question: &str, detail: &str) -> Option<ConfirmAnswer> {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         {
             let mut slot = self.confirm.lock().ok()?;
             // Replace any stale unanswered request (timeout resolves it).
-            *slot = Some(PendingConfirm {
-                id,
-                domain,
-                tx: Some(tx),
-            });
+            *slot = Some(PendingConfirm { id, tx: Some(tx) });
         }
         emit(
             app,
@@ -530,7 +515,7 @@ impl AssistantState {
         );
         // Asked in short turns, so the person's brake takes the question
         // back (ADR-021): after a stop the card is gone and the slot is
-        // clear, so a late "Allow" starts nothing.
+        // clear, so a late "Yes" starts nothing.
         let deadline = std::time::Instant::now() + CONFIRM_TIMEOUT;
         let answer = loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -553,23 +538,25 @@ impl AssistantState {
         answer
     }
 
-    /// Resolve a pending confirmation from the UI. Returns the domain to
-    /// persist when the answer is allow+remember.
-    pub fn answer(&self, id: u64, allowed: bool, remember: bool) -> Option<Option<String>> {
-        let mut slot = self.confirm.lock().ok()?;
-        let pending = slot.take()?;
+    /// Answer the pending question from the UI: whether a card with this id
+    /// was waiting, and is answered now.
+    pub fn answer(&self, id: u64, allow: bool) -> bool {
+        let Ok(mut slot) = self.confirm.lock() else {
+            return false;
+        };
+        let Some(pending) = slot.take() else {
+            return false;
+        };
         if pending.id != id {
             // A newer question superseded this card — put it back.
             *slot = Some(pending);
-            return None;
+            return false;
         }
-        let domain = if allowed && remember {
-            pending.domain
-        } else {
-            None
+        let Some(tx) = pending.tx else {
+            return false;
         };
-        pending.tx?.send(ConfirmAnswer { allowed, remember }).ok();
-        Some(domain)
+        tx.send(ConfirmAnswer { allowed: allow }).ok();
+        true
     }
 
     pub fn is_configured(&self, _app: &AppHandle) -> bool {
@@ -1817,20 +1804,14 @@ pub struct AgentSendArgs {
     pub text: String,
 }
 
-/// Answer the assistant's pending confirmation (the panel's Allow /
-/// Always allow / Deny buttons). allow+remember persists the download
-/// domain to settings.
+/// Answer the assistant's pending question (the panel's Yes / No buttons).
 #[tauri::command]
-pub fn agent_confirm(app: AppHandle, id: u64, allow: bool, remember: bool) -> Result<(), String> {
-    let services = app.state::<crate::commands::AppServices>();
-    if let Some(Some(domain)) = services.assistant.answer(id, allow, remember) {
-        let mut store = services.store.lock().expect("store");
-        let mut next = store.settings().clone();
-        if !next.agent_download_domains.iter().any(|d| d == &domain) {
-            next.agent_download_domains.push(domain);
-            store.update_settings(next)?;
-        }
-    }
+pub fn agent_confirm(app: AppHandle, id: u64, allow: bool) -> Result<(), String> {
+    // A card that is gone already — answered, superseded, timed out — is no
+    // error: the press lands on nothing.
+    app.state::<crate::commands::AppServices>()
+        .assistant
+        .answer(id, allow);
     Ok(())
 }
 

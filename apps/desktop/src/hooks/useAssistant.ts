@@ -32,8 +32,8 @@ export interface AssistantBinding {
   status: AssistantStatus | null;
   busy: boolean;
   confirm: AssistantConfirm | null;
-  /** Answer the pending confirmation card (Allow / Always allow / Deny). */
-  answerConfirm: (allow: boolean, remember: boolean) => Promise<void>;
+  /** Answer the pending question card (Yes / No). */
+  answerConfirm: (allow: boolean) => Promise<void>;
   send: (text: string) => Promise<void>;
   reset: () => Promise<void>;
 }
@@ -136,12 +136,12 @@ export function useAssistant(): AssistantBinding {
   }, [push]);
 
   const answerConfirm = useCallback(
-    async (allow: boolean, remember: boolean) => {
+    async (allow: boolean) => {
       const pending = confirm;
       setConfirm(null);
       if (!pending) return;
       try {
-        await api.agentConfirm(pending.id, allow, remember);
+        await api.agentConfirm(pending.id, allow);
       } catch (e) {
         push({ kind: "error", message: e instanceof Error ? e.message : String(e) });
       }

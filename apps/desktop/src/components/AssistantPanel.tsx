@@ -199,26 +199,19 @@ export function AssistantPanel({ assistant, ref }: { assistant: AssistantBinding
             <button
               type="button"
               className="primary small"
-              onClick={() => void assistant.answerConfirm(true, true)}
+              onClick={() => void assistant.answerConfirm(true)}
             >
-              Always allow this site
+              Yes
             </button>
             <button
               type="button"
               className="ghost small"
-              onClick={() => void assistant.answerConfirm(true, false)}
+              onClick={() => void assistant.answerConfirm(false)}
             >
-              Allow once
-            </button>
-            <button
-              type="button"
-              className="danger small"
-              onClick={() => void assistant.answerConfirm(false, false)}
-            >
-              Deny
+              No
             </button>
           </div>
-          <p className="muted small">No answer in 5 minutes = not allowed.</p>
+          <p className="muted small">No answer in 5 minutes counts as no.</p>
         </div>
       ) : null}
 

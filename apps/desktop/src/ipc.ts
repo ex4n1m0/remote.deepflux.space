@@ -115,8 +115,8 @@ export const api = {
   agentStatus: (): Promise<AssistantStatus> => invoke("agent_status"),
   agentSend: (text: string): Promise<void> => invoke("agent_send", { args: { text } }),
   agentReset: (): Promise<void> => invoke("agent_reset"),
-  agentConfirm: (id: number, allow: boolean, remember: boolean): Promise<void> =>
-    invoke("agent_confirm", { id, allow, remember }),
+  agentConfirm: (id: number, allow: boolean): Promise<void> =>
+    invoke("agent_confirm", { id, allow }),
 
   // File → Quit: same shutdown path as the tray's Quit.
   quitApp: (): Promise<void> => invoke("quit_app"),

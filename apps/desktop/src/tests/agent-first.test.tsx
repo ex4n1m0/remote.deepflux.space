@@ -295,28 +295,29 @@ describe("AssistantPanel", () => {
     expect(composer).toHaveProperty("placeholder", "sign in to your account first");
   });
 
-  it("renders the download-confirmation card with the three answers", () => {
+  it("shows the agent's question as a plain yes/no card — Yes and No, nothing else", () => {
     const answerConfirm = vi.fn(async () => {});
     render(
       <AssistantPanel
         assistant={makeAssistant({
           confirm: {
             id: 7,
-            question: "Allow downloading from example.com?",
-            detail: "The agent wants to download https://example.com/a.zip",
+            question: "Delete the old backup folder?",
+            detail: "It holds 12 GB and nothing uses it",
           },
           answerConfirm,
         })}
       />,
     );
-    expect(screen.getByText("Allow downloading from example.com?")).toBeTruthy();
-    expect(screen.getByText(/No answer in 5 minutes/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Always allow this site" }));
-    expect(answerConfirm).toHaveBeenCalledWith(true, true);
-    fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
-    expect(answerConfirm).toHaveBeenCalledWith(true, false);
-    fireEvent.click(screen.getByRole("button", { name: "Deny" }));
-    expect(answerConfirm).toHaveBeenCalledWith(false, false);
+    const card = screen.getByRole("alertdialog", { name: "Delete the old backup folder?" });
+    expect(within(card).getByText("It holds 12 GB and nothing uses it")).toBeTruthy();
+    expect(within(card).getByText(/No answer in 5 minutes counts as no/)).toBeTruthy();
+    // A question, not a permission: two answers, and nothing to "always" remember.
+    expect(within(card).getAllByRole("button")).toHaveLength(2);
+    fireEvent.click(within(card).getByRole("button", { name: "Yes" }));
+    expect(answerConfirm).toHaveBeenCalledWith(true);
+    fireEvent.click(within(card).getByRole("button", { name: "No" }));
+    expect(answerConfirm).toHaveBeenCalledWith(false);
   });
 
   it("renders user, assistant, tool, and error messages", () => {

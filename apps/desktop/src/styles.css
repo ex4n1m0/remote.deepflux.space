@@ -679,8 +679,8 @@ html.pane-dragging body * {
   font-weight: 600;
 }
 
-/* Download/judgment confirmation card: the one interruption the agent
- * is allowed to ask for (Allow once / Always allow / Deny). */
+/* The agent's yes/no question card: the one interruption it may ask for
+ * (Yes / No). */
 .assistant-confirm {
   padding: 10px 12px;
   border-bottom: 1px solid var(--line);

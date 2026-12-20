@@ -40,11 +40,14 @@ pub struct AppSettings {
     /// user deliberately turned off.
     #[serde(default)]
     pub autostart_default_applied: bool,
-    /// Domains the local user permanently allowed the assistant to
-    /// download from (`download_file` asks once per new domain; "always
-    /// allow" lands here). Empty = ask every time.
+    /// 2026-12-20: the account server has been told this machine's name —
+    /// the one every machine's list and the chat read. False in a file from
+    /// before this field, so a name typed in Settings under an older build
+    /// is told by itself; a rename sets it back to false. Once told, the
+    /// heartbeats stop saying the name: a name set on the website is what
+    /// the lists show, and no heartbeat undoes it.
     #[serde(default)]
-    pub agent_download_domains: Vec<String>,
+    pub name_told: bool,
     /// ADR-013 P3 fleet slice 2: the old opt-in to remote agent
     /// instructions (the sealed inbox channel, removed by ADR-020). Kept
     /// as a settings field: the assistant's run-time gate for a peer-agent
@@ -110,7 +113,7 @@ impl Default for AppSettings {
             host_sharing: true,
             agent_admin: true,
             autostart_default_applied: false,
-            agent_download_domains: Vec::new(),
+            name_told: false,
             allow_remote_agent_instructions: false,
             room_agent_instructions: true,
             auto_update: true,
@@ -382,6 +385,61 @@ mod tests {
         // The identity survives a reload untouched.
         let reloaded = LocalStore::load(&dir).unwrap();
         assert_eq!(reloaded.settings().device_id, "0123456789abcdef");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The download-sites setting is gone (the owner, 2026-12-20: the agent
+    /// has the power to do anything the human asks for inside the app). A
+    /// settings file written before it went still carries the key: the file
+    /// loads as ever — the key is skipped, never an error — and every other
+    /// setting is what the file says or its default.
+    #[test]
+    fn a_settings_file_that_still_carries_the_download_sites_loads() {
+        let dir = temp_dir("old-download-sites");
+        std::fs::write(
+            dir.join(SETTINGS_FILE),
+            serde_json::json!({
+                "device_id": "0123456789abcdef",
+                "device_name": "old install",
+                "agent_download_domains": ["example.com"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = LocalStore::load(&dir).unwrap();
+        assert_eq!(
+            *store.settings(),
+            AppSettings {
+                device_id: "0123456789abcdef".to_owned(),
+                device_name: "old install".to_owned(),
+                ..AppSettings::default()
+            },
+            "the retired key is skipped; the rest is the file's or the default"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 2026-12-20: a settings file from before the name flag loads with the
+    /// name not told (so it is told once), and the flag is kept once set.
+    #[test]
+    fn a_settings_file_from_before_the_name_flag_loads_with_the_name_untold() {
+        let dir = temp_dir("old-name-flag");
+        std::fs::write(
+            dir.join(SETTINGS_FILE),
+            serde_json::json!({
+                "device_id": "0123456789abcdef",
+                "device_name": "Studio PC"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut store = LocalStore::load(&dir).unwrap();
+        assert_eq!(store.settings().device_name, "Studio PC");
+        assert!(!store.settings().name_told, "not told yet");
+        let mut next = store.settings().clone();
+        next.name_told = true;
+        store.update_settings(next).unwrap();
+        assert!(LocalStore::load(&dir).unwrap().settings().name_told);
         std::fs::remove_dir_all(&dir).ok();
     }
 

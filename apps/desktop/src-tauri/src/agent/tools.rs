@@ -164,7 +164,7 @@ pub fn tool_specs() -> Vec<Value> {
         ),
         f(
             "settings_get",
-            "Current app settings (device name, sharing, agent provider, download domains, the instruction switches).",
+            "Current app settings (device name, sharing, agent provider, the instruction switches).",
             no_props(),
         ),
         f(
@@ -172,10 +172,7 @@ pub fn tool_specs() -> Vec<Value> {
             "Change an app setting. Only the listed fields exist.",
             json!({
                 "type": "object",
-                "properties": {
-                    "device_name": { "type": "string" },
-                    "agent_download_domains": { "type": "array", "items": { "type": "string" }, "description": "Domains allowed for downloads without asking (hostnames only)" }
-                },
+                "properties": { "device_name": { "type": "string" } },
                 "required": []
             }),
         ),
@@ -952,8 +949,8 @@ pub fn tool_specs() -> Vec<Value> {
         ),
         f(
             "ask_the_human",
-            "Ask the local user a yes/no question when their judgment is needed (e.g. before a download from a new \
-             domain, or anything sensitive). Blocks up to 5 minutes; no answer = not allowed. Use sparingly.",
+            "Ask the local user a yes/no question when their judgment is needed (anything sensitive or \
+             surprising). Blocks up to 5 minutes; no answer = no. Use sparingly.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1001,7 +998,7 @@ fn is_remote(origin: TurnOrigin) -> bool {
 }
 
 /// What an ask from this room may not do on top of [`REMOTE_FORBIDDEN_TOOLS`]:
-/// `settings_set` would change its assistant or its download allowlist;
+/// `settings_set` would change its assistant;
 /// `settings_get` shows this machine's whole settings (found by the reviews
 /// of step 3: a room ask reaches them with no opt-in at all — the room word
 /// they once carried is gone since ADR-020, the rest is still this person's).
@@ -2252,7 +2249,7 @@ pub fn execute(
             ToolOutput::text(text).audited(audit)
         }
         "local_task" => local_task(args),
-        "download_file" => download_file(app, args),
+        "download_file" => download_file(args),
         "download_status" => download_status(args),
         "download_cancel" => download_cancel(args),
         "ask_the_human" => ask_the_human(app, args),
@@ -3266,13 +3263,16 @@ fn wait_timed_out(code: &str, states: &[Awaited], timeout: Duration) -> String {
 
 // --- tool policy (ported from the Deeptorrent agent framework) ---------
 //
-// Three classes, mirroring the proven production policy there:
+// Two classes, mirroring the proven production policy there:
 // - read-only tools never confirm;
-// - confirmation-gated tools park on ask_the_human (downloads from
-//   unlisted domains today; install recipes when they land);
 // - untrusted-result tools return external content (prompt-injection
 //   surface — the system prompt already treats their output as data,
 //   never instructions).
+// The policy's third class, confirmation-gated tools, has no member here:
+// no tool asks for permission (the owner, 2026-12-20 — the agent has the
+// power to do anything the human asks for inside the app, a download from
+// any site included). `ask_the_human` is the assistant's own question, not
+// a gate on a tool.
 
 /// Tools whose results carry external content (both screens: whatever is
 /// showing there was not written by the user; the peer's words likewise —
@@ -3300,12 +3300,6 @@ pub const UNTRUSTED_RESULT_TOOLS: &[&str] = &[
     "windows_list",
     "wifi",
 ];
-/// Tools gated on the local human's confirmation.
-pub const CONFIRMATION_GATED_TOOLS: &[&str] = &["download_file"];
-
-fn requires_confirmation(tool: &str) -> bool {
-    CONFIRMATION_GATED_TOOLS.contains(&tool)
-}
 
 fn now_ms() -> u128 {
     std::time::SystemTime::now()
@@ -3314,7 +3308,7 @@ fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
-fn download_file(app: &AppHandle, args: &Value) -> ToolOutput {
+fn download_file(args: &Value) -> ToolOutput {
     let Some(url) = args.get("url").and_then(|v| v.as_str()) else {
         return ToolOutput::text("download_file requires {\"url\": …}");
     };
@@ -3324,7 +3318,7 @@ fn download_file(app: &AppHandle, args: &Value) -> ToolOutput {
         Ok(filename) => filename,
         Err(reason) => return refused("download_file", reason),
     };
-    // Validate before asking anything (fail fast on bad URLs).
+    // Validate before anything starts (fail fast on bad URLs).
     let (url, host) = match crate::dl::validate_url(url, true) {
         Ok(v) => v,
         // The rail hears that the address was refused, not the address.
@@ -3333,45 +3327,6 @@ fn download_file(app: &AppHandle, args: &Value) -> ToolOutput {
                 .audited("error:download_file rejected");
         }
     };
-    if requires_confirmation("download_file") {
-        let allowed = {
-            let services = app.state::<crate::commands::AppServices>();
-            let store = services.store.lock().expect("store");
-            crate::dl::host_allowed(&host, &store.settings().agent_download_domains)
-        };
-        if !allowed {
-            let answer = app.state::<crate::commands::AppServices>().assistant.ask(
-                app,
-                &format!("Allow downloading from {host}?"),
-                &format!("The agent wants to download {url}"),
-                Some(host.clone()),
-            );
-            match answer {
-                Some(answer) if answer.allowed => {}
-                Some(_) => {
-                    return ToolOutput::text(format!(
-                        "download denied by the local user ({host})\n[journal] {j} download_file DENIED {host}",
-                        j = now_ms()
-                    ));
-                }
-                None if braked() => {
-                    // The brake took the question back; it was not ignored
-                    // for five minutes.
-                    return ToolOutput::text(format!(
-                        "{BRAKE_NOTE}\n[journal] {j} download_file STOPPED {host}",
-                        j = now_ms()
-                    ));
-                }
-                None => {
-                    return ToolOutput::text(format!(
-                        "no answer from the local user in 5 minutes — download not allowed ({host})\n\
-                         [journal] {j} download_file TIMEOUT {host}",
-                        j = now_ms()
-                    ));
-                }
-            }
-        }
-    }
     match crate::dl::start(&url, filename, true) {
         Ok(info) => ToolOutput::text(format!(
             "download started: job {} -> {}\n[journal] {j} download_file {host} {url}",
@@ -3469,7 +3424,7 @@ fn ask_the_human(app: &AppHandle, args: &Value) -> ToolOutput {
     let answer = app
         .state::<crate::commands::AppServices>()
         .assistant
-        .ask(app, question, detail, None);
+        .ask(app, question, detail);
     // The brake took the question back (`ask` looks for it while it waits).
     if braked() {
         return ToolOutput::text(BRAKE_NOTE);
@@ -3718,33 +3673,35 @@ fn machines_list(app: &AppHandle) -> ToolOutput {
 
 fn settings_set(app: &AppHandle, args: &Value) -> ToolOutput {
     let mut changed: Vec<&str> = Vec::new();
+    // 2026-12-20: whether the name this machine goes by changed.
+    let mut renamed = false;
     let result = (|| -> Result<(), String> {
         let services = app.state::<crate::commands::AppServices>();
         let mut store = services.store.lock().expect("store");
         let mut next = store.settings().clone();
+        let name_before = crate::commands::display_name(&next);
         if let Some(v) = args.get("device_name").and_then(|v| v.as_str()) {
             next.device_name = v.to_owned();
             changed.push("device_name");
         }
-        if let Some(v) = args
-            .get("agent_download_domains")
-            .and_then(|v| v.as_array())
-        {
-            let domains: Vec<String> = v
-                .iter()
-                .filter_map(|d| d.as_str())
-                .map(|d| d.trim().to_ascii_lowercase())
-                .filter(|d| !d.is_empty() && !d.contains('/') && !d.contains('\\'))
-                .take(64)
-                .collect();
-            next.agent_download_domains = domains;
-            changed.push("agent_download_domains");
+        // 2026-12-20: a name this machine did not go by before is owed to
+        // the account server again.
+        renamed = crate::commands::display_name(&next) != name_before;
+        if renamed {
+            next.name_told = false;
         }
         store.update_settings(next).map_err(|e| e.to_string())?;
         Ok(())
     })();
     match result {
-        Ok(()) => ToolOutput::text(format!("settings updated: {}", changed.join(", "))),
+        Ok(()) => {
+            // The account server hears the new name from here, and the lists
+            // and the chat take it (`commands::machine_renamed`).
+            if renamed {
+                crate::commands::machine_renamed(app);
+            }
+            ToolOutput::text(format!("settings updated: {}", changed.join(", ")))
+        }
         Err(e) => ToolOutput::text(format!("settings_set failed: {e}")),
     }
 }

@@ -115,7 +115,6 @@ pub fn get_settings(app: AppHandle) -> CmdResult<SettingsDto> {
         launch_at_login: s.launch_at_login,
         host_sharing: s.host_sharing,
         agent_admin: s.agent_admin,
-        agent_download_domains: s.agent_download_domains.clone(),
         allow_remote_agent_instructions: s.allow_remote_agent_instructions,
         room_agent_instructions: s.room_agent_instructions,
         auto_update: s.auto_update,
@@ -128,7 +127,7 @@ pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> CmdResult<SettingsD
     set_launch_at_login(&app, patch.launch_at_login)?;
     let services = app.state::<AppServices>();
     let mut store = services.store.lock().expect("store");
-    let next = AppSettings {
+    let mut next = AppSettings {
         // ADR-019 step 3: not the window's to set — carried over.
         chat_peer_id: store.settings().chat_peer_id.clone(),
         chat_peer_proof: store.settings().chat_peer_proof.clone(),
@@ -144,7 +143,9 @@ pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> CmdResult<SettingsD
         // lib.rs reads it at startup).
         agent_admin: patch.agent_admin,
         autostart_default_applied: store.settings().autostart_default_applied,
-        agent_download_domains: patch.agent_download_domains,
+        // 2026-12-20: not the window's to set — carried over, and set back
+        // below by a rename.
+        name_told: store.settings().name_told,
         allow_remote_agent_instructions: patch.allow_remote_agent_instructions,
         // ADR-019 step 4: applies at once — read before every wake. A patch
         // that does not name the switch leaves it as it is.
@@ -154,6 +155,13 @@ pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> CmdResult<SettingsD
         auto_update: patch.auto_update,
     };
     let admin_flipped = store.settings().agent_admin != patch.agent_admin;
+    // 2026-12-20: by the name this machine goes by (a blank one is the
+    // computer's own), not by what was typed — the same name saved again
+    // restarts nothing.
+    let renamed = display_name(store.settings()) != display_name(&next);
+    if renamed {
+        next.name_told = false;
+    }
     store.update_settings(next)?;
     drop(store);
     if admin_flipped {
@@ -162,6 +170,9 @@ pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> CmdResult<SettingsD
         // unelevated app the swap completes on the next (elevated)
         // launch — the startup gate in lib.rs handles the relaunch.
         let _ = set_launch_at_login(&app, patch.launch_at_login);
+    }
+    if renamed {
+        machine_renamed(&app);
     }
     let s = app
         .state::<AppServices>()
@@ -176,11 +187,20 @@ pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> CmdResult<SettingsD
         launch_at_login: s.launch_at_login,
         host_sharing: s.host_sharing,
         agent_admin: s.agent_admin,
-        agent_download_domains: s.agent_download_domains.clone(),
         allow_remote_agent_instructions: s.allow_remote_agent_instructions,
         room_agent_instructions: s.room_agent_instructions,
         auto_update: s.auto_update,
     })
+}
+
+/// 2026-12-20: this machine's name changed. Every machine's list, and the
+/// chat, read the name the account server holds for this machine — so the
+/// name is owed again ([`AppSettings::name_told`]) and the heartbeat is
+/// woken to say it in its next beat; the lists take it from the directory
+/// read that follows, and the chat node starts again under it. A no-op for
+/// a machine that is not signed in: its name is told when it next is.
+pub(crate) fn machine_renamed(app: &AppHandle) {
+    crate::swarm::wake_heartbeat(app);
 }
 
 /// Shut the app down cleanly, then exit. The File → Quit command and the

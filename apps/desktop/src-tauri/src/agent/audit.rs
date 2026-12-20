@@ -141,8 +141,10 @@ fn audit_dir(app: &AppHandle) -> PathBuf {
 /// Best-effort outcome for the tool funnel. Tool results are plain text
 /// (no structured error flag), but the module's convention is stable:
 /// failures render as "<tool> failed: …", "error: …", or "unknown
-/// tool: …"; a refused confirmation as "… denied by the local user" or
-/// "… not allowed"; a guard refusal of an own-screen action (ADR-015) as
+/// tool: …"; a refused action as "… not allowed" (and, until the download
+/// gate went on 2026-12-20, a refused download as "… denied by the local
+/// user" — the rail may still read old lines); a guard refusal of an
+/// own-screen action (ADR-015) as
 /// "<tool>: not done: …" or "<tool>: … refused". Judged on the FIRST line
 /// only, so a successful result whose content mentions failure (a status
 /// snapshot, a read file) is not misclassified. `ask_the_human` returning

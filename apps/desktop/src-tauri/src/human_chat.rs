@@ -191,6 +191,12 @@ pub(crate) enum Ctrl {
     },
     Rotate,
     Leave,
+    /// 2026-12-20: this machine goes by `name` where the others read it —
+    /// the account server's word ([`chat_name`]). A node shares its name
+    /// when it joins, and reads it once — at that: a chat that is up under
+    /// another name starts again under this one; one that is not reads it
+    /// when it next starts.
+    Rename(String),
     /// ADR-019 step 3: a direct message to a machine's agent — `body` is
     /// what [`crate::agent_dm`] packs; the invite to that chat identity
     /// goes out first, every time. `ask` is Some for an ask — the machine's
@@ -471,6 +477,33 @@ pub(crate) fn join_account_room(app: &AppHandle) {
     let _ = app.state::<AppServices>().human_chat.send(Ctrl::Join);
 }
 
+/// 2026-12-20: the name this machine goes by in the chat — the account
+/// server's word for it, which every machine's list reads there, else the
+/// name it keeps for itself.
+pub(crate) fn chat_name(app: &AppHandle) -> String {
+    let services = app.state::<AppServices>();
+    let local = {
+        let store = services.store.lock().expect("store");
+        crate::commands::display_name(store.settings())
+    };
+    let on_server = services
+        .account_directory
+        .machines()
+        .iter()
+        .find(|machine| machine.is_self)
+        .and_then(|machine| machine.label.clone());
+    crate::swarm::shown_name(&local, on_server.as_deref())
+}
+
+/// 2026-12-20: the chat goes by `name` ([`chat_name`]). A node that is up
+/// under another name starts again under it ([`Ctrl::Rename`]).
+pub(crate) fn rename_node(app: &AppHandle, name: &str) {
+    let _ = app
+        .state::<AppServices>()
+        .human_chat
+        .send(Ctrl::Rename(name.to_owned()));
+}
+
 // ---------------------------------------------------------------------------
 // Background thread (mcp.rs precedent: named thread + dedicated runtime)
 // ---------------------------------------------------------------------------
@@ -538,6 +571,8 @@ fn pending_sleep(at: Option<Instant>) -> tokio::time::Sleep {
 async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(u64, NodeEvent)>();
     let mut node: Option<NodeHandle> = None;
+    // 2026-12-20: the name the node that is up joined under.
+    let mut node_name: Option<String> = None;
     let mut forward: Option<JoinHandle<()>> = None;
     let mut generation: u64 = 0;
     let mut snap = HumanRoomState::default();
@@ -588,6 +623,7 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                         // this loop's own retry: no other retry is pending.
                         retry_at = None;
                         teardown(&mut node, &mut forward).await;
+                        node_name = None;
                         // ADR-019 step 3: this machine's chat node is gone until a new one is up.
                         crate::agent_dm::node_gone(&app);
                         generation += 1;
@@ -698,8 +734,12 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                         }
                         hub_recheck_at = None;
                         let room_for_node = snap.room_id.clone().unwrap_or_default();
+                        // 2026-12-20: the name this node shares — the account
+                        // server's word for this machine, else its own.
+                        let name_for_node = chat_name(&app);
                         match spawn_node(
                             &app,
+                            &name_for_node,
                             &account_key,
                             &room_for_node,
                             generation,
@@ -713,6 +753,7 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                                 // address this node by its identity.
                                 crate::agent_dm::announce(&app, &handle.peer_id.to_string());
                                 node = Some(handle);
+                                node_name = Some(name_for_node);
                                 forward = Some(fwd);
                                 push_state(&app, snap.clone());
                                 // The chat is up: a later failure starts from
@@ -815,6 +856,15 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                         retry_wait = CHAT_RETRY_FIRST;
                         snap = HumanRoomState::default();
                         push_state(&app, snap.clone());
+                    }
+                    Ctrl::Rename(name) => {
+                        // Only a chat that is up under another name takes
+                        // the name now. One that is not — nobody signed in,
+                        // no hub, a failure being retried — reads it when it
+                        // next starts.
+                        if node.is_some() && node_name.as_deref() != Some(name.as_str()) {
+                            join_account_room(&app);
+                        }
                     }
                 }
             }
@@ -919,9 +969,11 @@ fn probe_hub(hub_base: &str, room_id: &str) -> HubProbe {
 /// `DEEPFLUX_TRACKER_URL` mechanism swarm enrollment uses); the data dir is
 /// `<app-data>/human-chat` so the identity + room store survive restarts.
 /// `room_id` is the room the node is about (the id the account key gives):
-/// the gate answers only for a list of that very room.
+/// the gate answers only for a list of that very room. `name` is the name
+/// the node shares when it joins ([`chat_name`]) — read once, here.
 async fn spawn_node(
     app: &AppHandle,
+    name: &str,
     account_key: &[u8; 32],
     room_id: &str,
     generation: u64,
@@ -932,11 +984,7 @@ async fn spawn_node(
         .app_data_dir()
         .map_err(|e| e.to_string())?
         .join("human-chat");
-    let username = {
-        let services = app.state::<AppServices>();
-        let store = services.store.lock().expect("store");
-        crate::commands::display_name(store.settings())
-    };
+    let username = name.to_owned();
     // ADR-019 (2026-11-30): what this node signs with — the account's device
     // and session, read once — and who may join it.
     let Some(credentials) = crate::swarm::NodeCredentials::node_credentials_now() else {

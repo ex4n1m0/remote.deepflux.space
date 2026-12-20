@@ -1005,15 +1005,6 @@ pub fn validate_url(url: &str, enforce_https: bool) -> Result<(String, String), 
     Ok((url.to_owned(), host))
 }
 
-/// Allowlist match: exact host or a subdomain of an allowed domain
-/// (`example.com` allows `cdn.example.com`).
-pub fn host_allowed(host: &str, allowed: &[String]) -> bool {
-    allowed.iter().any(|a| {
-        let a = a.trim().to_ascii_lowercase();
-        !a.is_empty() && (host == a || host.ends_with(&format!(".{a}")))
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Test-only loopback HTTP server: serves `body` with Range support and
 // records request lines so resume behavior is assertable.
@@ -1261,16 +1252,6 @@ mod tests {
         let (url, host) = validate_url("https://CDN.Example.COM:8443/x", true).unwrap();
         assert_eq!(host, "cdn.example.com");
         assert!(url.contains("CDN.Example.COM"));
-    }
-
-    #[test]
-    fn host_allowlist_matching() {
-        let list = vec!["example.com".to_owned()];
-        assert!(host_allowed("example.com", &list));
-        assert!(host_allowed("cdn.example.com", &list));
-        assert!(!host_allowed("notexample.com", &list));
-        assert!(!host_allowed("example.com.evil.io", &list));
-        assert!(!host_allowed("example.com", &[]));
     }
 
     #[test]

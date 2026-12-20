@@ -1095,6 +1095,9 @@ struct TrackerClient {
     /// ADR-019 step 3: this machine's chat identity and its proof, said in
     /// each heartbeat while the chat node is up.
     chat_identity: Option<(String, String)>,
+    /// 2026-12-20: this machine's name, said in the heartbeat while the
+    /// account server has not been told it (the tracker's `label`).
+    name: Option<String>,
 }
 
 impl TrackerClient {
@@ -1109,10 +1112,18 @@ impl TrackerClient {
         self
     }
 
+    /// Say this name in the heartbeat — it is SET on the account server,
+    /// where every machine's list reads it.
+    fn with_name(mut self, name: Option<String>) -> Self {
+        self.name = name;
+        self
+    }
+
     fn new() -> Self {
         Self {
             base: tracker_url().trim_end_matches('/').to_owned(),
             chat_identity: None,
+            name: None,
             // The workspace's pinned agent (`crate::http::https_agent_pinned`):
             // schannel TLS, and no redirect ever followed — a 3xx must
             // surface as an error, never be followed with the MSP1
@@ -1282,6 +1293,11 @@ impl TrackerClient {
             fields["chatPeerId"] = json!(peer);
             fields["chatPeerProof"] = json!(proof);
         }
+        // 2026-12-20: this machine's own name, while the account server has
+        // not been told it — every machine's list reads the name there.
+        if let Some(name) = &self.name {
+            fields["label"] = json!(name);
+        }
         let body =
             canonical_json(&fields).ok_or_else(|| "swarm heartbeat: canonical body".to_owned())?;
         let auth = msp1_authorization(&identity.identity, "POST", &path, &body)?;
@@ -1430,6 +1446,73 @@ impl TrackerClient {
         }
         Ok(machines)
     }
+}
+
+/// 2026-12-20: does this machine owe the account server its name? A typed
+/// name the server has not been told (never, or since a rename) is — it is
+/// said in the heartbeats until the directory reads it there. A blank
+/// setting (the computer's own name) never is: the heartbeat's own
+/// `displayName` fills an unnamed row by itself, and another name there was
+/// set on the website.
+pub(crate) fn name_owed(told: bool, typed: &str) -> bool {
+    !told && !typed.trim().is_empty()
+}
+
+/// 2026-12-20: does this directory read say the account server holds this
+/// machine's name — the moment nothing of it is owed any more, so the
+/// heartbeats stop saying it? A row with no name says nothing; a name that
+/// differs while one is owed has not landed yet (or the tracker is from
+/// before the field).
+fn name_taken(owed: bool, name: &str, server: Option<&str>) -> bool {
+    match server {
+        Some(server) => !owed || server == name,
+        None => false,
+    }
+}
+
+/// 2026-12-20: the name this machine goes by where the others read it —
+/// the account server's word for it, as the chat's join takes it, else its
+/// own.
+pub(crate) fn shown_name(local: &str, server: Option<&str>) -> String {
+    server
+        .and_then(crate::commands::wire_safe_name)
+        .unwrap_or_else(|| local.to_owned())
+}
+
+/// 2026-12-20: the account server holds this machine's name — remember it,
+/// so the heartbeats stop saying it. Only while the name is still the one
+/// the tick read: a rename saved meanwhile is owed, not told.
+fn name_told(app: &AppHandle, name: &str) {
+    let services = app.state::<crate::commands::AppServices>();
+    let mut store = services.store.lock().expect("store");
+    if store.settings().name_told || crate::commands::display_name(store.settings()) != name {
+        return;
+    }
+    let mut next = store.settings().clone();
+    next.name_told = true;
+    if let Err(reason) = store.update_settings(next) {
+        eprintln!("[swarm] the name flag could not be saved: {reason}");
+    }
+}
+
+/// The heartbeats to try until one is taken (2026-12-20: one list for the
+/// three fields a tracker can be from before). Each says less than the one
+/// before it — first the name, then the chat identity, then the room — and
+/// a tracker's schema is strict: one field it does not know refuses the
+/// WHOLE heartbeat. `(chat identity, name, room)`; a field that was not to
+/// be said is not tried at all. The last one is the bare heartbeat.
+fn heartbeat_attempts(say_chat: bool, say_name: bool, say_room: bool) -> Vec<(bool, bool, bool)> {
+    let mut tries = vec![(say_chat, say_name, say_room)];
+    if say_name {
+        tries.push((say_chat, false, say_room));
+    }
+    if say_chat {
+        tries.push((false, false, say_room));
+    }
+    if say_room {
+        tries.push((false, false, false));
+    }
+    tries
 }
 
 /// Read an error response's body, bounded — the tracker's error JSON is
@@ -2174,6 +2257,11 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
             // it refuses the WHOLE heartbeat — its schema is strict).
             let mut chat_cache: Option<Option<(String, String)>> = None;
             let mut chat_refused_at: Option<u32> = None;
+            // 2026-12-20: the tick at which the tracker last refused this
+            // machine's name (said again later, not every tick), and whether
+            // the last tick owed it — a change sends the heartbeat at once.
+            let mut name_refused_at: Option<u32> = None;
+            let mut name_owed_last = false;
             // ADR-019 step 3: this machine's chat identity becoming known or
             // gone (human_chat) sends here; the tick then says it at once.
             let (room_wake_tx, room_wake_rx) = std::sync::mpsc::channel::<()>();
@@ -2223,6 +2311,9 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                                 None
                             };
                             let name = crate::commands::display_name(settings).to_owned();
+                            // 2026-12-20: a typed name the account server
+                            // has not been told.
+                            let name_owed = name_owed(settings.name_told, &settings.device_name);
                             // ADR-019: only a session that came from the
                             // sign-in carries account trust to end.
                             let from_sign_in = session.account.is_some();
@@ -2247,7 +2338,7 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             (
                                 session.token,
                                 session_expires_at_ms,
-                                (signaling, name),
+                                (signaling, name, name_owed),
                                 from_sign_in,
                                 account_key,
                                 chat,
@@ -2304,15 +2395,29 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                 chat_cache = Some(chat.clone());
                 let say_chat = chat.is_some()
                     && !chat_refused_at.is_some_and(|at| tick.wrapping_sub(at) < ROOM_RETRY_TICKS);
-                if tick.is_multiple_of(2) || room_changed || chat_changed {
-                    let (signaling, name) = &contact;
-                    let beat = |with_chat: bool| {
+                // 2026-12-20: a name the account server has not been told
+                // goes out at once (the tick a rename wakes), and then with
+                // every heartbeat until the directory reads it there.
+                let name_changed = contact.2 != name_owed_last;
+                name_owed_last = contact.2;
+                let say_name = contact.2
+                    && !name_refused_at.is_some_and(|at| tick.wrapping_sub(at) < ROOM_RETRY_TICKS);
+                let say_room = !matches!(room_field, RoomField::Unreported);
+                if tick.is_multiple_of(2) || room_changed || chat_changed || name_changed {
+                    let (signaling, name, _) = &contact;
+                    let beat = |with_chat: bool, with_name: bool, room: RoomField<'_>| {
                         let client = if with_chat {
-                            client
-                                .clone()
-                                .with_chat_identity(chat.as_ref().map(|c| c.0.clone()), chat.as_ref().map(|c| c.1.clone()))
+                            client.clone().with_chat_identity(
+                                chat.as_ref().map(|c| c.0.clone()),
+                                chat.as_ref().map(|c| c.1.clone()),
+                            )
                         } else {
                             client.clone()
+                        };
+                        let client = if with_name {
+                            client.with_name(Some(name.clone()))
+                        } else {
+                            client
                         };
                         client
                             .heartbeat_reply(
@@ -2320,39 +2425,47 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                                 &session_token,
                                 signaling.as_deref(),
                                 name,
-                                room_field,
+                                room,
                             )
                             .ok()
                     };
-                    let mut reply = beat(say_chat);
-                    if say_chat && reply.as_ref().is_some_and(|reply| reply.room_refused) {
-                        // Maybe only the chat identity was refused (a tracker
-                        // from before it): once more without it.
-                        let again = beat(false);
-                        if again.as_ref().is_some_and(|again| !again.room_refused) {
-                            chat_refused_at = Some(tick);
-                            reply = again;
+                    // Until one is taken: each try says less than the one
+                    // before it ([`heartbeat_attempts`]). The one that was
+                    // taken says which fields the tracker is from before.
+                    let mut reply = None;
+                    let mut taken = (false, false, false);
+                    for attempt in heartbeat_attempts(say_chat, say_name, say_room) {
+                        let room = if attempt.2 {
+                            room_field
+                        } else {
+                            RoomField::Unreported
+                        };
+                        match beat(attempt.0, attempt.1, room) {
+                            Some(beat_reply) if beat_reply.room_refused => reply = Some(beat_reply),
+                            other => {
+                                reply = other;
+                                taken = attempt;
+                                break;
+                            }
                         }
                     }
-                    if !matches!(room_field, RoomField::Unreported)
-                        && reply.as_ref().is_some_and(|reply| reply.room_refused)
-                    {
+                    if say_name && !taken.1 {
+                        eprintln!(
+                            "[swarm] the account server does not know the name field — the name is not said for the next few minutes"
+                        );
+                        name_refused_at = Some(tick);
+                    }
+                    // The chat identity was the refused one only if the
+                    // heartbeat was taken with the room still said.
+                    if say_chat && !taken.0 && taken.2 == say_room {
+                        chat_refused_at = Some(tick);
+                    }
+                    if say_room && !taken.2 {
                         eprintln!(
                             "[swarm] the account server refused the room field — it has no \
                              rooms; the room is not reported for the next few minutes"
                         );
                         room_refused_at = Some(tick);
-                        // The heartbeat itself is not lost: once more, at
-                        // once, without the field.
-                        reply = client
-                            .heartbeat_reply(
-                                &identity,
-                                &session_token,
-                                signaling.as_deref(),
-                                name,
-                                RoomField::Unreported,
-                            )
-                            .ok();
                     }
                     // ADR-019 (2026-11-30): the tracker takes at most ten room
                     // moves per machine an hour and leaves one more for later.
@@ -2477,6 +2590,15 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                     // stays.
                     Ok(machines) if machines.is_empty() && in_room => {}
                     Ok(machines) => {
+                        let own_label = machines
+                            .iter()
+                            .find(|machine| machine.installation_id == identity.installation_id())
+                            .and_then(|machine| machine.label.clone());
+                        // 2026-12-20: the account server holds this machine's
+                        // name — nothing of it is owed from now on.
+                        if name_taken(contact.2, &contact.1, own_label.as_deref()) {
+                            name_told(&app, &contact.1);
+                        }
                         let present: Vec<String> =
                             machines.iter().map(|m| m.installation_id.clone()).collect();
                         {
@@ -2491,6 +2613,15 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                                 .account_directory
                                 .update(&identity.installation_id(), machines.clone());
                         }
+                        // 2026-12-20: the chat goes by the name the others
+                        // read for this machine — the account server's word,
+                        // once it has one. A node up under another name
+                        // starts again under it; every tick asks, so a name
+                        // the node missed is not missed for good.
+                        crate::human_chat::rename_node(
+                            &app,
+                            &shown_name(&contact.1, own_label.as_deref()),
+                        );
                         let _ = crate::chat::prune_account_intents(&app, &present);
                         // ADR-019 (security review, B1): pairings made with
                         // account machines end when the machine leaves the
@@ -3404,6 +3535,175 @@ mod tests {
         assert_eq!(
             agent_completion_error(418, ""),
             "the account server refused the model call (HTTP 418)"
+        );
+    }
+
+    /// 2026-12-20: a typed name the account server has not been told is
+    /// owed — never, or since a rename; the computer's own name never is.
+    #[test]
+    fn a_typed_name_the_account_server_has_not_been_told_is_owed() {
+        // A file from before the flag: a typed name is owed by itself.
+        assert!(name_owed(false, "Studio PC"));
+        assert!(name_owed(false, " Studio PC "));
+        // Told: nothing is owed — a rename sets the flag back.
+        assert!(!name_owed(true, "Studio PC"));
+        // A blank setting is the computer's own name: the heartbeat's
+        // displayName fills an unnamed row, and another name there was set
+        // on the website.
+        assert!(!name_owed(false, ""));
+        assert!(!name_owed(false, "   "));
+    }
+
+    /// 2026-12-20: the directory read says when the account server holds
+    /// this machine's name — the moment the heartbeats stop saying it.
+    #[test]
+    fn the_directory_says_when_the_server_holds_the_name() {
+        let name = "Studio PC";
+        // Owed, and landed: told.
+        assert!(name_taken(true, name, Some("Studio PC")));
+        // Owed, and the server still says another word (or the tracker is
+        // from before the field): not told, asked again.
+        assert!(!name_taken(true, name, Some("STUDIO-PC")));
+        // A row with no name says nothing.
+        assert!(!name_taken(true, name, None));
+        assert!(!name_taken(false, name, None));
+        // Nothing owed: any name the server holds is its own (one set on the
+        // website included) — nothing is said, nothing is undone.
+        assert!(name_taken(false, name, Some("Studio PC")));
+        assert!(name_taken(false, name, Some("Living room PC")));
+    }
+
+    /// 2026-12-20: the name the others read is the account server's word,
+    /// as the wire rule has it (the chat's join takes it so); without a
+    /// usable one it is the machine's own.
+    #[test]
+    fn the_name_shown_is_the_servers_word() {
+        assert_eq!(shown_name("DESKTOP-PC", Some("Studio PC")), "Studio PC");
+        assert_eq!(shown_name("DESKTOP-PC", Some(" Studio PC ")), "Studio PC");
+        assert_eq!(shown_name("Studio PC", None), "Studio PC");
+        // What cannot be a name is not taken.
+        let not_a_name: String = std::iter::repeat_n(char::from(7), 3).collect();
+        assert_eq!(shown_name("DESKTOP-PC", Some(&not_a_name)), "DESKTOP-PC");
+    }
+
+    /// 2026-12-20: each try of a refused heartbeat says less — the name
+    /// first, then the chat identity, then the room — and the bare heartbeat
+    /// is always the last one.
+    #[test]
+    fn each_try_of_a_refused_heartbeat_says_less() {
+        // Everything said: four tries, each one field poorer.
+        assert_eq!(
+            heartbeat_attempts(true, true, true),
+            vec![
+                (true, true, true),
+                (true, false, true),
+                (false, false, true),
+                (false, false, false)
+            ]
+        );
+        // No name owed: the name is never tried.
+        assert_eq!(
+            heartbeat_attempts(true, false, true),
+            vec![
+                (true, false, true),
+                (false, false, true),
+                (false, false, false)
+            ]
+        );
+        // Nothing to drop but the room.
+        assert_eq!(
+            heartbeat_attempts(false, false, true),
+            vec![(false, false, true), (false, false, false)]
+        );
+        // A room the tracker was not told: the bare heartbeat is the last.
+        assert_eq!(
+            heartbeat_attempts(true, true, false),
+            vec![
+                (true, true, false),
+                (true, false, false),
+                (false, false, false)
+            ]
+        );
+        assert_eq!(
+            heartbeat_attempts(false, false, false),
+            vec![(false, false, false)]
+        );
+    }
+
+    /// 2026-12-20: the heartbeat says this machine's name — SET on the
+    /// account server — while it has not been told it, and never after.
+    #[test]
+    fn the_heartbeat_says_the_name_only_while_it_is_owed() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: std::sync::Arc<Mutex<Vec<CapturedRequest>>> = Default::default();
+        let sink = captured.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let request = serve_exchange(
+                    stream,
+                    Some(&http_response(
+                        "200 OK",
+                        r#"{"seenAt":"2026-12-20T22:00:00.000Z"}"#,
+                    )),
+                );
+                sink.lock().unwrap_or_else(|p| p.into_inner()).push(request);
+            }
+        });
+        unsafe { std::env::set_var("DEEPFLUX_TRACKER_URL", format!("http://{addr}")) };
+        let identity = SwarmIdentity::load_or_create(&InMemorySessionStore::default()).unwrap();
+        let token = "t".repeat(64);
+        let beat = |client: &TrackerClient| {
+            client
+                .heartbeat_reply(&identity, &token, None, "Studio PC", RoomField::NoRoom)
+                .unwrap()
+                .status
+        };
+        assert_eq!(
+            beat(&TrackerClient::new().with_name(Some("Studio PC".to_owned()))),
+            200
+        );
+        assert_eq!(beat(&TrackerClient::new()), 200);
+        unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
+        let requests = recorded(&captured, 2);
+        assert_eq!(requests.len(), 2);
+        // Machine-signed like every heartbeat, to this machine's own route.
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(
+            requests[0].path,
+            format!(
+                "/api/v1/account/machines/{}/heartbeat",
+                identity.installation_id()
+            )
+        );
+        assert!(
+            requests[0].body.contains(r#""label":"Studio PC""#),
+            "{}",
+            requests[0].body
+        );
+        assert!(
+            requests[0].body.contains(r#""displayName":"Studio PC""#),
+            "{}",
+            requests[0].body
+        );
+        assert!(
+            requests[0]
+                .header("authorization")
+                .is_some_and(|v| v.starts_with("MSP1 ")),
+            "signed over the body that carries the name"
+        );
+        assert_eq!(requests[0].header("x-msp-session"), Some(token.as_str()));
+        // Told: the next heartbeat does not say it — a rename made on the
+        // website in between is not undone.
+        assert!(!requests[1].body.contains("label"), "{}", requests[1].body);
+        assert!(
+            requests[1].body.contains(r#""displayName":"Studio PC""#),
+            "{}",
+            requests[1].body
         );
     }
 
