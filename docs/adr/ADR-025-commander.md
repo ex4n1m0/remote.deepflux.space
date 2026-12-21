@@ -534,7 +534,39 @@ end; and a slow uplink tore every large file down at the liveness line.
 - Not built, for the owner to decide: whether a computer may delete for
   good where its Recycle Bin is turned off.
 
-## Deployment, when the owner says so
+## Deployment — done, 2026-12-21 (the owner: "commit and deploy")
+
+- **The ticket key** (id 1): an Ed25519 pair made for this release. The
+  private half went from its temp file straight into the account server's
+  Vercel environment (`RELAY_TICKET_PRIVATE_KEY`, a secret — never printed,
+  the temp file deleted) with `RELAY_TICKET_KEY_ID=1` and
+  `RELAY_URL=https://relay.deepflux.space`; the public half is in the
+  relay's environment and in the app's `TICKET_KEYS`.
+- **The account server**: tracker `8f8a554` (the relay service and the
+  ticket route), deployed as production `tracker-7mmz5by34`; the route
+  answers 401 `unsigned_request` live (503 would have said "not
+  configured"). The 0.17.0 manifest on `9f60c79`, deployed as
+  `tracker-6x0av1wyk`.
+- **The relay**: `relay.js` installed at `/opt/deeparzak-relay` on the GCP
+  machine `msp-relay`, as its own `deeparzak-relay.service` (system user
+  `deeparzak`, `ProtectSystem=strict`, `ProtectHome=true`, the public key
+  in its environment); one Caddy block for `relay.deepflux.space`
+  (`flush_interval -1`) appended and reloaded gracefully — the machine's
+  three existing services untouched, five active after. DNS: A record
+  `relay → 136.67.243.194` (the `staging-tracker` pattern); Let's Encrypt
+  certificate (`YE2`) valid to 2027-03-21. `https://relay.deepflux.space/
+  v1/hello` answers 400 `{"error":"header"}` from outside, as designed.
+  No firewall change was needed — 80/443 were already open.
+- **The release**: app `3cb678e` (the Commander) + `1437441`
+  ("release 0.17.0"), tag `v0.17.0`, both pushed with the tracker branch.
+  Installer `Deeparzak-0.17.0-x64-setup.exe`, **7,330,004 bytes, sha256
+  `baca802e5eb43c445863105bdb6816e9332ff59a2f13f27f99bc32358eaa8171`**,
+  served at the counted route `/api/download/…`. Verified live from the
+  manifest's own addresses: the manifest says 0.17.0 with exactly that
+  size and hash, a whole download at its url matches both, the ticket
+  route 401, the relay 400, the site 200. (The installer itself is
+  deliberately git-ignored — the deploy ships it from disk, the way
+  0.16.6 went out.)
 
 The relay service (`services/deeparzak-relay/` in the tracker repo: one Node
 file, no packages) on the GCP machine `msp-relay` behind its Caddy as
