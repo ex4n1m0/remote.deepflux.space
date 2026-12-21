@@ -1,13 +1,12 @@
 # ADR-024 — The agent's web search goes through the account server, on the owner's Z.ai key (owner's choice, 2026-12-21)
 
-Status: **the server side is live** — tracker `bd7c16e`, production
-`tracker-36kyrjyau`, 2026-12-21 (the owner: "you can commit and deploy").
-**The app side is committed on `feat/deepclaw` and not released**: installed
-copies search through DuckDuckGo until 0.16.6 goes out. Extends ADR-020 (the
-account server holds the owner's key) and ADR-021 (the web tools); it
-supersedes the `web_search` part of ADR-021, and changes one rule of the
-model-call route: who keeps the unit of an abandoned call (live since the
-same deployment).
+Status: **released as 0.16.6** (2026-12-21). The server side: tracker
+`bd7c16e`, production `tracker-36kyrjyau`. The app: `445c4f6` + `37ce82d`,
+tag `v0.16.6`, on `feat/deepclaw`; manifest `f53e212`, production
+`tracker-9uc1rhkg9`. Extends ADR-020 (the account server holds the owner's
+key) and ADR-021 (the web tools); it supersedes the `web_search` part of
+ADR-021, and changes one rule of the model-call route: who keeps the unit of
+an abandoned call (live since the first deployment).
 
 ## The owner's words (2026-12-21)
 
@@ -223,12 +222,29 @@ Known and left:
   uncleaned (`agent/mod.rs`) — the class of the 2026-12-20 server-text
   finding.
 
-## The release
+## The release (0.16.6)
 
-Not released as an app. The server went out first, as the order asks:
-tracker `bd7c16e`, production `tracker-36kyrjyau` (2026-12-21) — the new
-route answers 401 to an unsigned request, the model route answers as
-before, the manifest is byte-identical, the 0.16.5 installer is still
-served at its own address — and the first real searches were made through
-it the same hour (the "Live" row). What it cost the owner's key: four
-cents. Left: the app, as 0.16.6, on the owner's word.
+Released 2026-12-21, on the owner's evident word: "you can commit and
+deploy", then — told that the app release was a separate step — "when i
+check for updates in the app, still didn't show 0.16.6".
+
+The server went out first, as the order asks: tracker `bd7c16e`, production
+`tracker-36kyrjyau` — the new route answers 401 to an unsigned request, the
+model route answers as before, the manifest was byte-identical, the 0.16.5
+installer still served at its own address — and the first real searches were
+made through it the same hour (the "Live" row).
+
+Then the app: `445c4f6` (the work) and `37ce82d` (the version) = tag
+`v0.16.6`; installer `Deeparzak_0.16.6_x64-setup.exe`, 7 048 520 bytes,
+SHA-256 `ddec84aeaff1ff3468b1c15bf5f66200946856250ab306329ce258446f20b280`;
+on the release tree, one real agent turn with the 69 tools and one real
+search. Tracker manifest `f53e212`; production `tracker-9uc1rhkg9`. Checked
+from the site: the manifest says 0.16.6 and its url is the counted route; a
+whole download at that address has the manifest's size and hash; the 0.16.5
+installer is a 404 on both its paths; the landing names 0.16.6
+(`livecheck.sh` 29 of 29). Within a minute of the deploy the site had
+counted two more downloads of the 0.16.6 installer — the owner's machines
+checking for the update. What the live checks cost the owner's key: five
+cents. Neither repository was pushed when this was written. Left to the
+owner's machines: the update itself (two presses each), and the agent's
+first search in the live app.
