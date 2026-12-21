@@ -132,7 +132,9 @@ Three rules hold across all of them:
   request was not shown to be held back, nor shown not to be. There is no
   retry, no back-off and no second search source. A search API with a key
   the owner keeps on the server, or the model provider's own search, is the
-  durable fix — the owner's decision.
+  durable fix — the owner's decision. Decided 2026-12-21 (ADR-024): the
+  model provider's own search, asked of the account server, on the owner's
+  key; this paragraph stays as the record of what was.
 - **A window capture** asks the window to draw itself (`PrintWindow`) on a
   spare thread with a 2 s limit; a window that does not answer in time is
   captured from the screen instead, and the capture says so. Without this,

@@ -1875,7 +1875,7 @@ fn wait_for_sign_out(app: &AppHandle) {
 }
 
 // ---------------------------------------------------------------------------
-// The agent's model call (ADR-020): the account server's proxy
+// The agent's model call and search: the account server's proxy (ADR-020)
 // ---------------------------------------------------------------------------
 
 /// ADR-020: the assistant's one model call — the account server's proxy,
@@ -1888,16 +1888,68 @@ fn wait_for_sign_out(app: &AppHandle) {
 /// worker thread — never on the UI thread (55 s, the server's cap).
 pub fn agent_completions(body_json: &str) -> Result<serde_json::Value, String> {
     const PATH: &str = "/api/v1/account/agent/completions";
+    agent_post(
+        PATH,
+        body_json,
+        "model call",
+        Duration::from_secs(55),
+        None,
+        agent_completion_error,
+    )
+}
+
+/// The most that is read of a search's reply — 1 MiB, as the page search's
+/// body was capped. Twenty results of bounded text are a few tens of KiB; a
+/// reply past it is cut short, and does not parse.
+const SEARCH_REPLY_CAP: u64 = 1024 * 1024;
+
+/// The assistant's web search — the account server's search, the owner's key
+/// never on a machine — signed like the model call ([`agent_completions`]).
+/// `body_json` MUST be the EXACT string sent over the wire, for the same
+/// reason: `{query, max_results}`. On 2xx the search's JSON passes through
+/// (`results`; `agent::web::results_text` is the app's read of it). Blocks
+/// for up to 35 s — never on the UI thread.
+pub fn agent_search(body_json: &str) -> Result<serde_json::Value, String> {
+    const PATH: &str = "/api/v1/account/agent/search";
+    // 35 s, 5 past the server's own ceiling of 30 s: this clock starts
+    // first, and at 30 the model read the client's timeout where the
+    // server's own 502 says what became of the call.
+    agent_post(
+        PATH,
+        body_json,
+        "search",
+        Duration::from_secs(35),
+        Some(SEARCH_REPLY_CAP),
+        agent_search_error,
+    )
+}
+
+/// One POST of the assistant's to the account server — the model call and
+/// the search both — signed like every account request (MSP1 device
+/// signature + session). `what` names the call in a transport error ("model
+/// call", "search"); `refusal` words an HTTP error, so that each call says
+/// what its status means; `reply_cap` is the most that is read of a
+/// reply's body (`None`: all of it). On 2xx the reply's JSON; any other
+/// status is the call's refusal — a 3xx among them, since nothing is
+/// followed.
+fn agent_post(
+    path: &str,
+    body_json: &str,
+    what: &str,
+    timeout: Duration,
+    reply_cap: Option<u64>,
+    refusal: fn(u16, &str) -> String,
+) -> Result<serde_json::Value, String> {
     let identity = SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore)
-        .map_err(|e| format!("agent model call: {e}"))?;
+        .map_err(|e| format!("agent {what}: {e}"))?;
     let session = load_session(&crate::credstore::WindowsCredStore)
         .ok_or_else(|| "not signed in to an account".to_owned())?;
-    let auth = msp1_authorization(&identity.identity, "POST", PATH, body_json)?;
-    let url = format!("{}{PATH}", tracker_url().trim_end_matches('/'));
+    let auth = msp1_authorization(&identity.identity, "POST", path, body_json)?;
+    let url = format!("{}{path}", tracker_url().trim_end_matches('/'));
     // No redirect is followed (a security review finding, 2026-12-20): the
     // session's bearer travels in a header of this app's own, which ureq
     // would pass on to whatever host answered with a redirect.
-    let agent = crate::http::https_agent_pinned(Duration::from_secs(55), "deeparzak-agent");
+    let agent = crate::http::https_agent_pinned(timeout, "deeparzak-agent");
     match agent
         .post(&url)
         .set("authorization", &auth)
@@ -1905,13 +1957,29 @@ pub fn agent_completions(body_json: &str) -> Result<serde_json::Value, String> {
         .set("Content-Type", "application/json")
         .send_string(body_json)
     {
-        Ok(resp) => resp
-            .into_json::<serde_json::Value>()
-            .map_err(|e| format!("agent model call: unreadable reply: {e}")),
-        Err(ureq::Error::Status(status, resp)) => {
-            Err(agent_completion_error(status, &read_error_body(resp)))
+        // Nothing is followed, so a 3xx comes back as an answer of its own:
+        // not a reply to read, but a status to word.
+        Ok(resp) if (200..300).contains(&resp.status()) => {
+            reply_json(resp.into_reader(), reply_cap)
+                .map_err(|e| format!("agent {what}: unreadable reply: {e}"))
         }
-        Err(e) => Err(format!("agent model call: {e}")),
+        Ok(resp) => Err(refusal(resp.status(), &read_error_body(resp))),
+        Err(ureq::Error::Status(status, resp)) => Err(refusal(status, &read_error_body(resp))),
+        Err(e) => Err(format!("agent {what}: {e}")),
+    }
+}
+
+/// A reply's body as JSON: all of it when `cap` is `None`, as the model
+/// call's reply is read; only its first `cap` bytes otherwise, so that a
+/// body past the cap ends mid-way and does not parse. It takes the reader,
+/// not the response, so that it is tried on a cursor.
+fn reply_json(
+    reader: impl std::io::Read,
+    cap: Option<u64>,
+) -> Result<serde_json::Value, serde_json::Error> {
+    match cap {
+        Some(cap) => serde_json::from_reader(reader.take(cap)),
+        None => serde_json::from_reader(reader),
     }
 }
 
@@ -1940,18 +2008,11 @@ fn proxy_error_fields(body: &str) -> (Option<String>, String) {
     (code, message)
 }
 
-/// The user-facing failure of one proxy model call: the status mapped to
-/// what it means for the user, with the server's own code/message when it
-/// sent one. Pure for unit tests.
-fn agent_completion_error(status: u16, body: &str) -> String {
+/// An HTTP error of the account server as the person reads it: `headline
+/// (HTTP status)`, then the server's own code and message when it sent
+/// them. What [`agent_completion_error`] and [`agent_search_error`] share.
+fn refusal_text(status: u16, body: &str, headline: &str) -> String {
     let (code, message) = proxy_error_fields(body);
-    let headline = match status {
-        401 => "sign in again",
-        429 => "daily model allowance reached",
-        503 => "the model is not configured on the server",
-        502 => "the model upstream failed",
-        _ => "the account server refused the model call",
-    };
     // The server's code and message under the same bound as everywhere a
     // server's text reaches the window (`shown_code`, `shown_message`).
     let code = code.as_deref().map(shown_code);
@@ -1963,6 +2024,40 @@ fn agent_completion_error(status: u16, body: &str) -> String {
         (None, message) => format!(" — {message}"),
     };
     format!("{headline} (HTTP {status}){detail}")
+}
+
+/// The user-facing failure of one proxy model call: the status mapped to
+/// what it means for the user, with the server's own code/message when it
+/// sent one. Pure for unit tests.
+fn agent_completion_error(status: u16, body: &str) -> String {
+    refusal_text(
+        status,
+        body,
+        match status {
+            401 => "sign in again",
+            429 => "daily model allowance reached",
+            503 => "the model is not configured on the server",
+            502 => "the model upstream failed",
+            _ => "the account server refused the model call",
+        },
+    )
+}
+
+/// [`agent_completion_error`] for a search: the status mapped to what it
+/// means for the user, with the server's own code/message when it sent
+/// one. Pure for unit tests.
+fn agent_search_error(status: u16, body: &str) -> String {
+    refusal_text(
+        status,
+        body,
+        match status {
+            401 => "sign in again",
+            429 => "the day's allowance is reached",
+            503 => "search is not configured on the server",
+            502 => "the search upstream failed",
+            _ => "the account server refused the search",
+        },
+    )
 }
 
 /// Whether a heartbeat thread of `cycle` still owns the account: the cycle
@@ -3552,6 +3647,84 @@ mod tests {
             agent_completion_error(418, ""),
             "the account server refused the model call (HTTP 418)"
         );
+    }
+
+    /// A search through the account server is refused in the words a model
+    /// call is: what the status means for the person, with the server's own
+    /// code and message when it sent them.
+    #[test]
+    fn a_search_refusal_says_what_it_means() {
+        // The tracker's error shape: {error:{code,message}}.
+        let limited = agent_search_error(
+            429,
+            r#"{"error":{"code":"rate_limited","message":"daily agent allowance exhausted; retry after UTC midnight","retryable":true}}"#,
+        );
+        assert!(
+            limited.starts_with("the day's allowance is reached (HTTP 429)"),
+            "{limited}"
+        );
+        assert!(limited.contains("rate_limited"), "{limited}");
+        assert!(
+            limited.contains("retry after UTC midnight"),
+            "the server's own sentence is kept: {limited}"
+        );
+        // No body at all: the status alone names the reason.
+        assert_eq!(
+            agent_search_error(503, ""),
+            "search is not configured on the server (HTTP 503)"
+        );
+        assert_eq!(
+            agent_search_error(502, ""),
+            "the search upstream failed (HTTP 502)"
+        );
+        // The flat shape {error:"code",message:"…"} reads the same way.
+        assert_eq!(
+            agent_search_error(
+                401,
+                r#"{"error":"unauthorized","message":"session token invalid"}"#
+            ),
+            "sign in again (HTTP 401) — unauthorized: session token invalid"
+        );
+        // A status the map does not know is still a plain sentence.
+        assert_eq!(
+            agent_search_error(418, ""),
+            "the account server refused the search (HTTP 418)"
+        );
+        // A code or a message that may not be shown — one of several lines,
+        // as a hostile or an impersonated server may send — is not shown.
+        assert_eq!(
+            agent_search_error(
+                502,
+                r#"{"error":{"code":"upstream\nfailure","message":"two\nlines"}}"#
+            ),
+            "the search upstream failed (HTTP 502) — no code"
+        );
+    }
+
+    /// A reply's body is read whole for the model call, and through a cap
+    /// for the search: a body past the cap is cut short, and does not parse.
+    #[test]
+    fn a_reply_is_read_whole_or_through_its_cap() {
+        let body = r#"{"results":[{"title":"a","url":"https://a.b/"}]}"#;
+        let whole = reply_json(std::io::Cursor::new(body), None).unwrap();
+        assert_eq!(whole["results"][0]["title"], "a");
+        // Exactly the cap parses; one byte less is cut mid-way.
+        let cap = body.len() as u64;
+        assert_eq!(
+            reply_json(std::io::Cursor::new(body), Some(cap)).unwrap(),
+            whole
+        );
+        assert!(reply_json(std::io::Cursor::new(body), Some(cap - 1)).is_err());
+        // Without a cap any length is read: two MiB of padding, whole.
+        let big = format!(r#"{{"pad":"{}"}}"#, "x".repeat(2 * 1024 * 1024));
+        let read = reply_json(std::io::Cursor::new(big), None).unwrap();
+        assert_eq!(read["pad"].as_str().map(str::len), Some(2 * 1024 * 1024));
+        // Through the search's cap, a reply past it does not parse.
+        let big = format!(
+            r#"{{"pad":"{}"}}"#,
+            "x".repeat(SEARCH_REPLY_CAP as usize + 1024)
+        );
+        assert!(reply_json(std::io::Cursor::new(big), Some(SEARCH_REPLY_CAP)).is_err());
     }
 
     /// 2026-12-20: a name the account server has not been told is owed —
