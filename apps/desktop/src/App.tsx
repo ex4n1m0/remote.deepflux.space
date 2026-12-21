@@ -29,9 +29,13 @@ import { PaneDivider, readAgentWidth, writeAgentWidth } from "./components/PaneD
 import { machineTalk, TALK_WAITING } from "./components/machineTalk";
 import { ErrorBanner } from "./components/Common";
 import { UpdateBanner } from "./components/UpdateBanner";
+import { ViewTabs, type TabDesc } from "./components/ViewTabs";
+import { Commander } from "./components/Commander";
 import { useUpdate } from "./hooks/useUpdate";
 import { useTheme } from "./hooks/useTheme";
+import { useCommander } from "./hooks/useCommander";
 import { api } from "./ipc";
+import { ARZAK, readViewTab, THIS_PC, writeViewTab, type ViewTab } from "./viewTab";
 import { signInGate } from "./state/swarm";
 import mark from "./assets/mark.png";
 
@@ -53,6 +57,18 @@ export default function App() {
   // ADR-013 D4/P3 human chat: the humans-only E2E room surface (a separate
   // user surface from the machine list — no agent tool reads/posts rooms).
   const humanRooms = useHumanRooms();
+  // ADR-025: the Commander's pushes (jobs, peer states, the remote-active
+  // sign). The sign shows on the Arzak page too, so the hook is mounted
+  // here, above the views.
+  const commander = useCommander();
+  // ADR-025: which view is showing — Arzak, or one of the Commander tabs.
+  // Kept on this machine like the theme; an unknown kept value starts
+  // Arzak (readViewTab), and a kept machine that has left the account
+  // falls back once the directory is in.
+  const [view, setView] = useState<ViewTab>(readViewTab);
+  useEffect(() => {
+    writeViewTab(view);
+  }, [view]);
   // ADR-019, ADR-020: the account's chat is the main view. `humanRoomOpen`
   // is the choice to show its conversation: it starts open, and the sign-in
   // gate closing the app puts it back (the reset below), so the app opens
@@ -91,6 +107,12 @@ export default function App() {
   // choice is this machine's (useTheme).
   const [theme, setTheme] = useTheme();
   const chat = useChat(selectedKey);
+  // The screenshot button (the owner, 2026-12-21): one press on a
+  // computer's page, the picture opens with the default image viewer when
+  // it arrives — this computer's at once, another's over the sealed
+  // channel the Commander's files travel.
+  const [shotBusy, setShotBusy] = useState(false);
+  const [shotError, setShotError] = useState<string | null>(null);
   // ADR-020 "Agent Listens": the account machines whose agent prompts to this
   // machine's assistant may reach (by installation id). Read once at start;
   // every toggle returns the list as it is then, so it is never out of step
@@ -157,6 +179,19 @@ export default function App() {
         }
       : null;
   const selected = machines.find((m) => m.key === selectedKey) ?? null;
+  // ADR-025: the Commander tabs' names are the rail's names (same
+  // derivation); a machine key as words elsewhere ("This computer" when
+  // none — the transfer lines say it that way).
+  const machineName = (key: string) => machines.find((m) => m.key === key)?.name ?? key;
+  // A kept view naming a machine that is no longer in the account is Arzak
+  // again — only once the directory has loaded (before that the list is
+  // simply not in yet, not empty).
+  useEffect(() => {
+    if (!accountDirectory.loaded) return;
+    if (view.view === "commander" && view.machine !== null && !machines.some((m) => m.key === view.machine)) {
+      setView(ARZAK);
+    }
+  }, [accountDirectory.loaded, machines, view]);
   // Landing with machines but no selection: open the first one — the
   // center column should never be an empty "pick something" screen when
   // there is an obvious page to show.
@@ -185,12 +220,21 @@ export default function App() {
   const appOpen = gate === "open";
   // The gate replaces the whole app: overlays that were open when it
   // closed must not come back with the next sign-in — the app opens on
-  // the chat again, and without the last account's notice line.
+  // the chat again, on the Arzak view, and without the last account's
+  // notice line. Only a CLOSE resets (the window mounts on the gate, with
+  // nothing to reset — and the view the machine kept must survive until
+  // the sign-in opens the app).
+  const wasOpenRef = useRef(false);
   useEffect(() => {
-    if (appOpen) return;
+    if (appOpen) {
+      wasOpenRef.current = true;
+      return;
+    }
+    if (!wasOpenRef.current) return;
     setConfigOpen(false);
     setAboutOpen(false);
     setHumanRoomOpen(true);
+    setView(ARZAK);
     clearInfo();
   }, [appOpen]);
   if (gate !== "open") {
@@ -208,6 +252,20 @@ export default function App() {
     humanRoomOpen &&
     (accountSignedIn ||
       (humanRooms.state === null ? bridgePresent : humanRooms.state.room_set));
+
+  // ADR-025: the strip — Arzak, then this computer's Commander tab, then
+  // one per other machine of the account (the rail's rows: same names,
+  // the unusable ones already out).
+  const tabs: TabDesc[] = [
+    { id: "arzak", label: "Arzak", tab: ARZAK },
+    { id: "commander:", label: "Commander · This PC", tab: THIS_PC },
+    ...machines.map((m) => ({
+      id: "commander:" + m.key,
+      label: "Commander · " + m.name,
+      tab: { view: "commander" as const, machine: m.key },
+    })),
+  ];
+  const commanderView = view.view === "commander" ? view : null;
 
   return (
     <div className="app agent-first">
@@ -233,6 +291,22 @@ export default function App() {
           ) : null}
         </div>
       </header>
+
+      {/* ADR-025: the tab strip sits directly under the app header, on
+       * every view; the choice is this machine's (viewTab). */}
+      <ViewTabs tabs={tabs} selected={view} onSelect={setView} />
+
+      {/* ADR-025 Trust: the visible sign while another machine of the
+       * account is browsing this one's files — on the Arzak page and on
+       * the Commander alike, so it stands above both views. */}
+      {commander.remoteActive.active ? (
+        <div className="banner banner-info remote-active" role="status">
+          <p>
+            <strong>Another computer of this account is browsing this computer's files:</strong>{" "}
+            {machineName(commander.remoteActive.from)}
+          </p>
+        </div>
+      ) : null}
 
       {app.commandError ? (
         <ErrorBanner
@@ -268,9 +342,27 @@ export default function App() {
         />
       ) : null}
 
+      {/* ADR-025: a Commander tab takes the whole content area. The Arzak
+       * page stays mounted but hidden (`hidden` on the workspace), so the
+       * assistant and the chats keep their state while it is away. Keyed
+       * by the tab, so each Commander tab starts its panes at their own
+       * first folder. */}
+      {commanderView ? (
+        <Commander
+          key={"commander:" + (commanderView.machine ?? "")}
+          machine={commanderView.machine}
+          localLabel={commanderView.machine === null ? "This computer" : thisMachine?.name ?? "This computer"}
+          label={commanderView.machine === null ? "This computer" : machineName(commanderView.machine)}
+          nameOf={machineName}
+          jobs={commander.jobs}
+          peers={commander.peers}
+        />
+      ) : null}
+
       <main
         className="workspace"
         ref={workspaceRef}
+        hidden={commanderView !== null}
         style={{ "--agent-w": `${agentWidth}px` } as CSSProperties}
       >
         <MachinesRail
@@ -309,12 +401,33 @@ export default function App() {
                       <span>{selected.online ? "online" : "offline"}</span>
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    className="ghost small"
+                    disabled={shotBusy}
+                    onClick={() => {
+                      if (shotBusy) return;
+                      setShotBusy(true);
+                      setShotError(null);
+                      api
+                        .commanderScreenshot(selected.key === selfInstallationId ? null : selected.key)
+                        .catch((e) => setShotError(e instanceof Error ? e.message : String(e)))
+                        .finally(() => setShotBusy(false));
+                    }}
+                  >
+                    {shotBusy ? "Taking…" : "Screenshot"}
+                  </button>
                 </div>
               ) : (
                 <div className="machine-head">
                   <h2>Pick a machine</h2>
                 </div>
               )}
+              {shotError ? (
+                <p className="form-error" role="alert">
+                  {shotError}
+                </p>
+              ) : null}
 
               {/* The agent box. A machine of this account answers it over
                * the account's chat (ADR-019 step 3); until this machine's

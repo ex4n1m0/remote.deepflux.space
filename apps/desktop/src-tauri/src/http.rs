@@ -43,9 +43,21 @@ pub fn https_agent_pinned(timeout: Duration, user_agent: &str) -> ureq::Agent {
 /// server still errors out via the read timeout; healthy streams run
 /// as long as they need.
 pub fn https_agent_io(connect: Duration, io: Duration, user_agent: &str) -> ureq::Agent {
+    io_agent(connect, io, 5, user_agent)
+}
+
+/// [`https_agent_io`] for a request that carries a header of its own, to
+/// one address this app chose: it follows no redirect, for the reason
+/// [`https_agent_pinned`] gives (the Commander's uploads to the relay).
+pub fn https_agent_pinned_io(connect: Duration, io: Duration, user_agent: &str) -> ureq::Agent {
+    io_agent(connect, io, 0, user_agent)
+}
+
+fn io_agent(connect: Duration, io: Duration, redirects: u32, user_agent: &str) -> ureq::Agent {
     let connector = native_tls::TlsConnector::new().expect("schannel TlsConnector");
     ureq::AgentBuilder::new()
         .tls_connector(Arc::new(connector))
+        .redirects(redirects)
         .timeout_connect(connect)
         .timeout_read(io)
         .timeout_write(io)

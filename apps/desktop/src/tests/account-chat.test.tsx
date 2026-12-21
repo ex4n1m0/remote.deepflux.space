@@ -76,6 +76,9 @@ vi.mock("../ipc", () => ({
     accountLogin: vi.fn(async () => {}),
     accountSignup: vi.fn(async () => {}),
     accountLogout: vi.fn(async () => {}),
+    // ADR-025: no bridge — no jobs, no peers (the App-level hook pulls).
+    commanderJobs: vi.fn(async () => []),
+    commanderPeers: vi.fn(async () => []),
   },
   EVENT: { info: "engine://info" },
   ASSISTANT_EVENT: {
@@ -94,6 +97,11 @@ vi.mock("../ipc", () => ({
   HUMAN_ROOM_STATE_EVENT: "human-chat://state",
   HUMAN_ROOM_MESSAGE_EVENT: "human-chat://message",
   HUMAN_ROOM_LOG_EVENT: "human-chat://log",
+  COMMANDER_EVENT: {
+    jobs: "commander://jobs",
+    peer: "commander://peer",
+    remoteActive: "commander://remote-active",
+  },
 }));
 
 const joined: SwarmState = {

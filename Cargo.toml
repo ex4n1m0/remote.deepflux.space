@@ -100,6 +100,9 @@ all = "warn"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 windows = "=0.62.2"
+# The same bindings' core, named directly: a COM callback handed to the
+# Windows shell (commander/local.rs) is written with its macro.
+windows-core = "=0.62.2"
 tokio = { version = "=1.53.1", features = ["rt-multi-thread", "time", "sync", "io-std"] }
 # Agent screenshots (ADR-004, RD-016; ADR-020: lifted into the app crate's
 # src/image.rs): JPEG encoding of the own-screen capture. Pure Rust, no
@@ -116,6 +119,12 @@ getrandom = "=0.3.3"
 # ADR-008 updater: SHA-256 verification of the staged installer; the account
 # service's body digests (swarm.rs).
 sha2 = "0.10"
+# ADR-025 (the Commander): the Noise handshake that seals the channel between
+# two computers, and the Montgomery form of an installation's Ed25519 key
+# the peer is checked against. Both were already in the lockfile, as
+# dependencies of the chat node; they are pinned where they stood.
+snow = "=0.10.0"
+ed25519-dalek = "=2.2.0"
 
 # Every crate in this workspace:
 #   [package] version/edition/rust-version from workspace.package,

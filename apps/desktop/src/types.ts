@@ -36,6 +36,114 @@ export interface Settings {
   /** ADR-008: automatic update checks (download/install stay explicit
    * presses). Settings toggle, default on. */
   auto_update: boolean;
+  /** ADR-025: whether other computers of this account may browse and
+   * change this machine's files with the Commander (the file service's
+   * switch). On by default — the account is the trust. snake_case like the
+   * rest of the settings: it is Rust's `file_service`, as serde names it
+   * (the Commander's own DTOs below are camelCase; this one is a setting).
+   * Optional: a Rust from before the field sends none, and then it is
+   * undefined here — which means on. */
+  file_service?: boolean;
+}
+
+// ---- the Commander (ADR-025) ----
+// The wire sends camelCase here (the one exception to the snake_case rule
+// above): these mirror the Rust Commander DTOs field for field. All
+// metadata — no path bytes, no file contents (invariant 1).
+
+/** One row of a file pane's list. */
+export interface CommanderEntry {
+  name: string;
+  path: string;
+  kind: "dir" | "file" | "other";
+  sizeBytes: number | null;
+  modifiedMs: number | null;
+  hidden: boolean;
+  system: boolean;
+}
+
+/** A place a pane can start from — a drive, or the account's own folder. */
+export interface CommanderRoot {
+  path: string;
+  label: string;
+  freeBytes: number | null;
+  totalBytes: number | null;
+}
+
+/** A listing answer: the folder (as Rust resolved it), its rows, and
+ * whether a folder with more rows than one listing carries was cut. */
+export interface CommanderListing {
+  path: string;
+  entries: CommanderEntry[];
+  truncated: boolean;
+}
+
+/** One name collision of a transfer that stopped to ask. */
+export interface CommanderConflict {
+  id: string;
+  relPath: string;
+  /** The size of the copy that is coming — the source's. */
+  sizeBytes: number;
+  /** The size of the file ALREADY at the destination, the one that would
+   * be overwritten. Null when Rust could not learn it; absent from a Rust
+   * before the field. It is this one — never `sizeBytes` — that is the
+   * destination's size, and no size is shown when it is not known. */
+  existingBytes?: number | null;
+  srcModifiedMs: number;
+  dstModifiedMs: number;
+}
+
+/** What `commander_trash` answers: how many went, how many Windows was
+ * going to destroy for good instead of recycling (so the Commander kept
+ * them where they are), and the names that did not go. */
+export interface CommanderTrashResult {
+  trashed: number;
+  refused: number;
+  failed: string[];
+}
+
+/** One queued copy or move — Rust owns it; the window only shows it. */
+export interface CommanderJob {
+  id: string;
+  kind: "copy" | "move";
+  srcMachine: string | null;
+  dstMachine: string | null;
+  state:
+    | "queued"
+    | "connecting"
+    | "scanning"
+    | "transferring"
+    | "verifying"
+    | "waiting"
+    | "paused"
+    | "done"
+    | "failed"
+    | "cancelled";
+  /** What the job was given, and where it goes (a pane showing that folder
+   * refreshes as bytes land — after a restart too, since the job says so). */
+  items: string[];
+  dstDir: string;
+  totalFiles: number;
+  doneFiles: number;
+  totalBytes: number;
+  doneBytes: number;
+  rateBytesPerSec: number | null;
+  current: string | null;
+  /** Why a job failed or was cancelled. While `connecting`, why it waits. */
+  error: string | null;
+  createdMs: number;
+  conflicts: CommanderConflict[];
+}
+
+/** The sealed channel to one other machine, as the last word said it is. */
+export interface CommanderPeer {
+  machine: string;
+  /** Every state Rust reports, and only those: `old-app` is a computer
+   * signed in to the account but not on the relay — a Deeparzak from before
+   * the Commander, most likely. (An earlier list here had `connecting` and
+   * `error` too: Rust reports neither.) */
+  state: "idle" | "ready" | "offline" | "old-app" | "refused";
+  detail: string | null;
 }
 
 // ---- the notice line (the `engine://info` payload) ----

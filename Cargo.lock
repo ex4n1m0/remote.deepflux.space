@@ -4855,6 +4855,7 @@ version = "0.16.6"
 dependencies = [
  "argon2",
  "base64 0.22.1",
+ "ed25519-dalek 2.2.0",
  "getrandom 0.3.3",
  "image",
  "input-windows",
@@ -4865,6 +4866,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "snow",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
@@ -4872,6 +4874,7 @@ dependencies = [
  "tokio",
  "ureq",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

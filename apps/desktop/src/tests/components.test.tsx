@@ -133,4 +133,34 @@ describe("SettingsPanel", () => {
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
     expect(onSave.mock.calls[0]![0].device_name).toBe("Studio PC");
   });
+
+  it("the Commander's file-service switch is `file_service`: off as Rust sent it seeds the box unchecked; on, or absent, checked (2026-12-21)", () => {
+    const onSave = vi.fn(async (_patch: Settings): Promise<Settings | null> => null);
+    // The field is snake_case like the rest of the settings (Rust's serde
+    // names). Under its old camelCase name Rust never sent it and never
+    // read it: the box always seeded as checked, and could not turn the
+    // service off.
+    const { rerender } = render(
+      <SettingsPanel settings={{ ...settings, file_service: false }} onSave={onSave} version={null} initiallyOpen />,
+    );
+    const box = () => screen.getByRole("checkbox", { name: /File access from other computers/ }) as HTMLInputElement;
+    expect(box().checked).toBe(false);
+    rerender(<SettingsPanel settings={{ ...settings, file_service: true }} onSave={onSave} version={null} initiallyOpen />);
+    expect(box().checked).toBe(true);
+    // A settings object from a Rust before the field: the switch's default is on.
+    rerender(<SettingsPanel settings={{ ...settings }} onSave={onSave} version={null} initiallyOpen />);
+    expect(box().checked).toBe(true);
+  });
+
+  it("unchecking the file-service switch and saving sends `file_service: false` — under no other name", async () => {
+    const onSave = vi.fn(async (_patch: Settings): Promise<Settings | null> => null);
+    render(<SettingsPanel settings={settings} onSave={onSave} version={null} initiallyOpen />);
+    fireEvent.click(screen.getByRole("checkbox", { name: /File access from other computers/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    const saved = onSave.mock.calls[0]![0];
+    expect(saved.file_service).toBe(false);
+    // The camelCase key Rust's SettingsPatch ignores.
+    expect(saved).not.toHaveProperty("fileService");
+  });
 });

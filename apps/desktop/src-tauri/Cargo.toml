@@ -116,6 +116,9 @@ windows = { workspace = true, features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
 ] }
+# ADR-025 (the Commander): the shell's per-file callback through which the
+# Recycle Bin delete refuses a file Windows would destroy for good.
+windows-core = { workspace = true }
 # CSPRNG for device ids (store.rs).
 getrandom = { workspace = true }
 # Zeroized DEK buffers for the in-memory account session (same crate the
@@ -136,6 +139,9 @@ image = { workspace = true }
 # ADR-008 updater: SHA-256 verification of the staged installer against
 # the published manifest.
 sha2 = { workspace = true }
+# ADR-025 (the Commander): the sealed channel between two computers.
+snow = { workspace = true }
+ed25519-dalek = { workspace = true }
 # ADR-019: the account's key from the sign-in password (swarm.rs) — the
 # same memory-hard KDF and version onlyhumans-core pins, so no second copy
 # of the crate enters the lockfile.

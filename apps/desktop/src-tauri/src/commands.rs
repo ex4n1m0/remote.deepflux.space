@@ -51,6 +51,9 @@ pub struct AppServices {
     /// ADR-013 P2 account directory: the account's machines, polled by
     /// the swarm heartbeat thread (latest-wins snapshot, no secrets).
     pub account_directory: std::sync::Arc<crate::account_directory::AccountDirectory>,
+    /// ADR-025 (the Commander): the jobs, the link to the relay and this
+    /// computer's file service (host.rs).
+    pub commander: std::sync::Arc<crate::commander::host::Host>,
     /// ADR-008 automatic updates: the UI state machine plus the last
     /// fetched manifest (input for the download step).
     pub update: crate::updater::UpdateEngine,
@@ -118,6 +121,7 @@ pub fn get_settings(app: AppHandle) -> CmdResult<SettingsDto> {
         allow_remote_agent_instructions: s.allow_remote_agent_instructions,
         room_agent_instructions: s.room_agent_instructions,
         auto_update: s.auto_update,
+        file_service: s.file_service,
     })
 }
 
@@ -153,6 +157,9 @@ pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> CmdResult<SettingsD
             .room_agent_instructions
             .unwrap_or(store.settings().room_agent_instructions),
         auto_update: patch.auto_update,
+        // ADR-025 (the Commander): read before every offer from another
+        // computer. A patch that does not name the switch leaves it as it is.
+        file_service: patch.file_service.unwrap_or(store.settings().file_service),
     };
     let admin_flipped = store.settings().agent_admin != patch.agent_admin;
     // 2026-12-20: by the name this machine goes by (a blank one is the
@@ -190,6 +197,7 @@ pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> CmdResult<SettingsD
         allow_remote_agent_instructions: s.allow_remote_agent_instructions,
         room_agent_instructions: s.room_agent_instructions,
         auto_update: s.auto_update,
+        file_service: s.file_service,
     })
 }
 

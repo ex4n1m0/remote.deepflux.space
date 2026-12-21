@@ -68,6 +68,11 @@ pub struct AppSettings {
     /// predate the field — defaults ON.
     #[serde(default = "default_true")]
     pub auto_update: bool,
+    /// ADR-025 (the Commander): other computers of the account may browse
+    /// and copy this one's files. On by default — the account is the lock
+    /// (the owner's direction), and Settings is where it is switched off.
+    #[serde(default = "default_true")]
+    pub file_service: bool,
     /// ADR-019 step 3: the identity (a libp2p peer id) of this machine's
     /// chat node, and that identity's own signature over this machine's
     /// installation id — said in every heartbeat while the chat node is up,
@@ -117,6 +122,7 @@ impl Default for AppSettings {
             allow_remote_agent_instructions: false,
             room_agent_instructions: true,
             auto_update: true,
+            file_service: true,
             chat_peer_id: None,
             chat_peer_proof: None,
             agent_listens: Default::default(),
@@ -206,7 +212,17 @@ impl LocalStore {
         std::fs::create_dir_all(dir).map_err(|err| format!("create {}: {err}", dir.display()))?;
         let settings_path = dir.join(SETTINGS_FILE);
         let had_settings = settings_path.exists();
-        let mut settings = read_json::<AppSettings>(&settings_path)?.unwrap_or_default();
+        let read_settings = read_json::<AppSettings>(&settings_path)?;
+        // `None` is a fresh install (no file) or a corrupt one; the file's
+        // presence tells them apart. A corrupt file fails the risky switch
+        // safe: a computer whose "File access from other computers" was
+        // off must not come back on because the file broke. A fresh
+        // install keeps the defaults.
+        let corrupt = had_settings && read_settings.is_none();
+        let mut settings = read_settings.unwrap_or_default();
+        if corrupt {
+            settings.file_service = false;
+        }
         // 2026-12-20: a file from before the name flag carries no key. One
         // with a BLANK setting owes the account server no name — the
         // computer's own fills an unnamed row by itself, and another name
@@ -428,6 +444,26 @@ mod tests {
             "the retired key is skipped; the rest is the file's or the default"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A settings file that is there but cannot be read back fails the
+    /// risky switch safe (found in review): a computer whose "File access
+    /// from other computers" was off must not come back on because the
+    /// file broke. A missing file is a fresh install — the default stands.
+    #[test]
+    fn a_corrupt_settings_file_leaves_file_access_off() {
+        let dir = temp_dir("corrupt-settings");
+        std::fs::write(dir.join(SETTINGS_FILE), b"{ not settings any more").unwrap();
+        let store = LocalStore::load(&dir).unwrap();
+        assert!(!store.settings().file_service, "fails safe, not open");
+        std::fs::remove_dir_all(&dir).ok();
+
+        let fresh = temp_dir("fresh-settings");
+        assert!(
+            LocalStore::load(&fresh).unwrap().settings().file_service,
+            "a fresh install keeps the default"
+        );
+        std::fs::remove_dir_all(&fresh).ok();
     }
 
     /// 2026-12-20: a settings file from before the name flag carries no

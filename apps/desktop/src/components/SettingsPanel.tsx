@@ -28,6 +28,10 @@ export function SettingsPanel({
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
   const [agentAdmin, setAgentAdmin] = useState(true);
   const [autoUpdate, setAutoUpdate] = useState(true);
+  // ADR-025: the Commander's file service. The field may be absent in a
+  // settings object from before it existed — absent means on (the ADR's
+  // default: the account is the trust).
+  const [fileService, setFileService] = useState(true);
   const [saving, setSaving] = useState(false);
   // The settings object the form was seeded from. Each NEW one seeds it
   // again — the first, the one a save returns, the one read when the dialog
@@ -40,6 +44,7 @@ export function SettingsPanel({
     setLaunchAtLogin(settings.launch_at_login);
     setAgentAdmin(settings.agent_admin);
     setAutoUpdate(settings.auto_update);
+    setFileService(settings.file_service ?? true);
   }
 
   return (
@@ -72,6 +77,7 @@ export function SettingsPanel({
               launch_at_login: launchAtLogin,
               agent_admin: agentAdmin,
               auto_update: autoUpdate,
+              file_service: fileService,
             });
             setSaving(false);
           }}
@@ -87,7 +93,7 @@ export function SettingsPanel({
               checked={launchAtLogin}
               onChange={(event) => setLaunchAtLogin(event.target.checked)}
             />
-            Launch at Windows login (stay reachable in the tray)
+            <span className="check-text">Launch at Windows login (stay reachable in the tray)</span>
           </label>
           <label className="settings-check">
             <input
@@ -95,9 +101,11 @@ export function SettingsPanel({
               checked={agentAdmin}
               onChange={(event) => setAgentAdmin(event.target.checked)}
             />
-            Run with administrator rights — the agent can manage
-            anything on this computer (shell, files, programs). Takes
-            effect the next time Deeparzak starts; Windows may ask once.
+            <span className="check-text">
+              Run with administrator rights — the agent can manage
+              anything on this computer (shell, files, programs). Takes
+              effect the next time Deeparzak starts; Windows may ask once.
+            </span>
           </label>
           <label className="settings-check">
             <input
@@ -105,8 +113,24 @@ export function SettingsPanel({
               checked={autoUpdate}
               onChange={(event) => setAutoUpdate(event.target.checked)}
             />
-            Check for updates automatically (Help menu works either way;
-            installing is always your press)
+            <span className="check-text">
+              Check for updates automatically (Help menu works either way;
+              installing is always your press)
+            </span>
+          </label>
+          <label className="settings-check">
+            <input
+              type="checkbox"
+              checked={fileService}
+              onChange={(event) => setFileService(event.target.checked)}
+            />
+            <span className="check-text">
+              File access from other computers
+              <span className="hint">
+                Other computers signed in to this account can browse and change
+                files here with the Commander.
+              </span>
+            </span>
           </label>
           <button type="submit" disabled={saving}>
             {saving ? "Saving…" : "Save settings"}

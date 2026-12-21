@@ -883,8 +883,31 @@ html.pane-dragging body * {
 /* ── Agent chat box: the other machine's assistant, on its page ──────── */
 
 .agent-box {
-  flex: 0 1 auto;
-  max-height: 320px;
+  /* The remote machine's agent conversation fills the pane, exactly as
+   * the Only Humans Chat does (the owner, 2026-12-21): once a short box
+   * under the machine's name, it is now the pane itself. */
+  flex: 1;
+  min-height: 0;
+}
+
+/* A checkbox and its text on one row (the label element stacks by
+ * default). The text (with its hint under it) sits beside the box. */
+.settings-check {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.settings-check input[type="checkbox"] {
+  flex: none;
+  margin-top: 3px;
+}
+
+.settings-check .check-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
 }
 
 .agent-box-head {
@@ -1062,7 +1085,7 @@ html.pane-dragging body * {
 
 .config-body {
   overflow-y: auto;
-  padding: 8px 16px 20px;
+  padding: 8px 16px 48px;
   display: flex;
   flex-direction: column;
   gap: 20px;
@@ -1361,4 +1384,422 @@ button > .icon:only-child {
  * takes the brown. */
 :root[data-theme="light"] input {
   accent-color: var(--accent);
+}
+
+/* ── ADR-025: the view tabs and the Commander ────────────────────────── */
+
+/* The strip under the app header: pills, the selected one with the accent
+ * edge (the rail box's sign). */
+.view-tabs {
+  display: flex;
+  gap: 6px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+
+.view-tabs [role="tab"] {
+  padding: 4px 12px;
+  font-size: 13px;
+}
+
+.view-tabs [role="tab"][aria-selected="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* The Arzak page is hidden, not unmounted, while a Commander tab shows —
+ * the class's display would beat the UA's [hidden], so say it here. */
+.workspace[hidden] {
+  display: none;
+}
+
+/* The Commander surface takes the room between the strip and the bottom. */
+.commander {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.commander-error {
+  margin: 0;
+}
+
+.commander-panes {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+}
+
+/* One file pane. The active one (the last click or focus) carries the
+ * accent edge — the same sign the rail box has. */
+.fpane {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  min-width: 0;
+}
+
+.fpane.active {
+  border-color: var(--accent);
+}
+
+.fpane-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* The remote pane's title carries the state chip and Retry beside the
+   * name; the local one's is bare. One height for both, so the two panes'
+   * rows line up. */
+  min-height: 26px;
+}
+
+.fpane-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fpane-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.fpane-toolbar select {
+  max-width: 140px;
+  min-width: 90px;
+}
+
+.fpane-toolbar .icon-btn {
+  padding: 4px 8px;
+  flex: none;
+}
+
+.fpane-path {
+  flex: 1;
+  min-width: 110px;
+  font-family: Consolas, monospace;
+}
+
+.fpane-filter {
+  width: 110px;
+  flex: none;
+}
+
+/* The "Hidden files" switch: the global label is a column; this one is a
+ * row like the settings checks. */
+.fpane-hidden {
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  flex: none;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* Clickable path parts. */
+.fpane-crumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-height: 20px;
+}
+
+.fpane-crumbs button {
+  background: transparent;
+  border: 0;
+  padding: 1px 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.fpane-crumbs button:hover:not(:disabled) {
+  color: var(--accent);
+}
+
+.fpane-sep {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* The column headers (click to sort) and the rows share the grid. */
+.fpane-head,
+.fpane-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 90px 130px;
+  gap: 8px;
+  align-items: center;
+}
+
+.fpane-head button {
+  background: transparent;
+  border: 0;
+  padding: 2px 4px;
+  text-align: left;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.fpane-listwrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.fpane-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.fpane-uprow {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  padding: 3px 8px;
+  color: var(--muted);
+}
+
+.fpane-row {
+  padding: 3px 8px;
+  user-select: none;
+}
+
+/* The selection and the keyboard cursor: filled edge for the selection, a
+ * dashed one for where the keys are. */
+.fpane-row[aria-selected="true"] {
+  background: var(--panel-2);
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.fpane-row.cursor {
+  outline-style: dashed;
+}
+
+.fpane-row.dim .fpane-name-cell {
+  color: var(--muted);
+}
+
+.fpane-name-cell {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fpane-cell-size,
+.fpane-cell-mod {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.rename-input {
+  width: 100%;
+  padding: 1px 4px;
+  font-size: 13px;
+}
+
+.fpane-note {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 4px 0;
+}
+
+.fpane-status {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The transfers panel, above the function-key bar. */
+.commander-transfers {
+  flex: none;
+  max-height: 190px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.transfer-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.transfer-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.transfer-ways {
+  font-family: Consolas, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.transfer-state {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.transfer-state.st-done {
+  color: var(--good);
+}
+
+.transfer-state.st-failed,
+.transfer-state.st-cancelled {
+  color: var(--bad);
+}
+
+.transfer-state.st-waiting {
+  color: var(--warn);
+}
+
+.xfer-bar {
+  flex: 1;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.xfer-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: var(--progress);
+  transition: width 0.3s ease;
+}
+
+.transfer-line {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+/* Why a job is waiting for a machine: a state, not a fault — the muted
+ * line's voice, not the error's. */
+.transfer-waiting {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.transfer-actions {
+  margin-top: 0;
+}
+
+.transfer-actions button {
+  font-size: 12px;
+  padding: 3px 10px;
+}
+
+.transfer-clear {
+  margin-top: 0;
+  justify-content: flex-end;
+}
+
+/* The function-key bar. The spring pushes Swap sides and Transfers right. */
+.commander-fkeys {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.commander-fkeys button {
+  font-size: 12px;
+  padding: 4px 10px;
+}
+
+.fkeys-spring {
+  flex: 1;
+}
+
+/* The right-click menu: the menu bar's dropdown shell, at the pointer. */
+.commander-ctx-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 89;
+}
+
+.commander-ctx {
+  position: fixed;
+  z-index: 90;
+}
+
+/* The Commander's dialogs are smaller than the Config one. */
+.commander-modal {
+  max-width: 460px;
+}
+
+.commander-modal-body {
+  padding: 12px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.conflict-facts {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.conflict-facts dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.conflict-facts dd {
+  margin: 0;
+}
+
+/* The window can be as small as 760×540: under about 900 px the Modified
+ * column goes, and the size column narrows with it. */
+@media (max-width: 900px) {
+  .fpane-cell-mod,
+  .fpane-head .fpane-col-mod {
+    display: none;
+  }
+
+  .fpane-head,
+  .fpane-row {
+    grid-template-columns: minmax(0, 1fr) 70px;
+  }
 }

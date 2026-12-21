@@ -137,6 +137,7 @@ fn command_argument_dtos_carry_metadata_only() {
             host_sharing: true,
             agent_admin: true,
             auto_update: true,
+            file_service: None,
             allow_remote_agent_instructions: false,
             room_agent_instructions: Some(true),
         })
@@ -320,4 +321,182 @@ fn walk_bounds_and_keys_fire_as_intended() {
         violations.iter().any(|v| v.contains("pixels")),
         "forbidden key must fire: {violations:?}"
     );
+}
+
+/// ADR-025: the one switch between another computer and this one's files
+/// crosses under one name, both ways. (It was sent as `fileService` and read
+/// as `file_service`: the switch did nothing, and always showed as on.)
+#[test]
+fn the_file_service_switch_crosses_under_one_name() {
+    use remote_desktop_app_lib::ipc::SettingsDto;
+    let inside = "\"device_name\":\"n\"";
+    for (word, expected) in [("false", Some(false)), ("true", Some(true))] {
+        let named = format!("{{{inside},\"file_service\":{word}}}");
+        let patch: SettingsPatch = serde_json::from_str(&named).expect("a patch naming the switch");
+        assert_eq!(patch.file_service, expected, "{word}");
+    }
+    let absent: SettingsPatch =
+        serde_json::from_str(&format!("{{{inside}}}")).expect("a patch without the switch");
+    assert_eq!(
+        absent.file_service, None,
+        "absent is not the caller's to say"
+    );
+    let other: SettingsPatch = serde_json::from_str(&format!("{{{inside},\"fileService\":false}}"))
+        .expect("a patch under another spelling");
+    assert_eq!(
+        other.file_service, None,
+        "another spelling is not silently taken for it"
+    );
+    let settings = SettingsDto {
+        device_id: "d".to_owned(),
+        device_name: "n".to_owned(),
+        launch_at_login: false,
+        host_sharing: false,
+        agent_admin: false,
+        allow_remote_agent_instructions: false,
+        room_agent_instructions: false,
+        auto_update: false,
+        file_service: false,
+    };
+    let sent = serde_json::to_value(&settings).expect("json");
+    assert_eq!(sent["file_service"], serde_json::Value::Bool(false));
+    assert!(sent.get("fileService").is_none(), "{sent}");
+}
+
+/// ADR-025: every kind of answer the Commander's commands give carries
+/// names, sizes and states — never a ticket, a key or a file's bytes. The
+/// values are built as the window really receives them (the types'
+/// serialization), so a field added later is walked too.
+#[test]
+fn commander_results_carry_metadata_only() {
+    use remote_desktop_app_lib::commander::engine::{Conflict, Job, JobKind, JobState};
+    use remote_desktop_app_lib::commander::host::{CopyRequest, PeerView};
+    use remote_desktop_app_lib::commander::{
+        Entry, Kind, Listing, Resolution, Root, Stat, TrashOutcome,
+    };
+    let entry = |name: &str| Entry {
+        name: name.to_owned(),
+        path: format!("C:\\Users\\someone\\{name}"),
+        kind: Kind::File,
+        size_bytes: 1234,
+        modified_ms: 1_700_000_000_000,
+        hidden: false,
+        system: false,
+    };
+    let job = Job {
+        id: "j1700000000000-1".to_owned(),
+        kind: JobKind::Move,
+        src_machine: Some("machine-key".to_owned()),
+        dst_machine: None,
+        state: JobState::Waiting,
+        items: vec!["C:\\Users\\someone\\notes.txt".to_owned()],
+        dst_dir: "D:\\backup".to_owned(),
+        total_files: 10,
+        done_files: 3,
+        total_bytes: 9999,
+        done_bytes: 4444,
+        rate_bytes_per_sec: 1024,
+        current: Some("notes.txt".to_owned()),
+        error: None,
+        created_ms: 1_700_000_000_000,
+        conflicts: vec![Conflict {
+            id: "c0".to_owned(),
+            rel_path: "notes.txt".to_owned(),
+            size_bytes: 100,
+            existing_bytes: Some(120),
+            src_modified_ms: 1,
+            dst_modified_ms: 2,
+        }],
+    };
+    let dtos: Vec<(&str, serde_json::Value)> = vec![
+        (
+            "CopyRequest",
+            serde_json::to_value(CopyRequest {
+                src_machine: None,
+                src_paths: vec!["C:\\a.txt".to_owned()],
+                dst_machine: Some("machine-key".to_owned()),
+                dst_dir: "D:\\backup".to_owned(),
+            })
+            .unwrap(),
+        ),
+        (
+            "PeerView",
+            serde_json::to_value(PeerView {
+                machine: "machine-key".to_owned(),
+                state: "ready".to_owned(),
+                detail: None,
+            })
+            .unwrap(),
+        ),
+        (
+            "Root",
+            serde_json::to_value(Root {
+                path: "C:\\".to_owned(),
+                label: "System".to_owned(),
+                free_bytes: Some(1),
+                total_bytes: Some(2),
+            })
+            .unwrap(),
+        ),
+        (
+            "Listing",
+            serde_json::to_value(Listing {
+                path: "C:\\Users\\someone".to_owned(),
+                entries: vec![entry("a.txt"), entry("b.jpg")],
+                truncated: false,
+            })
+            .unwrap(),
+        ),
+        (
+            "Stat",
+            serde_json::to_value(Stat {
+                kind: Kind::Dir,
+                size_bytes: 0,
+                modified_ms: 7,
+            })
+            .unwrap(),
+        ),
+        (
+            "TrashOutcome",
+            serde_json::to_value(TrashOutcome {
+                trashed: 2,
+                refused: 1,
+                failed: vec!["C:\\locked.txt".to_owned()],
+            })
+            .unwrap(),
+        ),
+        ("Job", serde_json::to_value(&job).unwrap()),
+        (
+            "[Job]",
+            serde_json::to_value(vec![job.clone(), job]).unwrap(),
+        ),
+        (
+            "Resolution",
+            serde_json::to_value([
+                Resolution::Overwrite,
+                Resolution::KeepBoth,
+                Resolution::Skip,
+            ])
+            .unwrap(),
+        ),
+        (
+            "JobAction",
+            serde_json::to_value([
+                remote_desktop_app_lib::commander::engine::JobAction::Pause,
+                remote_desktop_app_lib::commander::engine::JobAction::Resume,
+                remote_desktop_app_lib::commander::engine::JobAction::Retry,
+                remote_desktop_app_lib::commander::engine::JobAction::Cancel,
+                remote_desktop_app_lib::commander::engine::JobAction::Remove,
+            ])
+            .unwrap(),
+        ),
+    ];
+    for (name, value) in &dtos {
+        assert_result_clean(value, name);
+        assert_clean(value, name);
+    }
+    // What the walk is for, said once: the answers do carry what a
+    // transfer is about (its paths) — and that is all.
+    let sent = serde_json::to_value(&dtos).unwrap();
+    assert!(sent.to_string().contains("notes.txt"));
 }

@@ -6,6 +6,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AccountMachine,
+  CommanderJob,
+  CommanderListing,
+  CommanderPeer,
+  CommanderRoot,
+  CommanderTrashResult,
   HumanRoomState,
   Identity,
   Settings,
@@ -46,6 +51,15 @@ export const HUMAN_ROOM_STATE_EVENT = "human-chat://state";
 export const HUMAN_ROOM_MESSAGE_EVENT = "human-chat://message";
 /** ADR-013 D4/P3 human chat: a non-fatal node log line. */
 export const HUMAN_ROOM_LOG_EVENT = "human-chat://log";
+
+/** The Commander (ADR-025): the jobs snapshot (a few times a second at
+ * most), one machine's sealed-channel state, and the sign shown on the
+ * computer being browsed by another of the account. */
+export const COMMANDER_EVENT = {
+  jobs: "commander://jobs",
+  peer: "commander://peer",
+  remoteActive: "commander://remote-active",
+} as const;
 
 export interface UpdateState {
   status:
@@ -156,4 +170,35 @@ export const api = {
   roomsState: (): Promise<HumanRoomState> => invoke("rooms_state"),
   roomsSend: (text: string): Promise<void> => invoke("rooms_send", { text }),
   roomsRotate: (): Promise<void> => invoke("rooms_rotate"),
+
+  // The Commander (ADR-025): browse, and copy/move between machines of the
+  // account over the sealed channel. `machine` absent means this computer.
+  // Copy/move return the job id — the rest of the job's life rides the
+  // commander://jobs push; a failed command is a rejected promise whose
+  // text is fit to show.
+  commanderRoots: (machine?: string): Promise<CommanderRoot[]> =>
+    invoke("commander_roots", { machine }),
+  commanderList: (path: string, machine?: string): Promise<CommanderListing> =>
+    invoke("commander_list", { path, machine }),
+  commanderMkdir: (path: string, machine?: string): Promise<string> =>
+    invoke("commander_mkdir", { path, machine }),
+  commanderRename: (path: string, newName: string, machine?: string): Promise<string> =>
+    invoke("commander_rename", { path, newName, machine }),
+  commanderTrash: (paths: string[], machine?: string): Promise<CommanderTrashResult> =>
+    invoke("commander_trash", { paths, machine }),
+  commanderOpen: (path: string): Promise<void> => invoke("commander_open", { path }),
+  /** The screenshot button: a picture of that computer (null = this one),
+   * opened with the default image viewer when it arrives. */
+  commanderScreenshot: (machine: string | null): Promise<void> =>
+    invoke("commander_screenshot", { machine }),
+  commanderCopy: (args: { srcMachine?: string; srcPaths: string[]; dstMachine?: string; dstDir: string }): Promise<string> =>
+    invoke("commander_copy", { args }),
+  commanderMove: (args: { srcMachine?: string; srcPaths: string[]; dstMachine?: string; dstDir: string }): Promise<string> =>
+    invoke("commander_move", { args }),
+  commanderJobs: (): Promise<CommanderJob[]> => invoke("commander_jobs"),
+  commanderResolve: (jobId: string, resolution: string, applyToAll: boolean): Promise<void> =>
+    invoke("commander_resolve", { jobId, resolution, applyToAll }),
+  commanderJobAction: (jobId: string, action: "pause" | "resume" | "cancel" | "retry" | "remove"): Promise<void> =>
+    invoke("commander_job_action", { jobId, action }),
+  commanderPeers: (): Promise<CommanderPeer[]> => invoke("commander_peers"),
 };

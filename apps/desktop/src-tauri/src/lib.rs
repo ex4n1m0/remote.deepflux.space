@@ -9,6 +9,7 @@ pub mod account_directory;
 pub mod agent;
 pub mod agent_dm;
 pub mod chat;
+pub mod commander;
 pub mod commands;
 pub mod credstore;
 pub mod dl;
@@ -147,6 +148,8 @@ pub fn run() {
                 ),
                 update: updater::UpdateEngine::default(),
                 update_manifest: Mutex::new(None),
+                // ADR-025 (the Commander): the jobs, the relay link, the file service.
+                commander: crate::commander::host::Host::start(app.handle().clone())?,
             });
             // ADR-011 admin posture: relaunch elevated when the setting
             // is on and this process is not (release builds only — dev
@@ -254,6 +257,19 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            commander::host::commander_roots,
+            commander::host::commander_list,
+            commander::host::commander_mkdir,
+            commander::host::commander_rename,
+            commander::host::commander_trash,
+            commander::host::commander_open,
+            commander::host::commander_screenshot,
+            commander::host::commander_copy,
+            commander::host::commander_move,
+            commander::host::commander_jobs,
+            commander::host::commander_resolve,
+            commander::host::commander_job_action,
+            commander::host::commander_peers,
             commands::get_identity,
             commands::get_settings,
             commands::set_settings,

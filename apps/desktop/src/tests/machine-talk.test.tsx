@@ -95,6 +95,10 @@ vi.mock("../ipc", () => ({
     accountLogin: vi.fn(async () => {}),
     accountSignup: vi.fn(async () => {}),
     accountLogout: vi.fn(async () => {}),
+    // ADR-025: no bridge — no jobs, no peers (the App-level hook pulls).
+    commanderJobs: vi.fn(async () => []),
+    commanderPeers: vi.fn(async () => []),
+    commanderScreenshot: vi.fn(async () => {}),
   },
   EVENT: { info: "engine://info" },
   ASSISTANT_EVENT: {
@@ -113,6 +117,11 @@ vi.mock("../ipc", () => ({
   HUMAN_ROOM_STATE_EVENT: "human-chat://state",
   HUMAN_ROOM_MESSAGE_EVENT: "human-chat://message",
   HUMAN_ROOM_LOG_EVENT: "human-chat://log",
+  COMMANDER_EVENT: {
+    jobs: "commander://jobs",
+    peer: "commander://peer",
+    remoteActive: "commander://remote-active",
+  },
 }));
 const joined: SwarmState = {
   status: "joined",
@@ -291,6 +300,19 @@ describe("a machine's page in the app (ADR-019 step 3)", () => {
     expect(screen.getByText("offline")).toBeTruthy();
     expect(screen.queryByText("online")).toBeNull();
     expect(agentBox()).toBeTruthy();
+  });
+
+  it("the screenshot button asks THAT machine for its picture; a failure is one line (the owner, 2026-12-21)", async () => {
+    await accountApp();
+    const shot = vi.fn(async () => {
+      throw new Error("That computer is not answering");
+    });
+    vi.mocked(api.commanderScreenshot).mockReset().mockImplementation(shot);
+    fireEvent.click(screen.getByRole("button", { name: "Screenshot" }));
+    await waitFor(() => expect(shot).toHaveBeenCalledWith(laptop.signaling_device_id));
+    await screen.findByText(/not answering/);
+    // The failure leaves the button as it was: another press is possible.
+    expect(screen.getByRole("button", { name: "Screenshot" })).toBeTruthy();
   });
 
   it("typing in that box reaches chat_send with the agent flag — the direct message", async () => {

@@ -40,6 +40,10 @@ pub struct SettingsPatch {
     /// user presses). Defaults ON for callers that predate the field.
     #[serde(default = "default_true")]
     pub auto_update: bool,
+    /// ADR-025 (the Commander): whether other computers may use this one's
+    /// files. Absent: UNCHANGED, as the room switch above.
+    #[serde(default)]
+    pub file_service: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -82,4 +86,7 @@ pub struct SettingsDto {
     /// ADR-008: automatic update checks (Settings toggle).
     #[serde(default = "default_true")]
     pub auto_update: bool,
+    /// ADR-025 (the Commander): other computers may use this one's files.
+    #[serde(default = "default_true")]
+    pub file_service: bool,
 }

@@ -2999,6 +2999,59 @@ pub fn spawn_startup(app: AppHandle) {
 }
 
 // ---------------------------------------------------------------------------
+// ADR-025 (the Commander): the relay link's identity and ticket
+// ---------------------------------------------------------------------------
+
+/// This installation as the relay link needs it: its Ed25519 key's Noise
+/// half, from the same seed the account knows it by.
+pub fn commander_identity() -> Result<crate::commander::relay::Identity, String> {
+    let identity = SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore)
+        .map_err(|e| format!("swarm identity: {e}"))?;
+    Ok(crate::commander::relay::Identity::from_seed(
+        &identity.identity.to_bytes(),
+    ))
+}
+
+/// Whether this computer is signed in to an account now. The Commander's
+/// relay session follows it: signed out, the session ends, and nothing of
+/// this computer's files is reachable through the relay.
+pub fn commander_signed_in() -> bool {
+    load_session(&crate::credstore::WindowsCredStore).is_some()
+}
+
+fn ticket_refused(status: u16, _: &str) -> String {
+    format!("the account server would not give a ticket ({status})")
+}
+
+/// A fresh ticket for the relay, and the relay's origin, from the account
+/// server (a signed request, as every machine request; the answer is 144
+/// bytes in base64 and an origin).
+pub fn relay_ticket() -> Result<(String, crate::commander::relay::Ticket), String> {
+    use base64::Engine;
+    let reply = agent_post(
+        "/api/v1/account/relay/ticket",
+        "{}",
+        "relay ticket",
+        Duration::from_secs(20),
+        Some(16 * 1024),
+        ticket_refused,
+    )?;
+    let ticket = reply["ticket"]
+        .as_str()
+        .and_then(|ticket| {
+            base64::engine::general_purpose::STANDARD
+                .decode(ticket)
+                .ok()
+        })
+        .ok_or_else(|| "The account server's answer had no ticket".to_owned())?;
+    let relay = reply["relay"]
+        .as_str()
+        .ok_or_else(|| "The account server named no relay".to_owned())?
+        .to_owned();
+    Ok((relay, crate::commander::relay::Ticket::from_bytes(&ticket)?))
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
