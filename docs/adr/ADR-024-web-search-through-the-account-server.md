@@ -243,8 +243,9 @@ from the site: the manifest says 0.16.6 and its url is the counted route; a
 whole download at that address has the manifest's size and hash; the 0.16.5
 installer is a 404 on both its paths; the landing names 0.16.6
 (`livecheck.sh` 29 of 29). Within a minute of the deploy the site had
-counted two more downloads of the 0.16.6 installer — the owner's machines
-checking for the update. What the live checks cost the owner's key: five
+counted two more downloads of the 0.16.6 installer besides my own — who made
+them is not recorded (most likely the owner's machines), and the count had
+not moved by 13:00. What the live checks cost the owner's key: five
 cents. Neither repository was pushed when this was written. Left to the
 owner's machines: the update itself (two presses each), and the agent's
 first search in the live app.
