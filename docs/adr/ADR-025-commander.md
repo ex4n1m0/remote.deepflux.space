@@ -684,3 +684,41 @@ the app doesn't launch").
 - **What a machine does with it**: "Check for updates" offers 0.17.1; the
   two presses are the person's. The relaunch after the install is as in
   0.17.0 — where it fails, the update log now says where.
+
+## 0.17.3 — released 2026-12-22 (the owner: "deploy 0.17.3")
+
+- **What it is:** one change — the update log keeps its lines (the
+  correction above). Nothing else in the app differs from 0.17.2.
+- **App** `feat/deepclaw`: `e7736e6` (the log appends), `8276a4a` (the
+  records), **`3c4774b` "release 0.17.3"**, tag **`v0.17.3`**; this record
+  follows the tag. Pushed.
+- **Tracker** `feat/account-password-rule`: **`4c5d0d7`** (the manifest) on
+  `976a124` — pushed, the only commit that went out.
+- **Installer** `Deeparzak-0.17.3-x64-setup.exe` — **7,352,747 bytes,
+  sha256 `06afd369f2db1ad3e38068b6607c3fda6d8df446fa942cb03cb9a3c9b0623cc8`**
+  — at the counted route, beside the 0.17.2, 0.17.1, 0.17.0 and 0.16.6
+  installers, which stay served.
+- **Production `tracker-e7t21bchk`**, aliased to remote.deepflux.space, over
+  `tracker-5lcmc0caj`. Its build skipped migration 0017 as already applied.
+- **Read back from production, spaced**: `/latest.json` served byte for byte
+  as committed (1,828 bytes); a whole download at the manifest's own url
+  with exactly its size and its SHA-256, identical to the built file; an
+  unsigned order answered 401 JSON; the landing the same page — 111 of its
+  116 visible sentences word for word, the other five carrying only the
+  version, the installer's name, size and hash; the whole-site check 35 of
+  35.
+- **Gates on the released tree**: the release commit's own 73 updater,
+  heartbeat and directory tests in release mode (the four log tests among
+  them); the full Rust gate on the fix before the bump — format, clippy,
+  639 passed; tracker typecheck, 514 passed and 18 skipped, a production
+  build.
+- **What a machine does with it**: from its next check the banner offers
+  0.17.3, and the two presses (or an order from another computer of the
+  account) are as in 0.17.2. From then on every launch and every step of an
+  update leaves its line in `%APPDATA%\space.deepflux.remote.desktop\updates.log`.
+  The relaunch after an update is as in 0.17.2 and is still not fixed; the
+  first machine where the app does not come back now says, in that file,
+  whether it was started again.
+- **Not verified, and only a real machine can:** the log as the installed
+  app writes it (the writer is covered by its tests; no window was opened
+  for it); the relaunch itself.
