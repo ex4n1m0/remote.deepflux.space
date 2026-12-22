@@ -308,10 +308,9 @@ Run by the session that built it, 2026-12-22, on the uncommitted trees.
 - **Tracker** `feat/account-password-rule`: **`4454a75`** (the server half
   and migration 0017) on `c8cdf59` — the landing's mark and account note,
   another session's commit of the same day, already live as
-  `tracker-2dqtf8rjl` — then **`4612b4a`** (the manifest). Not pushed: the
-  branch sits four commits ahead of origin — two another session's (the
-  landing's title and mark), two this release's; publishing them is the
-  owner's word.
+  `tracker-2dqtf8rjl` — then **`4612b4a`** (the manifest). Pushed at 13:24
+  on the owner's word, together with another session's landing commits
+  around it (the tip then `976a124`).
 - **Installer** `Deeparzak-0.17.2-x64-setup.exe` — **7,349,486 bytes,
   sha256 `6b1bd62820926399d8110f3c818db45648aac656173d47005307d6fae7f832bf`**
   — at the counted route, beside the 0.17.1, 0.17.0 and 0.16.6 installers,

@@ -647,6 +647,15 @@ the app doesn't launch").
 - Not verified: the relaunch on the owner's other machine. No log from
   there was readable from the machine that measured; which machine it
   was, and what was on its screen, is the owner's to tell.
+- *Correction, the round check after the 0.17.2 release (2026-12-22):* the
+  log could not have said which it was. Its writer kept only the last line
+  — each write replaced the file instead of appending, since the log was
+  first written (2026-10-30) — and this machine's own log, after its
+  0.17.0 → 0.17.1 update, held one line: `update 0.17.0 -> 0.17.1
+  confirmed`. What a one-line log still says: the line there is the LAST
+  event — the schedule line last means no launch followed, a `start` line
+  means one did, and nothing in between is recorded. Fixed after 0.17.2:
+  the log appends (four tests), and reaches machines with the next release.
 
 ## 0.17.1 — released 2026-12-22 (the owner: "deploy")
 
@@ -656,7 +665,8 @@ the app doesn't launch").
   **`v0.17.1`** — pushed.
 - **Tracker** `feat/account-password-rule` = **`a26e612`** (the manifest),
   on `41aea96` — the landing's redesign, another session's commit of the
-  same morning. Not pushed: publishing that commit is the owner's word.
+  same morning. Pushed at 10:02 that morning by the landing session, on the
+  owner's word there.
 - **Installer** `Deeparzak-0.17.1-x64-setup.exe` — **7,341,256 bytes,
   sha256 `c17200e7587b43f754278db7096e6d7a99b2ce2d80b46d037668a0a666a35273`**
   — at the counted route, beside the 0.17.0 and 0.16.6 installers, which
