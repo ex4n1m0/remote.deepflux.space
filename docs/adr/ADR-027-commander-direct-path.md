@@ -1,6 +1,7 @@
 # ADR-027 — The Commander's direct path: same network, hole punching and IPv6, with the relay kept as the fallback
 
-Status: **planned (2026-12-22), nothing built.** Extends ADR-025 (the
+Status: **planned (2026-12-22), nothing built — Phase 0 (the trial) RUN
+2026-12-22/23, its record is below.** Extends ADR-025 (the
 Commander and its relay). No code, no service and no release exists for
 this record until the owner says so.
 
@@ -253,6 +254,55 @@ Nothing of this is verified; all of it will be.
 - **Later, each on its own word:** port mapping; a libp2p relay for the
   chat; the chat itself off the mailbox.
 
+## Phase 0 — the trial, run 2026-12-22/23
+
+Three throwaway programs outside the repos (kept in
+`%TEMP%\deeparzak-direct-path-trial`): `relay-b`, a circuit relay of the
+same libp2p v0.57.1 the app carries; `trial-b`, the DCUtR client (the
+upstream dcutr example, pinned to the app's exact stack — libp2p 0.57.1,
+relay 0.22, dcutr 0.15, quic 0.14/quinn 0.11); and `trial-c`, an iroh 1.7
+echo. The owner's two machines (igor and LED) ran both client sides; the
+cross-network case used a relay on the GCP VM (UDP 4002, one additive
+firewall rule, removed after).
+
+| Case | Route B (libp2p DCUtR) | Route C (iroh) |
+| --- | --- | --- |
+| One network (LAN) | relayed → **direct in 0.1 s** (LAN IPv4) | connect by key 0.0–0.8 s, **direct IPv6 selected** |
+| Home ↔ phone hotspot | circuit in ~1 s, **punch failed both directions** (`AttemptsExceeded(3)`; relayed only) | connect by key 0.8 s, **direct IPv6 selected** (the hotspot has global IPv6) |
+| Standalone size | 10.8 MB (the whole stack is already in the app) | 15.1 MB (a second QUIC stack; the installer delta not measured) |
+| Memory (working set) | ~16 MB | ~27 MB |
+
+**The finding that decides the order of work, not the route:** the phone
+network is a **symmetric NAT** — the relay saw LED at `113.52.78.124:50763`
+while its punch socket mapped to `:51063`, a different port per
+destination — so IPv4 hole punching is impossible there for ANY library
+(the DCUtR specification itself names symmetric NATs as its limit). The
+direct paths that actually worked, on both routes, were **way 1 (same
+network)** and **way 3 (IPv6)** — the phone carrier hands out global IPv6,
+and the home network has it too. Phase 1 (same network + IPv6 address
+exchange) is therefore the sure gain for either route, and Phase 2
+(punching) can only help the endpoint-preserving NATs (two different home
+networks — a case not yet tested; both machines were on one home network
+for the LAN run).
+
+**What the trial says about the route:** iroh won the cross-network case
+as shipped — but by IPv6, which route B reaches too once Phase 1's address
+exchange lists each machine's own addresses (the trial's B client offered
+only the relay-observed IPv4 one; that was the trial's simplification,
+not the design's). Route B adds nothing to the app (the stack is in the
+Cargo.lock already); route C adds a second QUIC implementation, its relay
+and discovery machinery, and its own service on the VM. My lean stands:
+route B, Phases 1 then 2, the relay kept as the guaranteed fallback —
+which the symmetric-NAT case needs whatever the route. The decision is
+the owner's (decision 1).
+
+Also measured: the stock relay's circuit cap (128 KiB / 120 s — a
+rendezvous only; a production relay configures its own), and — beside
+this trial, on the same night — the first observed end-to-end **update
+relaunch** (igor's 0.17.3 → 0.18.0: install scheduled, start,
+administrator rights given in 3 s, confirmed — `updates.log`), the
+long-standing open question of ADR-025/026.
+
 ## Decisions that are the owner's
 
 1. The route, after Phase 0 (B, C, or A).
@@ -266,10 +316,20 @@ Nothing of this is verified; all of it will be.
 
 ## Not verified
 
-Everything. In particular: that a direct route is found on the owner's
-own networks; the speed of a direct copy against a relayed one; the
-firewall behaviour with the app's own socket on Windows 11 build 26300;
-what each route adds to the installer; how long an idle direct stream
-survives on a home router; and — as ADR-025 still records — the relay
-path itself between two real machines in different places was measured by
-nobody but the owner, in ordinary use.
+Phase 0 answered: whether a direct route is found on the owner's own
+networks (yes — one network, and across networks over IPv6; the phone
+hotspot's symmetric NAT is un-punchable on any route), what route B adds
+to the app (nothing — its stack is already in the Cargo.lock), and the
+working-set cost of each (~16 MB against ~27 MB; route C's installer
+delta was not measured).
+
+Still open: the speed of a direct copy against a relayed one; how long an
+idle direct stream survives on a home router; hole punching between two
+DIFFERENT home networks (both endpoint-preserving, the case DCUtR exists
+for — both machines were on one home network for the LAN run, and the
+cross-network run used the hotspot's symmetric NAT); the firewall
+behaviour with the app's own signed socket (the trial's unsigned exes
+traversed Windows Firewall on both machines — outbound always, inbound
+on the private network to the LAN relay); and — as ADR-025 still records
+— the relay path itself between two real machines in different places
+was measured by nobody but the owner, in ordinary use.
