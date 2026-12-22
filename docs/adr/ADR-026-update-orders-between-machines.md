@@ -1,8 +1,7 @@
 # ADR-026: update orders between the machines of an account
 
-**Status**: proposed — built, gated and reviewed; not deployed until the
-owner's word (one tracker deploy carries the server half, its migration and
-the 0.17.2 installer together).
+**Status**: accepted — released 2026-12-22 as 0.17.2, on the owner's
+"deploy"; the record is the last section.
 **Date**: 2026-12-22.
 
 ## The owner's words
@@ -300,3 +299,52 @@ Run by the session that built it, 2026-12-22, on the uncommitted trees.
   from the poller's thread, as the person's press leaves it); the
   administrator prompt nobody answers; the migration applied to production
   (the deploy's build runs it).
+
+## 0.17.2 — released 2026-12-22 (the owner: "deploy")
+
+- **App** `feat/deepclaw`: `e774790` (the update order: Rust and the
+  window), **`67f4410` "release 0.17.2"**, tag **`v0.17.2`**; this record
+  follows the tag. Pushed.
+- **Tracker** `feat/account-password-rule`: **`4454a75`** (the server half
+  and migration 0017) on `c8cdf59` — the landing's mark and account note,
+  another session's commit of the same day, already live as
+  `tracker-2dqtf8rjl` — then **`4612b4a`** (the manifest). Not pushed: the
+  branch sits three commits ahead of origin, two of them another session's;
+  publishing them is the owner's word.
+- **Installer** `Deeparzak-0.17.2-x64-setup.exe` — **7,349,486 bytes,
+  sha256 `6b1bd62820926399d8110f3c818db45648aac656173d47005307d6fae7f832bf`**
+  — at the counted route, beside the 0.17.1, 0.17.0 and 0.16.6 installers,
+  which stay served.
+- **Production `tracker-6vxrrrmxk`**, aliased to remote.deepflux.space, over
+  `tracker-2dqtf8rjl`. Its build ran `npm run db:migrate && next build` and
+  its log says `apply 0017_machine_updates.sql` after sixteen skips: the
+  table is on production.
+- **Read back from production, spaced**: `/latest.json` served byte for byte
+  as committed (1,580 bytes); a whole download at the manifest's own url —
+  the counted route, one redirect — with exactly its size and its SHA-256,
+  and identical to the built file; an unsigned order on
+  `/api/v1/account/machines/<id>/update` answered 401 JSON
+  `unsigned_request` (before this deploy that address was the HTML 404
+  page), as did an unsigned heartbeat; the landing is the same page as
+  before the deploy — 112 of its 116 visible sentences word for word, the
+  other four carrying only the version, the installer's size and its hash;
+  the whole-site check 34 of 34 (every installer, the legacy files, every
+  picture, the font).
+- **Gates on the released trees**: tracker — typecheck, 514 passed and 18
+  skipped, a production build; the release commit after its bump — 69
+  updater, heartbeat and directory tests in release mode; the rest as under
+  Verification above.
+- **What a machine does with it**: a machine still on 0.17.1 cannot take an
+  order — it updates once from its own banner. From 0.17.2 on, the Update
+  press on another computer's page orders its update, and that computer
+  updates at once with nobody at it. The relaunch after an update is as in
+  0.17.1 and is still not fixed: where the app does not come back on its
+  own, an ordered update leaves that machine without the app until someone
+  starts it or the next sign-in — and the ordering page then says that the
+  computer went quiet.
+- **Still not verified, and only the owner's machines can**: a real order
+  between two real machines; the unattended install and relaunch; the
+  administrator prompt nobody answers (the case in the trust section).
+- **Left as it was**: the landing still says an update is "installed only
+  on your press" — true of a machine's own banner, no longer the whole of
+  it. The copy is the owner's.
