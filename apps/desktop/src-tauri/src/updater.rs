@@ -884,6 +884,20 @@ pub fn install(app: AppHandle) -> Result<(), String> {
     if let Err(e) = schedule_update_sequence(&staged, &app_exe) {
         return Err(bail(&e));
     }
+    // Said once the tasks really exist (2026-12-22): the next launch's
+    // own first line ("start …") then shows whether the relaunch they
+    // promise happened, and the level the tasks were registered at is
+    // what tells an unattended permission prompt from a relaunch that
+    // never ran.
+    log_update(
+        &app,
+        &format!(
+            "update {} -> {}: the install is scheduled (administrator={})",
+            env!("CARGO_PKG_VERSION"),
+            staged_version(&staged),
+            crate::elevate::is_elevated()
+        ),
+    );
     // Confirmation marker (0.15.0), written once the sequence is really
     // scheduled: the relaunch reads this and says "Updated to X" — the
     // silent-success gap from the 0.11.0 report. Nothing below can

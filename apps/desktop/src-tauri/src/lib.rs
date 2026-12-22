@@ -68,6 +68,21 @@ pub fn run() {
             Some(vec!["--minimized"]),
         ))
         .setup(move |app| {
+            // The update log's first line of every launch (2026-12-22):
+            // how this process was started. Between "the install is
+            // scheduled" and the confirmation after it, a machine where
+            // the app does not come back after an update then says where
+            // it stopped — the owner's report of that night could not be
+            // read from any log.
+            updater::log_update(
+                app.handle(),
+                &format!(
+                    "start {}: minimized={}, administrator={}",
+                    env!("CARGO_PKG_VERSION"),
+                    minimized_start,
+                    elevate::is_elevated()
+                ),
+            );
             // Persisted panic log (2026-10-28 "engine stopped" incident):
             // a GUI-subsystem process has no stderr, so a thread panic
             // vanished without a trace. Every panic now lands in the log
@@ -160,9 +175,23 @@ pub fn run() {
                 && agent_admin
                 && !elevate::is_elevated()
                 && std::env::var("DEEPFLUX_NO_ELEVATE").as_deref() != Ok("1")
-                && elevate::relaunch_elevated()
             {
-                std::process::exit(0);
+                // Said in the update log (2026-12-22): a prompt nobody
+                // answers holds this launch for as long as it waits, and
+                // the app then goes on without administrator rights.
+                let asked_at = std::time::Instant::now();
+                let granted = elevate::relaunch_elevated();
+                updater::log_update(
+                    app.handle(),
+                    &format!(
+                        "administrator rights asked for: {} after {} s",
+                        if granted { "given" } else { "not given" },
+                        asked_at.elapsed().as_secs()
+                    ),
+                );
+                if granted {
+                    std::process::exit(0);
+                }
             }
             // Always-ready first-run default: login autostart on once
             // (idempotent — the flag persists; reversible in Settings).
