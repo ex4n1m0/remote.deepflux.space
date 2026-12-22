@@ -315,9 +315,13 @@ fn manifest_url() -> String {
     std::env::var("DEEPFLUX_UPDATE_MANIFEST").unwrap_or_else(|_| DEFAULT_MANIFEST_URL.into())
 }
 
-/// Append one timestamped line to `<app data>/updates.log` (bounded by
-/// truncation to the last 512 KiB on each write — a log that can never
-/// grow unbounded). Best-effort: logging must never break the updater.
+/// Append one timestamped line to `<app data>/updates.log`. The lines that
+/// came before stay: the line AFTER an event is what says whether it was
+/// followed by a launch, and a file that keeps only its last line cannot
+/// tell an update that was never relaunched from one that was (the way this
+/// was written from 2026-10-30 to 0.17.2). Bounded — past
+/// [`LOG_BOUND_BYTES`] only the last [`LOG_TAIL_BYTES`] are kept. Best-effort:
+/// logging must never break the updater.
 pub fn log_update(app: &AppHandle, line: &str) {
     let Ok(dir) = app.path().app_data_dir() else {
         return;
@@ -327,22 +331,41 @@ pub fn log_update(app: &AppHandle, line: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut text = format!("[{stamp}] {line}\n");
-    if let Ok(existing) = std::fs::read_to_string(&path)
-        && existing.len() > 512 * 1024
-    {
-        // Keep the tail; prepend nothing (the stamp ordering survives).
-        let tail: String = existing
-            .chars()
-            .rev()
-            .take(256 * 1024)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        text = format!("{tail}\n[{stamp}] (log truncated)\n{text}");
+    // No file yet, or one that is not text (damaged): the log starts here.
+    // One writer at a time — the poller and a command can both log.
+    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _held = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::write(&path, log_text(&existing, stamp, line));
+}
+
+/// Past this many bytes the log keeps only its tail, on the next write.
+const LOG_BOUND_BYTES: usize = 512 * 1024;
+/// How much of the log is kept when it has passed the bound.
+const LOG_TAIL_BYTES: usize = 256 * 1024;
+
+/// The whole log after one more line: what is there (only its tail once it
+/// has passed the bound), then the line — one line per event, each on a
+/// line of its own even when the file lost its last newline.
+fn log_text(existing: &str, stamp: u64, line: &str) -> String {
+    let mut text = if existing.len() > LOG_BOUND_BYTES {
+        // Keep the tail, whole characters only (the stamp ordering survives).
+        let mut cut = existing.len() - LOG_TAIL_BYTES;
+        while !existing.is_char_boundary(cut) {
+            cut += 1;
+        }
+        let mut kept = String::with_capacity(LOG_TAIL_BYTES + 64);
+        kept.push_str(&existing[cut..]);
+        kept.push_str(&format!("\n[{stamp}] (log truncated)\n"));
+        kept
+    } else {
+        existing.to_owned()
+    };
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
     }
-    let _ = std::fs::write(&path, text);
+    text.push_str(&format!("[{stamp}] {line}\n"));
+    text
 }
 
 /// The one-shot post-update marker (`<app data>/update-marker.json`):
@@ -1613,6 +1636,66 @@ mod tests {
         assert!(!is_newer("latest", "0.8.1"));
         assert!(!is_newer("", "0.8.1"));
         assert!(!is_newer("0.9", "not-a-version"));
+    }
+
+    /// The update log as an update writes it: the schedule line by the app
+    /// that leaves, then the start line of the one that came back — and a
+    /// relaunch that never happened leaves the first as the last line.
+    #[test]
+    fn the_update_log_keeps_what_came_before() {
+        let scheduled = log_text(
+            "",
+            10,
+            "update 0.17.2 -> 0.17.3: the install is scheduled (administrator=true)",
+        );
+        assert_eq!(
+            scheduled,
+            "[10] update 0.17.2 -> 0.17.3: the install is scheduled (administrator=true)\n"
+        );
+        let started = log_text(
+            &scheduled,
+            110,
+            "start 0.17.3: minimized=false, administrator=true",
+        );
+        assert_eq!(
+            started,
+            format!("{scheduled}[110] start 0.17.3: minimized=false, administrator=true\n")
+        );
+    }
+
+    #[test]
+    fn the_update_log_ends_a_line_that_was_cut() {
+        // A file that lost its last newline still gets one line per event.
+        assert_eq!(log_text("[3] half", 4, "next"), "[3] half\n[4] next\n");
+    }
+
+    #[test]
+    fn the_update_log_keeps_only_its_tail_past_the_bound() {
+        // Six bytes a line.
+        let existing = "[1] x\n".repeat(LOG_BOUND_BYTES / 6 + 400);
+        assert!(existing.len() > LOG_BOUND_BYTES);
+        let text = log_text(&existing, 5, "after");
+        // All one-byte characters: the tail is exactly the last of the old text.
+        assert!(text.starts_with(&existing[existing.len() - LOG_TAIL_BYTES..]));
+        assert!(text.ends_with("\n[5] (log truncated)\n[5] after\n"));
+        assert!(text.len() < LOG_BOUND_BYTES);
+        // Just under the bound, nothing is cut.
+        let small = "[1] x\n".repeat(LOG_BOUND_BYTES / 6);
+        assert!(small.len() <= LOG_BOUND_BYTES);
+        assert_eq!(log_text(&small, 5, "after"), format!("{small}[5] after\n"));
+    }
+
+    #[test]
+    fn the_update_log_cuts_between_characters() {
+        // Three-byte characters: the cut can land inside one, and moves past it.
+        let existing = "€".repeat(LOG_BOUND_BYTES / 3 + 10);
+        let text = log_text(&existing, 5, "after");
+        let kept = text
+            .strip_suffix("\n[5] (log truncated)\n[5] after\n")
+            .unwrap();
+        assert!(kept.len() >= LOG_TAIL_BYTES - 2);
+        assert!(kept.chars().all(|c| c == '€'));
+        assert_eq!(kept.chars().count() * 3, kept.len());
     }
 
     /// An order read `elapsed_ms` ago, with `tries` tries that ended in an
