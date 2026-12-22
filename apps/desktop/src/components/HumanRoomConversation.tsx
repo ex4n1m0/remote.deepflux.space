@@ -14,10 +14,39 @@
  * start on this machine says so in one sentence, with the node's reason as
  * the smaller line under it; so does a server without the chat hub, at
  * once; and a chat that stays not ready for another reason says so once
- * the wait is long (ADR-019). */
+ * the wait is long (ADR-019).
+ *
+ * Small files and emoji (2026-12-22, the owner: "we can just bring the
+ * small file sharing and emojis"): a file up to `FILE_LIMIT` rides ONE
+ * ordinary sealed line, in Only Humans' own shape (chatShare.ts), and a
+ * picture is shrunk to fit on this machine first (chatImage.ts). A person
+ * on an older Deeparzak would see that line as its raw text, so the
+ * paperclip waits for a machine of the account that is behind. A received
+ * file is saved to Downloads on its Save — and only saved: nothing opens
+ * by itself, because this app runs with the machine's full rights. An
+ * emoji is text, so it needs nothing from the protocol. */
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ClipboardEvent } from "react";
 import type { HumanRoomsBinding } from "../hooks/useHumanRooms";
+import { Icon } from "./Icon";
+import { EmojiPicker } from "./EmojiPicker";
+import { rememberRecent } from "./chatEmoji";
+import { shrinkImage } from "./chatImage";
+import {
+  CHAT_BODY_MAX_BYTES,
+  FILE_BUDGET_BYTES,
+  blobToBase64,
+  fileCaution,
+  fileLine,
+  imageLine,
+  isShrunkImage,
+  parseChatBody,
+  utf8Length,
+  type ChatBody,
+  type FileBody,
+} from "./chatShare";
+import { formatBytes } from "./commanderFormat";
+import type { HumanRoomMessage } from "../types";
 
 /** The one sentence for `status: "failed"` — the chat node could not be
  * STARTED on this machine (ADR-019) — the room itself stands, the machines
@@ -62,6 +91,87 @@ const CHAT_STARTING =
  * the node thread starts the chat again by itself (soon, then further out). */
 const CHAT_RETRY_HINT = "The app tries again by itself.";
 
+/** The most a shared file may hold, in the words the Commander and the
+ *  machine's own folders say sizes in: the paperclip says it before a
+ *  pick, the pane after one that is too big. Anything larger is the
+ *  Commander's. */
+const FILE_LIMIT = formatBytes(FILE_BUDGET_BYTES);
+const TOO_BIG = `Too big for the chat (the most is ${FILE_LIMIT}) — send it with the Commander.`;
+const FILE_EMPTY = "That file is empty — there is nothing to send.";
+const PICTURE_AS_FILE = "That picture goes as a file — this window could not shrink it.";
+const ONE_AT_A_TIME = "One file at a time — the first is still going.";
+const ONE_PASTED = "Files go one at a time — only the first one was taken.";
+const NOT_SENT = "It could not be sent.";
+
+/** How long the pane's own sentence about a file stays, then goes by
+ *  itself — nothing to dismiss. */
+const NOTICE_MS = 6_000;
+
+/** How many lines the pane keeps read (see `lineOf` in the pane). */
+const LINES_READ_MAX = 1_000;
+
+/** What became of a shared file's Save — the pane's memory of it, kept by
+ *  the line, so it follows the file and not its place in the list. */
+type Save = { state: "saving" } | { state: "saved"; path: string } | { state: "failed"; why: string };
+
+/** A file inside a line: its name as it will be saved (what a line shows
+ *  is what its file is called — `safeFileName`), its caption, its size as
+ *  the Commander says it, one word when opening the saved file would run a
+ *  program or a web page, and Save — which writes it to Downloads and
+ *  does nothing more. A file this machine sent itself has no Save: it is
+ *  already here. */
+function SharedFile({
+  file,
+  save,
+  onSave,
+}: {
+  file: FileBody;
+  save: Save | undefined;
+  onSave: (() => void) | null;
+}) {
+  const caution = fileCaution(file.name, file.mime);
+  return (
+    <span className="chat-file">
+      <span className="chat-file-name">
+        <Icon name="file" size={14} /> {file.name}
+      </span>
+      <span className="chat-file-meta">
+        {formatBytes(file.size)}
+        {caution ? ` · ${caution}` : ""}
+      </span>
+      {file.text ? <span className="chat-file-text">{file.text}</span> : null}
+      {onSave ? (
+        <button
+          type="button"
+          className="ghost small"
+          onClick={onSave}
+          disabled={save?.state === "saving" || save?.state === "saved"}
+          title={save?.state === "saved" ? save.path : "Save to Downloads"}
+        >
+          {save?.state === "saving" ? "Saving…" : save?.state === "saved" ? "Saved" : "Save"}
+        </button>
+      ) : null}
+      {/* The whole path, said: Downloads may be another Windows account's
+          folder when the app was started with its administrator's
+          credentials, and the person should see where the file went. */}
+      {save?.state === "saved" ? (
+        <span className="chat-file-meta chat-file-saved">{`Saved to ${save.path}`}</span>
+      ) : save?.state === "failed" ? (
+        <span className="chat-file-meta" role="status">
+          {save.why}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+/** What a failure said: a Tauri command's error is its text, and anything
+ *  else that carries a message (a file that could not be read) says that. */
+const reason = (err: unknown): string => {
+  const said = typeof err === "string" ? err : err instanceof Error ? err.message : "";
+  return said.trim();
+};
+
 /** Short, readable label for a peer id (the room's member names ride the
  * state's peers list; a bare id is the fallback). */
 function peerLabel(peer: string, names: Map<string, string>): string {
@@ -73,12 +183,33 @@ function peerLabel(peer: string, names: Map<string, string>): string {
 export function HumanRoomConversation({
   rooms,
   onClose,
+  filesBlockedBy = null,
 }: {
   rooms: HumanRoomsBinding;
   onClose: () => void;
+  /** A machine of the account seen lately whose Deeparzak is from before
+   *  file lines: it would show a shared file as its raw text, so the
+   *  paperclip waits for its update. Null when no machine is. */
+  filesBlockedBy?: string | null;
 }) {
   const [draft, setDraft] = useState("");
   const logRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const emojiRef = useRef<HTMLButtonElement | null>(null);
+  // The emoji panel and the glyphs picked last — this session only,
+  // nothing on disk (as Only Humans keeps them).
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  const [recents, setRecents] = useState<string[]>([]);
+  // The pane's own sentence about a file, and the timer that clears it.
+  const [notice, setNotice] = useState<string | null>(null);
+  const noticeTimer = useRef<number | null>(null);
+  // A file is being read or shrunk: one at a time. The fact is kept in a
+  // ref as well as the state, so a second pick in the same moment is
+  // turned away before any render could tell the button to wait.
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const [saves, setSaves] = useState<Map<string, Save>>(new Map());
   const state = rooms.state;
   const joined = !!state?.joined;
   // Ready to send once the node has reported the room (RoomReady): before
@@ -104,6 +235,36 @@ export function HumanRoomConversation({
   const roomId = state?.room_id;
   const names = new Map((state?.peers ?? []).map((p) => [p.peer, p.name]));
 
+  // Each line is read once, when it arrives — a file's line is a few
+  // kilobytes of JSON and base64, and the pane draws again on every
+  // keystroke — kept by the line itself, which does not change, and gone
+  // with the pane. Past `LINES_READ_MAX`, the lines no longer shown are
+  // let go (the tail keeps half that many).
+  const read = useRef(new Map<HumanRoomMessage, ChatBody>());
+  const lineOf = (m: HumanRoomMessage): ChatBody => {
+    let line = read.current.get(m);
+    if (line === undefined) {
+      if (read.current.size > LINES_READ_MAX) {
+        const shown = new Set(rooms.messages);
+        for (const seen of read.current.keys()) if (!shown.has(seen)) read.current.delete(seen);
+      }
+      line = parseChatBody(m.body);
+      read.current.set(m, line);
+    }
+    return line;
+  };
+
+  // A Clear empties what became of the saves with the lines.
+  useEffect(() => {
+    if (rooms.messages.length === 0) setSaves(new Map());
+  }, [rooms.messages.length]);
+
+  // The emoji panel has no business open on a chat that cannot send: it
+  // goes with the composer when the room drops.
+  useEffect(() => {
+    if (!ready) setEmojiOpen(false);
+  }, [ready]);
+
   useEffect(() => {
     logRef.current?.scrollTo?.({ top: logRef.current.scrollHeight });
   }, [rooms.messages.length]);
@@ -128,12 +289,128 @@ export function HumanRoomConversation({
   }, [waitKey]);
   const slow = waiting && slowFor === waitKey;
 
+  /** The pane's own sentence, for a moment. */
+  const say = (sentence: string) => {
+    setNotice(sentence);
+    if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current);
+    noticeTimer.current = window.setTimeout(() => setNotice(null), NOTICE_MS);
+  };
+  useEffect(
+    () => () => {
+      if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current);
+    },
+    [],
+  );
+
   const submit = async () => {
     const text = draft.trim();
     if (!text || !ready) return;
     setDraft("");
-    await rooms.send(text);
+    try {
+      await rooms.send(text);
+    } catch (err) {
+      // Rust refuses a line too large for the chat's mailbox — sealed and
+      // sent, it would be retried forever and never arrive. Say so, and
+      // keep the words.
+      setDraft((now) => now || text);
+      say([NOT_SENT, reason(err)].filter(Boolean).join(" "));
+    }
   };
+
+  /** A file goes out as one line: a picture shrunk to fit, anything else
+   *  as it is if it fits. Rust holds the second size check, before
+   *  anything is sealed; this is the first. */
+  const sharePicked = async (file: File) => {
+    if (busyRef.current || !ready) return;
+    // The paperclip is shut while a machine is behind; a paste is the
+    // other door in, and it is told the same thing.
+    if (filesBlockedBy !== null) {
+      say(`Update ${filesBlockedBy} from its page first — then files can be shared.`);
+      return;
+    }
+    if (file.size === 0) {
+      say(FILE_EMPTY);
+      return;
+    }
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      let body: string | null = null;
+      if (isShrunkImage(file)) {
+        const image = await shrinkImage(file);
+        if (image) body = imageLine(image);
+      }
+      if (body === null) {
+        // No picture came of it — not one by type, or none this window
+        // could make: its bytes go as a file, if they fit.
+        if (file.size > FILE_BUDGET_BYTES) {
+          say(TOO_BIG);
+          return;
+        }
+        if (isShrunkImage(file)) say(PICTURE_AS_FILE);
+        body = fileLine({
+          data: await blobToBase64(file),
+          name: file.name,
+          mime: file.type,
+          size: file.size,
+        });
+      }
+      if (utf8Length(body) > CHAT_BODY_MAX_BYTES) {
+        say(TOO_BIG);
+        return;
+      }
+      await rooms.send(body);
+    } catch (err) {
+      say([NOT_SENT, reason(err)].filter(Boolean).join(" "));
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  /** A pasted picture or file is shared; pasted words are words. */
+  const onPaste = (event: ClipboardEvent<HTMLInputElement>) => {
+    const files = event.clipboardData.files;
+    const file = files[0];
+    if (!file) return;
+    event.preventDefault();
+    if (files.length > 1) say(ONE_PASTED);
+    // Said, not swallowed: the first is still going.
+    if (busyRef.current) say(ONE_AT_A_TIME);
+    else void sharePicked(file);
+  };
+
+  /** A glyph where the caret is — Only Humans' own way, on the field
+   *  itself, so it lands right whether or not the field has the focus. */
+  const insertEmoji = (glyph: string) => {
+    if (!ready) return;
+    const input = inputRef.current;
+    if (!input) return;
+    const at = input.selectionStart ?? input.value.length;
+    input.setRangeText(glyph, at, input.selectionEnd ?? at, "end");
+    setDraft(input.value);
+    setRecents((prev) => rememberRecent(prev, glyph));
+  };
+  const closeEmoji = useCallback(() => setEmojiOpen(false), []);
+
+  /** The Save of a shared file. Once it is saved there is no second press:
+   *  the file is in Downloads (the whole path is on the word). */
+  const save = async (key: string, file: FileBody) => {
+    setSaves((prev) => new Map(prev).set(key, { state: "saving" }));
+    try {
+      const path = await rooms.saveFile(file.name, file.data);
+      setSaves((prev) => new Map(prev).set(key, { state: "saved", path }));
+    } catch (err) {
+      const why = reason(err) || "It could not be saved.";
+      setSaves((prev) => new Map(prev).set(key, { state: "failed", why }));
+    }
+  };
+
+  const shareTitle = !ready
+    ? "The chat is connecting…"
+    : filesBlockedBy !== null
+      ? `Update ${filesBlockedBy} from its page first — its Deeparzak cannot show files yet`
+      : `Share a file or a picture — up to ${FILE_LIMIT}; a picture is shrunk to fit`;
 
   const lastLog = rooms.logs.length > 0 ? rooms.logs[rooms.logs.length - 1] : null;
 
@@ -190,20 +467,52 @@ export function HumanRoomConversation({
             encrypted between the people in the room.
           </p>
         ) : (
-          rooms.messages.map((m, i) => (
-            <div
-              key={`${m.epoch}-${m.sender}-${i}`}
-              className={`chat-msg ${m.mine ? "outgoing" : "incoming"}`}
-            >
-              <span className="chat-who">
-                {m.mine ? "you" : peerLabel(m.sender, names)}
-                {m.via_site ? " · via site" : ""}
-              </span>
-              {m.body}
-            </div>
-          ))
+          rooms.messages.map((m, i) => {
+            const line = lineOf(m);
+            // Read once: a file's key is its line (the memory of its Save
+            // follows the file, not its place in the list).
+            const key = line.kind === "file" && !m.mine ? `${m.epoch}|${m.sender}|${m.body}` : "";
+            return (
+              <div
+                key={`${m.epoch}-${m.sender}-${i}`}
+                className={`chat-msg ${m.mine ? "outgoing" : "incoming"}`}
+              >
+                <span className="chat-who">
+                  {m.mine ? "you" : peerLabel(m.sender, names)}
+                  {m.via_site ? " · via site" : ""}
+                </span>
+                {line.kind === "img" ? (
+                  <>
+                    <img
+                      className="chat-img"
+                      src={line.src}
+                      width={line.width}
+                      height={line.height}
+                      alt={line.text || "A shared picture"}
+                    />
+                    {line.text}
+                  </>
+                ) : line.kind === "file" ? (
+                  <SharedFile
+                    file={line}
+                    save={saves.get(key)}
+                    onSave={m.mine ? null : () => void save(key, line)}
+                  />
+                ) : (
+                  m.body
+                )}
+              </div>
+            );
+          })
         )}
       </div>
+
+      {/* The pane's own sentence about a file, over the node's lines. */}
+      {notice ? (
+        <p className="hint human-room-status" role="status">
+          {notice}
+        </p>
+      ) : null}
 
       {/* A failed room's sentence sits in the log above; the node's reason
           stays here as the smaller line. A server without the chat hub has
@@ -243,10 +552,12 @@ export function HumanRoomConversation({
 
       <div className="conversation-compose">
         <input
+          ref={inputRef}
           value={draft}
           placeholder={ready ? "message the room…" : "the chat is connecting…"}
           disabled={!ready}
           onChange={(e) => setDraft(e.target.value)}
+          onPaste={onPaste}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
@@ -255,6 +566,31 @@ export function HumanRoomConversation({
           }}
           aria-label="Room message"
         />
+        {/* The press must not take the caret out of the message, and the
+            panel's own button is its toggle — not a press outside it. */}
+        <button
+          ref={emojiRef}
+          type="button"
+          className="ghost icon-btn"
+          aria-label="Emoji"
+          title="Emoji"
+          aria-expanded={emojiOpen}
+          disabled={!ready}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => setEmojiOpen((open) => !open)}
+        >
+          <Icon name="smile" />
+        </button>
+        <button
+          type="button"
+          className="ghost icon-btn"
+          aria-label="Share a file"
+          title={shareTitle}
+          disabled={!ready || busy || filesBlockedBy !== null}
+          onClick={() => fileInputRef.current?.click()}
+        >
+          <Icon name="paperclip" />
+        </button>
         <button
           type="button"
           className="primary"
@@ -264,6 +600,21 @@ export function HumanRoomConversation({
           Send
         </button>
       </div>
+      {/* The picker's own field: opened only by the paperclip, never
+          shown, and emptied after a pick so the same file can go again. */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        hidden
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (file) void sharePicked(file);
+        }}
+      />
+      {emojiOpen ? (
+        <EmojiPicker recents={recents} anchor={emojiRef} onPick={insertEmoji} onClose={closeEmoji} />
+      ) : null}
     </div>
   );
 }

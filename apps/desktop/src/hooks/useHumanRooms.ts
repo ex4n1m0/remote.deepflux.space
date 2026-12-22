@@ -29,6 +29,10 @@ export interface HumanRoomsBinding {
   logs: string[];
   /** Send a line to the account's chat. */
   send: (text: string) => Promise<void>;
+  /** Write a file shared in the chat to this machine's Downloads (never
+   *  opened, never over another file); resolves to its path, or rejects
+   *  with the reason. */
+  saveFile: (name: string, data: string) => Promise<string>;
   /** Rotate the room key (host only — the node refuses for guests). */
   rotate: () => void;
   /** Empty the pane's displayed lines (2026-12-20, the owner): the view
@@ -136,6 +140,7 @@ export function useHumanRooms(): HumanRoomsBinding {
     messages,
     logs,
     send,
+    saveFile: (name, data) => api.roomsFileSave(name, data),
     rotate: () => run(api.roomsRotate),
     clearMessages: () => setMessages([]),
   };

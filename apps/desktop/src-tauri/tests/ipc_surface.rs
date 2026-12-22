@@ -335,6 +335,51 @@ fn human_room_payloads_carry_metadata_only() {
     assert_result_clean(&serde_json::to_value(&log).unwrap(), "HumanRoomLog");
 }
 
+/// A small file in the account's chat (2026-12-22): what the window hands
+/// back to save one is text both — the name the line carried and the base64
+/// it carried — under names this gate accepts; what comes back is a path,
+/// one string; and a line's body is still one string whether it says text
+/// or a file.
+#[test]
+fn a_shared_file_crosses_as_text_under_its_two_names() {
+    use remote_desktop_app_lib::human_chat::HumanRoomMessage;
+    // The two names are the command's own parameters: Tauri hands a command
+    // its arguments under the names it declares, so a parameter renamed
+    // here would leave the window's call unanswered with every gate green.
+    let source = include_str!("../src/chat_files.rs");
+    let parameters = source
+        .split("fn rooms_file_save(")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .expect("the command is declared");
+    let parameters: Vec<&str> = parameters.split(',').map(str::trim).collect();
+    assert_eq!(parameters, ["name: String", "data: String"]);
+
+    let args = serde_json::json!({ "name": "report.pdf", "data": "aGVsbG8=" });
+    assert_clean(&args, "roomsFileSave");
+    assert_result_clean(
+        &serde_json::json!("C:\\Users\\me\\Downloads\\report.pdf"),
+        "roomsFileSave(path)",
+    );
+    let body = serde_json::json!({
+        "ohfile": { "d": "aGVsbG8=", "n": "report.pdf", "m": "text/plain", "s": 5 },
+        "t": "",
+    })
+    .to_string();
+    let message = HumanRoomMessage {
+        room: "ab".repeat(32),
+        sender: "12D3KooWPeerPeerPeerPeerPeerPeerPeerPeerPeerPeerPeerP".into(),
+        body,
+        epoch: 3,
+        mine: false,
+        via_site: false,
+    };
+    assert_result_clean(
+        &serde_json::to_value(&message).unwrap(),
+        "HumanRoomMessage(file)",
+    );
+}
+
 /// The number-array bound stays armed for arrays of NUMBERS (the shape
 /// `Vec<u8>` serializes to) while object lists of any length pass — and
 /// forbidden key names fire regardless of size (guards the guard).

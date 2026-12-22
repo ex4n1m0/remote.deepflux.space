@@ -39,6 +39,7 @@ vi.mock("../ipc", () => ({
   api: {
     roomsState: vi.fn(),
     roomsSend: vi.fn(async () => {}),
+    roomsFileSave: vi.fn(async () => ""),
     roomsRotate: vi.fn(async () => {}),
   },
   EVENT: { info: "engine://info" },
@@ -121,6 +122,7 @@ const binding = (over: Partial<HumanRoomsBinding> = {}): HumanRoomsBinding => ({
   messages: [],
   logs: [],
   send: vi.fn(async () => {}),
+  saveFile: vi.fn(async () => ""),
   rotate: vi.fn(),
   clearMessages: vi.fn(),
   ...over,

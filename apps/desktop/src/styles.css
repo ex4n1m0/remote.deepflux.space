@@ -1256,9 +1256,11 @@ button.link {
 /* ADR-013 D4/P3 human chat (humans-only E2E rooms). */
 
 /* The room conversation reuses the machine Conversation tokens; the head
- * carries the title and the rotate/close verbs. */
+ * carries the title and the rotate/close verbs. It is also the frame the
+ * emoji panel opens in. */
 .human-conversation {
   flex: 1;
+  position: relative;
 }
 
 .human-room-head {
@@ -1290,6 +1292,96 @@ button.link {
 .human-room-status {
   padding: 0 12px;
   margin: 6px 0 0;
+}
+
+/* Small files and emoji in the chat (2026-12-22). The emoji panel sits
+ * over the log, above the composer: eight glyphs to a row. */
+.emoji-pop {
+  position: absolute;
+  right: 12px;
+  bottom: 58px;
+  z-index: 5;
+  width: 320px;
+  max-width: calc(100% - 24px);
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: var(--shadow-pop);
+}
+
+.emoji-pop h3 {
+  margin: 10px 0 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.emoji-pop section:first-child h3 {
+  margin-top: 0;
+}
+
+.emoji-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 2px;
+}
+
+.emoji-grid .emoji-glyph {
+  padding: 4px 0;
+  font-size: 18px;
+  line-height: 1.25;
+  border-color: transparent;
+  text-align: center;
+}
+
+.emoji-grid .emoji-glyph:hover:not(:disabled) {
+  background: var(--panel-2);
+}
+
+/* A shared picture keeps its shape: never wider than its line, never
+ * taller than this. */
+.chat-img {
+  display: block;
+  max-width: 100%;
+  max-height: 240px;
+  width: auto;
+  height: auto;
+  margin-top: 4px;
+  border-radius: 6px;
+}
+
+/* A shared file: its name, its size and its Save on one wrapping row. */
+.chat-file {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-top: 2px;
+}
+
+.chat-file-name {
+  min-width: 0;
+}
+
+.chat-file-meta {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+/* A file's caption, and where it was saved: each on a line of its own. */
+.chat-file-text,
+.chat-file-saved {
+  flex-basis: 100%;
+}
+
+.chat-file button {
+  padding: 2px 10px;
+  font-size: 12px;
 }
 
 /* The join modal: a narrow card with one word input. */

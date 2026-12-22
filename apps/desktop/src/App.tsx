@@ -10,7 +10,7 @@
  * account by itself. ADR-020: there is no second gate — a room is the
  * account's own, so the app opens on the account's chat as soon as the
  * sign-in is through. */
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { useApp } from "./hooks/useApp";
 import { useAssistant } from "./hooks/useAssistant";
@@ -20,6 +20,7 @@ import { useSwarm } from "./hooks/useSwarm";
 import { useHumanRooms } from "./hooks/useHumanRooms";
 import { MachinesRail, machinesFromAccount, type MachineRow } from "./components/MachinesRail";
 import { HumanRoomConversation } from "./components/HumanRoomConversation";
+import { filesBlockedBy as machinesBehindFiles } from "./components/chatShare";
 import { MenuBar } from "./components/MenuBar";
 import { ConfigDialog } from "./components/ConfigDialog";
 import { AccountGate } from "./components/AccountGate";
@@ -194,6 +195,16 @@ export default function App() {
   // derivation); a machine key as words elsewhere ("This computer" when
   // none — the transfer lines say it that way).
   const machineName = (key: string) => machines.find((m) => m.key === key)?.name ?? key;
+  // A machine of the account seen lately whose Deeparzak is from before
+  // file lines would show a shared file as its raw text: the chat's
+  // paperclip waits for its update (chatShare.ts). Before the list is in —
+  // and until a fresh sign-in's machines are first listed — nothing is
+  // known, and nothing is held back then. It is read again with every
+  // push of the list, so a machine going quiet loosens it by itself.
+  const filesBlockedBy = useMemo(
+    () => (accountDirectory.loaded ? machinesBehindFiles(accountDirectory.machines, Date.now()) : null),
+    [accountDirectory.loaded, accountDirectory.machines],
+  );
   // A kept view naming a machine that is no longer in the account is Arzak
   // again — only once the directory has loaded (before that the list is
   // simply not in yet, not empty).
@@ -398,6 +409,7 @@ export default function App() {
             <HumanRoomConversation
               rooms={humanRooms}
               onClose={() => setHumanRoomOpen(false)}
+              filesBlockedBy={filesBlockedBy}
             />
           ) : (
             <>

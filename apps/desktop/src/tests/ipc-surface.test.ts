@@ -49,6 +49,7 @@ const LIVE_VERBS = [
   "getIdentity",
   "getSettings",
   "quitApp",
+  "roomsFileSave",
   "roomsRotate",
   "roomsSend",
   "roomsState",

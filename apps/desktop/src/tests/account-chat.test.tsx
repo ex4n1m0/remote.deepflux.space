@@ -15,7 +15,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import App from "../App";
 import { api } from "../ipc";
-import type { HumanRoomState, SwarmState } from "../types";
+import { CHAT_FILES_SINCE, MAIL_KEPT_MS } from "../components/chatShare";
+import type { AccountMachine, HumanRoomState, SwarmState } from "../types";
 
 // A controllable event bus (the human-rooms.test doctrine): every listener
 // the hooks install lands here, so a test can push a state the way the Rust
@@ -414,5 +415,71 @@ describe("the notice line (engine://info)", () => {
     await waitFor(() => expect(rail()).toBeTruthy());
     expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
     expect(infoLine()).toBeNull();
+  });
+});
+
+/** Small files in the chat (2026-12-22): the App wires the account's
+ *  machines to the pane's paperclip — a machine seen lately on a Deeparzak
+ *  from before file lines shuts it, by name, and it lets go by itself when
+ *  that machine is updated or goes quiet. The rule itself is
+ *  chat-files.test's; this is the wiring. */
+describe("the chat's paperclip and the account's machines (2026-12-22)", () => {
+  let count = 0;
+  const machine = (over: Partial<AccountMachine>): AccountMachine => ({
+    installation_id: `machine-${++count}`,
+    label: null,
+    last_seen_at_ms: Date.now(),
+    signaling_device_id: null,
+    is_self: false,
+    app_version: CHAT_FILES_SINCE,
+    update_order: null,
+    ...over,
+  });
+  const pushMachines = (machines: AccountMachine[]) => {
+    act(() => emit("app://account-directory", machines));
+  };
+  const share = () => screen.getByRole("button", { name: "Share a file" }) as HTMLButtonElement;
+
+  /** Signed in, the chat up, the machine list's listener armed. */
+  const openApp = async () => {
+    vi.mocked(api.roomsState).mockResolvedValue(roomJoined);
+    render(<App />);
+    await screen.findByRole("heading", { name: "Only Humans Chat" });
+    await waitFor(() => expect(listeners.has("app://account-directory")).toBe(true));
+    await waitFor(() => expect(share().disabled).toBe(false));
+  };
+
+  it("nothing is held back while no machine is listed; a machine behind shuts the paperclip by name until it is updated", async () => {
+    await openApp();
+    expect(share().title).toContain("Share a file or a picture");
+    const self = machine({ is_self: true, label: "THIS-PC" });
+    const behind = machine({ label: "MOMS-PC", app_version: "0.17.3" });
+    pushMachines([self, behind]);
+    await waitFor(() => expect(share().disabled).toBe(true));
+    expect(share().title).toBe("Update MOMS-PC from its page first — its Deeparzak cannot show files yet");
+    // Updated: the paperclip opens again by itself.
+    pushMachines([self, { ...behind, app_version: CHAT_FILES_SINCE }]);
+    await waitFor(() => expect(share().disabled).toBe(false));
+  });
+
+  it("a machine that goes quiet for as long as the account server keeps a line is not waited for", async () => {
+    await openApp();
+    const self = machine({ is_self: true, label: "THIS-PC" });
+    pushMachines([self, machine({ label: "MOMS-PC", app_version: "0.17.3" })]);
+    await waitFor(() => expect(share().disabled).toBe(true));
+    const yesterday = machine({ label: "MOMS-PC", app_version: "0.17.3", last_seen_at_ms: Date.now() - MAIL_KEPT_MS - 60_000 });
+    pushMachines([self, yesterday]);
+    await waitFor(() => expect(share().disabled).toBe(false));
+  });
+
+  it("a machine on this computer's own version is never waited for — a build does not shut its own paperclip", async () => {
+    await openApp();
+    const self = machine({ is_self: true, label: "THIS-PC", app_version: "0.17.3" });
+    // That the list is read is seen on a machine that does wait.
+    pushMachines([self, machine({ label: "OLD-PC", app_version: "0.17.2" })]);
+    await waitFor(() => expect(share().disabled).toBe(true));
+    // One on this computer's own version, under the floor as both are.
+    pushMachines([self, machine({ label: "MOMS-PC", app_version: "0.17.3" })]);
+    await waitFor(() => expect(share().disabled).toBe(false));
   });
 });

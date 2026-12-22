@@ -429,7 +429,9 @@ pub fn rooms_state(app: AppHandle) -> CmdResult<HumanRoomState> {
     Ok(state)
 }
 
-/// Send a text message to the joined room. Errors before join.
+/// Send a text message to the joined room. Errors before join. A line is
+/// text — which, since 2026-12-22, includes a small file or a picture in
+/// Only Humans' text convention (`chat_files`); nothing here reads it.
 #[tauri::command]
 pub fn rooms_send(app: AppHandle, text: String) -> CmdResult<()> {
     let text = text.trim().to_owned();
@@ -439,6 +441,12 @@ pub fn rooms_send(app: AppHandle, text: String) -> CmdResult<()> {
     let services = app.state::<AppServices>();
     if !services.human_chat.current().joined {
         return Err("join a room first".to_owned());
+    }
+    // A line the account server's mailbox cannot take would be retried
+    // there for good, behind the lines batched with it — so it is refused
+    // here, before anything is sealed (`chat_files`, the size guard).
+    if !crate::chat_files::body_fits(text.len()) {
+        return Err(crate::chat_files::TOO_LARGE.to_owned());
     }
     services.human_chat.send(Ctrl::Send { text })
 }

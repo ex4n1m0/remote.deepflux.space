@@ -9,6 +9,7 @@ pub mod account_directory;
 pub mod agent;
 pub mod agent_dm;
 pub mod chat;
+pub mod chat_files;
 pub mod commander;
 pub mod commands;
 pub mod credstore;
@@ -327,6 +328,9 @@ pub fn run() {
             human_chat::rooms_state,
             human_chat::rooms_send,
             human_chat::rooms_rotate,
+            // A small file that arrived in the account's chat, saved to
+            // Downloads on the person's press (2026-12-22).
+            chat_files::rooms_file_save,
             commands::update_state,
             commands::update_check,
             commands::update_download,

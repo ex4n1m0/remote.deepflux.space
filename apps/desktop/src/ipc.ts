@@ -177,6 +177,13 @@ export const api = {
   roomsState: (): Promise<HumanRoomState> => invoke("rooms_state"),
   roomsSend: (text: string): Promise<void> => invoke("rooms_send", { text }),
   roomsRotate: (): Promise<void> => invoke("rooms_rotate"),
+  // A file shared in the chat (2026-12-22): written to this machine's
+  // Downloads and never opened. `data` is the line's own base64 text —
+  // already in the window as part of the line — going back as text, not a
+  // frame; Rust names the file itself and never writes over another.
+  // Resolves to the saved file's path, or rejects with the reason.
+  roomsFileSave: (name: string, data: string): Promise<string> =>
+    invoke("rooms_file_save", { name, data }),
 
   // The Commander (ADR-025): browse, and copy/move between machines of the
   // account over the sealed channel. `machine` absent means this computer.
