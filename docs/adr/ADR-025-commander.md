@@ -244,7 +244,8 @@ being looked at.
 
 **To the Recycle Bin, never gone for good** is the one promise that
 needed measuring, and the measurement (2026-12-21) overturned what was
-built:
+built — then the owner's ruling (2026-12-22: "if recycle is off,
+computer can delete anyway") changed its shape:
 
 * Windows' shell refuses the long form of a path (`\\?\…`) outright — so
   delete never worked. It is given the path as the pane shows it.
@@ -252,24 +253,28 @@ built:
   and reports success* on a drive whose Recycle Bin is turned off (as
   every drive of the machine this was measured on was, until the owner
   switched the Bin on the same day). The flags that were meant to force a
-  refusal do not. What holds the promise now is
-  the shell's own per-file callback: just before each file goes, it says
-  whether that one is on its way to the Bin, and one that is not is
-  refused there — the shell then leaves it, and everything after it,
-  where it is.
+  refusal do not. The shell's own per-file callback says, just before
+  each file goes, whether that one is on its way to the Bin: 0.17.0
+  refused one that was not there; since the ruling it is *counted* and
+  let by — the delete goes ahead for good, and is said so.
 * A file counts as recycled only when the shell had it *and* it is gone
-  from the disk; what stayed — or was never there — is named. A network
-  folder is refused before anything is asked.
+  from the disk; one the callback did not see recycled counts as
+  destroyed only if it is gone. What stayed — or was never there — is
+  named. A network folder is refused before anything is asked.
 
-On a drive whose Bin is turned off, then, the Commander deletes nothing
-and says so: "Windows was going to delete it for good instead of
-recycling it … Nothing was deleted." Where SOME of a selection would go
-for good and some would not, the whole call is refused the same way —
-and the outcome carries how many were kept, so the line can say why. A
-link in the selection goes to the Bin as the link it is (measured by
+Nothing is asked of Windows before the person has heard the truth: a
+plan call (`trashPlan`, same op on another computer's file service)
+classifies the selection first — how many would be recycled, how many
+destroyed for good, per drive, from the same `NukeOnDelete` value
+Windows' own Bin page writes (unknown says "recycle": the outcome's
+counting is what settles what really happened). The question is put in
+those words — "Move 2 items to the Recycle Bin?", "Delete 2 items for
+good?", or both halves for a mixed selection — and after it, the outcome
+line says what Windows did beyond the plan (a Bin that turned out full).
+A link in the selection goes to the Bin as the link it is (measured by
 hand, 2026-12-21, with the Bin on: the junction was recycled, the folder
-it pointed to untouched). Whether a computer may delete for good where
-its Bin is off is the owner's to decide (not built).
+it pointed to untouched; re-measured 2026-12-22 on the counting sink,
+Bin on: the Bin took the file).
 
 Two more rules a job keeps, found while it was built:
 
@@ -531,8 +536,9 @@ end; and a slow uplink tore every large file down at the liveness line.
 - *A listing of the drive roots* on a computer with an offline mapped
   drive can wait on that mapping for Windows' own timeout — one answering
   thread of the sixteen, for that once.
-- Not built, for the owner to decide: whether a computer may delete for
-  good where its Recycle Bin is turned off.
+- Decided and built (the owner, 2026-12-22: "if recycle is off, computer
+  can delete anyway"): a drive with its Bin off deletes for good, plan
+  asked and outcome counted — see above.
 
 ## Deployment — done, 2026-12-21 (the owner: "commit and deploy")
 
@@ -568,21 +574,103 @@ end; and a slow uplink tore every large file down at the liveness line.
   deliberately git-ignored — the deploy ships it from disk, the way
   0.16.6 went out.)
 
-The relay service (`services/deeparzak-relay/` in the tracker repo: one Node
-file, no packages) on the GCP machine `msp-relay` behind its Caddy as
-`relay.deepflux.space` — a DNS record at Vercel, one systemd unit, one
-Caddy site block (`flush_interval -1`, so frames are not held back); the
-three services already there are not touched. (Read from `vercel dns ls` on
-2026-12-21: the domain has a wildcard record to Vercel, so the name already
-answers today — with Vercel's addresses. It needs its own A record to the
-machine, the way `staging-tracker` already has one; the domain's CAA records
-allow Let's Encrypt, which Caddy needs for the certificate.) The account server's ticket
-route (`apps/tracker/app/api/v1/account/relay/ticket`, the library
-`lib/relay-connect-ticket.ts`) and, in its environment,
-`RELAY_TICKET_PRIVATE_KEY`, `RELAY_TICKET_KEY_ID` and `RELAY_URL` — and the
-same key's public half in the relay's environment and in the app's
-`TICKET_KEYS` (so the key is made before the release is built; until then
-the app's list is empty, which trusts nothing — never a key of zero bytes:
-against such a "key" a signature made of zeros passes the curve's ordinary
-check for about one ticket in four, so the app and the relay both refuse
-one by name). Then the release.
+## Verification addendum — 2026-12-22 (0.17.1)
+
+**Delete for good where the Bin is off** (the owner, 2026-12-22: "yes, if
+recycle is off, computer can delete anyway"). On the final tree: the
+Commander's Rust suites green — `local` 19 passed, 3 ignored (the plan's
+classification; the sink counting what would be destroyed instead of
+refusing it; the either-way by-hand test reworked to accept the Bin or its
+absence and to check the counts against the disk); the whole workspace
+gate (fmt + clippy + tests) green twice in a row — the app library 508
+passed, 0 failed, 39 ignored; the IPC surface 9; the window gate green at
+276 (four new: the question in true words for the recycle-only, for-good
+and mixed plans; the old question for a computer too old to answer the
+plan; the outcome line for a delete Windows took beyond the plan); the
+tracker's typecheck clean and 502 tests passed on the manifest-only
+change. Measured by hand again with the Bin on: the Bin took the file and
+the outcome said so. The plan's lookup was read where Windows keeps it:
+all four volumes of the measuring machine carry `NukeOnDelete=0` under
+the very key the plan reads, and the volume-name call answers for every
+drive letter — so the lookup is right on this build. The value `1` was not
+met here (the Bin setting is the owner's to switch): the destroy path
+rests on the 2026-12-21 finding (the shell destroys when the Bin is off)
+and the flag-level tests (0x202 counted, 0x282 not). A selection is the
+items of one folder, so of one drive; a plan that mixes both halves comes
+only of a link, and the after-count is held to what is gone.
+
+**A transfer removed right after its cancel** — found by the re-runs,
+which failed about every other time: a thread publishes Cancelled a few
+instructions before its `Tidy` clears the running flag, and a Remove
+asked in that window was refused ("Pause or cancel it first") for a job
+already showing Cancelled. A terminal state may be removed.
+
+**The update relaunch — what was measured, what was not, and what ships**
+(the owner, 2026-12-22: "after pressing the button to restart and update
+the app doesn't launch").
+
+- Measured on the machine that updated 0.16.6 → 0.17.0 at 01:09–01:10:
+  staged, scheduled, relaunched by the +100 s launch task — the process
+  it started was alive hours later, elevated, and it confirmed the update.
+  The scheduler path works there.
+- The tasks' mechanics, probed on build 26300 with throwaway tasks (since
+  removed): a registration trigger fires; quoting and `$` survive; `PT0S`
+  does not kill a long-lived process.
+- *An unattended permission prompt* — one way this could happen: an
+  updating instance that is not elevated registers the launch task at the
+  user's level; the relaunched app asks for elevation (ADR-011) and nobody
+  answers. A way around it was built for a night and dropped before the
+  release: coming back through the machine's own elevated logon task. That
+  task's access rule, read from the task itself, gives this user read only
+  — the full-access entry goes to the task's creator, Administrators — and
+  a plain process can neither start it nor grant itself that. It would
+  have left the app not relaunching at all.
+- *A window that comes up behind* — the other way: a window shown by a
+  process the scheduler started may not take the foreground. A probe
+  window, started by a task, did take it — at a moment when nobody had
+  touched the machine for minutes, which lifts that rule, and not at the
+  moment that matters, a relaunch 100 s after a click. Neither shown nor
+  dismissed.
+- *What ships:* the updater's behaviour is unchanged — the delays, the
+  tasks and the relaunch as in 0.17.0 — and its log gains three lines:
+  every launch (`start <version>: minimized=…, administrator=…`), a
+  scheduled install (`update A -> B: the install is scheduled
+  (administrator=…)`) and the answer to the permission prompt
+  (`administrator rights asked for: given` or `not given after N s`).
+  With the lines that were already there (`update A -> B confirmed`, the
+  `post-update race` note), the next machine where the app does not come
+  back says which it was: no `start` line, and the launch task never ran;
+  `administrator=false` and `not given after a long wait`, and a prompt
+  nobody answered held the launch; `administrator=true`, and the app did
+  come back — then it is a window's question; or a `start` only hours
+  later, by hand.
+- Not verified: the relaunch on the owner's other machine. No log from
+  there was readable from the machine that measured; which machine it
+  was, and what was on its screen, is the owner's to tell.
+
+## 0.17.1 — released 2026-12-22 (the owner: "deploy")
+
+- **App** `feat/deepclaw`: `43135c9` (the Commander: delete for good where
+  the Bin is off; a cancelled transfer can be removed at once), `3c128b4`
+  (the update log's three lines), **`2b5589c` "release 0.17.1"**, tag
+  **`v0.17.1`** — pushed.
+- **Tracker** `feat/account-password-rule` = **`a26e612`** (the manifest),
+  on `41aea96` — the landing's redesign, another session's commit of the
+  same morning. Not pushed: publishing that commit is the owner's word.
+- **Installer** `Deeparzak-0.17.1-x64-setup.exe` — **7,341,256 bytes,
+  sha256 `c17200e7587b43f754278db7096e6d7a99b2ce2d80b46d037668a0a666a35273`**
+  — at the counted route, beside the 0.17.0 and 0.16.6 installers, which
+  stay served. (A first build of the night — 7,340,477 bytes,
+  `d7bdcbe0…` — carried the relaunch path that was dropped, and was never
+  deployed.)
+- **Production `tracker-43sxym2ot`**, aliased to remote.deepflux.space,
+  over `tracker-qy7z4i7ml` (the landing's redesign, put out by the other
+  session that morning; it carried the download folders, so no installer
+  address went dark in between). Verified live from the manifest's own
+  addresses, spaced: the manifest says 0.17.1 with exactly that size and
+  hash; a whole download at its url matches both; the 0.17.0 installer is
+  still served; the landing is the same page as before the deploy, save
+  what it reads off the manifest and the deployment's own ids.
+- **What a machine does with it**: "Check for updates" offers 0.17.1; the
+  two presses are the person's. The relaunch after the install is as in
+  0.17.0 — where it fails, the update log now says where.
