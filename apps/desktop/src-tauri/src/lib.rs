@@ -262,6 +262,7 @@ pub fn run() {
             commander::host::commander_mkdir,
             commander::host::commander_rename,
             commander::host::commander_trash,
+            commander::host::commander_trash_plan,
             commander::host::commander_open,
             commander::host::commander_screenshot,
             commander::host::commander_copy,

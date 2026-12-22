@@ -271,6 +271,11 @@ impl Handler for FileService {
             "removeDir" => self.change("remove folder", || {
                 local::remove_dir_if_empty(arg_str(args, "path")?).map(|_| json!({}))
             }),
+            // What a Recycle Bin call WOULD do to these paths, so the
+            // other computer can ask its person in true words before
+            // anything is asked of Windows: how many would be recycled,
+            // how many deleted for good (their drive's Bin is off).
+            "trashPlan" => reply(local::trash_plan(&arg_str_list(args, "paths")?)?),
             "trash" => {
                 let paths = arg_str_list(args, "paths")?;
                 let outcome = match local::trash(&paths) {
@@ -283,7 +288,12 @@ impl Handler for FileService {
                 self.changed.fetch_add(1, Ordering::Relaxed);
                 self.said(
                     "recycle bin",
-                    &format!("{} moved, {} left", outcome.trashed, outcome.failed.len()),
+                    &format!(
+                        "{} recycled, {} deleted for good, {} left",
+                        outcome.trashed,
+                        outcome.destroyed,
+                        outcome.failed.len()
+                    ),
                 );
                 reply(outcome)
             }
@@ -1060,7 +1070,7 @@ mod tests {
             .rpc
             .call("trash", json!({ "paths": [format!("C:{SEP}")] }))
             .expect_err("a drive's root is refused");
-        assert!(why.contains("Recycle Bin"), "{why}");
+        assert!(why.contains("cannot be deleted"), "{why}");
         let mut lines = Vec::new();
         while let Ok(line) = served.said.try_recv() {
             lines.push(line);

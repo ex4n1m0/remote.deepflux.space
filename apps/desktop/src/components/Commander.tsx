@@ -26,7 +26,12 @@ import {
   readableError,
   shownName,
 } from "./commanderFormat";
-import type { CommanderConflict, CommanderJob, CommanderPeer } from "../types";
+import type {
+  CommanderConflict,
+  CommanderJob,
+  CommanderPeer,
+  CommanderTrashPlan,
+} from "../types";
 
 export interface CommanderProps {
   /** The right pane's machine — null on the local tab (both panes here). */
@@ -51,12 +56,56 @@ const TERMINAL: CommanderJob["state"][] = ["done", "failed", "cancelled"];
 /** States while the job is working or waiting to. */
 const ACTIVE: CommanderJob["state"][] = ["queued", "connecting", "scanning", "transferring", "verifying"];
 
-/** What is to go to the Recycle Bin, and the pane it was asked of. */
+/** What is to go to the Recycle Bin, and the pane it was asked of.
+ * `plan` says what Windows would really do (null while it is being
+ * asked, or when that computer's app is too old to say) — where a
+ * drive's Recycle Bin is turned off, its items are deleted for good,
+ * and the question says so before anything is asked of Windows. */
 interface TrashAsk {
   paths: string[];
   machine: string | null;
   side: Side;
+  plan: CommanderTrashPlan | null;
 }
+
+/** The delete question in true words (the owner, 2026-12-22: a computer
+ * deletes anyway where a drive's Recycle Bin is off — and says so). */
+const items = (n: number) => (n === 1 ? "1 item" : `${n} items`);
+
+export const trashTitle = (ask: TrashAsk): string => {
+  const destroy = ask.plan?.destroy ?? 0;
+  const recycle = ask.plan?.recycle ?? ask.paths.length - destroy;
+  if (destroy === 0) {
+    return `Move ${items(ask.paths.length)} to the Recycle Bin?`;
+  }
+  if (recycle === 0) {
+    return `Delete ${items(destroy)} for good?`;
+  }
+  return `Move ${items(recycle)} to the Recycle Bin and delete ${items(destroy)} for good?`;
+};
+
+export const trashBody = (ask: TrashAsk): string => {
+  if ((ask.plan?.destroy ?? 0) > 0) {
+    const which =
+      ask.plan!.recycle > 0 ? ` for ${items(ask.plan!.destroy)} of them` : "";
+    return (
+      `${ask.machine === null ? "This" : "That"} computer's drive has its Recycle ` +
+      `Bin turned off${which}, so they are deleted for good — nothing brings them back.`
+    );
+  }
+  return ask.machine === null
+    ? "They stay recoverable there."
+    : "They go to that computer's Recycle Bin, and stay recoverable there.";
+};
+
+export const trashVerb = (ask: TrashAsk): string => {
+  const destroy = ask.plan?.destroy ?? 0;
+  const recycle = ask.plan?.recycle ?? ask.paths.length - destroy;
+  if (destroy === 0) {
+    return "Move to the Recycle Bin";
+  }
+  return recycle === 0 ? "Delete for good" : "Move and delete";
+};
 
 export function Commander({ machine, label, localLabel, nameOf, jobs, peers }: CommanderProps) {
   const [active, setActive] = useState<Side>("left");
@@ -118,7 +167,15 @@ export function Commander({ machine, label, localLabel, nameOf, jobs, peers }: C
     const src = pane(active);
     const paths = src?.selectedPaths() ?? [];
     if (paths.length === 0) return;
-    setTrashAsk({ paths, machine: src?.machine ?? null, side: active });
+    const machine = src?.machine ?? null;
+    run(() =>
+      api
+        .commanderTrashPlan(paths, machine ?? undefined)
+        // A computer whose app is too old to say gets the old question;
+        // its app refuses a delete Windows would not recycle.
+        .catch(() => null)
+        .then((plan) => setTrashAsk({ paths, machine, side: active, plan })),
+    );
   };
 
   const doTrash = (ask: TrashAsk) => {
@@ -126,24 +183,27 @@ export function Commander({ machine, label, localLabel, nameOf, jobs, peers }: C
     const side = ask.side;
     run(() =>
       api.commanderTrash(ask.paths, ask.machine ?? undefined).then((answer) => {
+        const notes: string[] = [];
         if (answer.failed.length > 0) {
-          setActionError(
-            shownName(
-              "Not moved to the Recycle Bin: " +
-                answer.failed.slice(0, 3).join(", ") +
-                (answer.failed.length > 3 ? "…" : "") +
-                (answer.refused
-                  ? " — Windows was going to delete " +
-                    (answer.refused === 1 ? "it" : "them") +
-                    " for good instead of recycling " +
-                    (answer.refused === 1 ? "it" : "them") +
-                    " (that drive's Recycle Bin is turned off, or has no room), so " +
-                    (answer.refused === 1 ? "it stayed" : "they stayed") +
-                    " where " +
-                    (answer.refused === 1 ? "it is" : "they are")
-                  : ""),
-            ),
+          notes.push(
+            "Not deleted: " +
+              answer.failed.slice(0, 3).join(", ") +
+              (answer.failed.length > 3 ? "…" : ""),
           );
+        }
+        // The question already said "deleted for good" where the plan
+        // did — this line is only for what Windows did beyond it (its
+        // Bin turned off or full when it was asked to recycle).
+        const beyond = answer.destroyed - (ask.plan?.destroy ?? 0);
+        if (beyond > 0) {
+          notes.push(
+            beyond === 1
+              ? "Windows deleted 1 item for good instead of recycling it (that drive's Recycle Bin is turned off, or had no room)"
+              : `Windows deleted ${beyond} items for good instead of recycling them (that drive's Recycle Bin is turned off, or had no room)`,
+          );
+        }
+        if (notes.length > 0) {
+          setActionError(shownName(notes.join(" — ")));
         }
         pane(side)?.refresh();
       }),
@@ -396,7 +456,9 @@ export function Commander({ machine, label, localLabel, nameOf, jobs, peers }: C
             className="modal commander-modal"
             role="dialog"
             aria-modal="true"
-            aria-label="Move to the Recycle Bin"
+            aria-label={
+              (trashAsk.plan?.destroy ?? 0) > 0 ? "Delete items" : "Move to the Recycle Bin"
+            }
             onKeyDown={(event) => {
               if (event.key === "Escape") {
                 event.preventDefault();
@@ -408,7 +470,7 @@ export function Commander({ machine, label, localLabel, nameOf, jobs, peers }: C
             }}
           >
             <header className="modal-head">
-              <h2>Move {trashAsk.paths.length} items to the Recycle Bin?</h2>
+              <h2>{trashTitle(trashAsk)}</h2>
               <button
                 type="button"
                 className="ghost small"
@@ -420,14 +482,10 @@ export function Commander({ machine, label, localLabel, nameOf, jobs, peers }: C
               </button>
             </header>
             <div className="commander-modal-body">
-              <p className="muted">
-                {trashAsk.machine === null
-                  ? "They stay recoverable there."
-                  : "They go to that computer's Recycle Bin, and stay recoverable there."}
-              </p>
+              <p className="muted">{trashBody(trashAsk)}</p>
               <div className="row">
                 <button type="button" className="primary" onClick={() => doTrash(trashAsk)}>
-                  Move to the Recycle Bin
+                  {trashVerb(trashAsk)}
                 </button>
                 <button type="button" className="ghost" onClick={() => setTrashAsk(null)}>
                   Cancel

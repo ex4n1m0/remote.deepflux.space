@@ -44,6 +44,7 @@ const LIVE_VERBS = [
   "commanderRoots",
   "commanderScreenshot",
   "commanderTrash",
+  "commanderTrashPlan",
   "getIdentity",
   "getSettings",
   "quitApp",

@@ -11,6 +11,7 @@ import type {
   CommanderPeer,
   CommanderRoot,
   CommanderTrashResult,
+  CommanderTrashPlan,
   HumanRoomState,
   Identity,
   Settings,
@@ -186,6 +187,10 @@ export const api = {
     invoke("commander_rename", { path, newName, machine }),
   commanderTrash: (paths: string[], machine?: string): Promise<CommanderTrashResult> =>
     invoke("commander_trash", { paths, machine }),
+  /** What a Recycle Bin call WOULD do — asked before the question is put,
+   * so it can say "deleted for good" where the drive's Bin is off. */
+  commanderTrashPlan: (paths: string[], machine?: string): Promise<CommanderTrashPlan> =>
+    invoke("commander_trash_plan", { paths, machine }),
   commanderOpen: (path: string): Promise<void> => invoke("commander_open", { path }),
   /** The screenshot button: a picture of that computer (null = this one),
    * opened with the default image viewer when it arrives. */

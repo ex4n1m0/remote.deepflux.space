@@ -696,7 +696,14 @@ impl Engine {
                 Ok(())
             }
             JobAction::Cancel => Err("It is finished".to_owned()),
-            JobAction::Remove if !running => {
+            // A terminal state may be removed even if its thread is a few
+            // instructions from done: the thread publishes the terminal
+            // state BEFORE its Tidy clears `running` (the flake of
+            // 2026-12-22: a Remove in that window was refused with "Pause
+            // or cancel it first" for a job already showing Cancelled).
+            // Safe: the thread holds its own Arc to the slot, and its own
+            // cleanup has already run by the time the state is terminal.
+            JobAction::Remove if !running || !state.is_running() => {
                 // The id is a file's name here, as everywhere.
                 if !safe_id(job_id) {
                     return Err("There is no such transfer".to_owned());

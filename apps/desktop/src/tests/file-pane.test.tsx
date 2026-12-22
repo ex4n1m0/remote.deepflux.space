@@ -90,7 +90,8 @@ beforeEach(() => {
     commander_move: () => "job-new",
     commander_mkdir: (args) => String(args.path),
     commander_rename: (args) => String(args.path),
-    commander_trash: () => ({ trashed: 2, failed: [] }),
+    commander_trash: () => ({ trashed: 2, destroyed: 0, failed: [] }),
+    commander_trash_plan: () => ({ recycle: 2, destroy: 0 }),
     commander_resolve: () => undefined,
     commander_job_action: () => undefined,
   };
@@ -553,7 +554,7 @@ describe("the function keys", () => {
     // Ctrl+click adds the folder: two items, in list order.
     fireEvent.click(rowNamed(boxes[0], "Documents"), { ctrlKey: true });
     fireEvent.keyDown(boxes[0], { key: "F8" });
-    const dialog = screen.getByRole("dialog", { name: "Move to the Recycle Bin" });
+    const dialog = await screen.findByRole("dialog", { name: "Move to the Recycle Bin" });
     expect(within(dialog).getByRole("heading", { name: "Move 2 items to the Recycle Bin?" })).toBeTruthy();
     fireEvent.click(within(dialog).getByRole("button", { name: "Move to the Recycle Bin" }));
     await waitFor(() => expect(calls.some((c) => c.cmd === "commander_trash")).toBe(true));
@@ -563,6 +564,65 @@ describe("the function keys", () => {
     // The pane listed again afterwards.
     await waitFor(() =>
       expect(calls.filter((c) => c.cmd === "commander_list" && c.args.path === "C:\\").length).toBeGreaterThanOrEqual(3),
+    );
+  });
+
+  it("where the plan says the Bin is off, the question says deleted for good (owner, 2026-12-22)", async () => {
+    answers.commander_trash_plan = () => ({ recycle: 0, destroy: 2 });
+    mountLocal();
+    const boxes = await lists();
+    fireEvent.click(rowNamed(boxes[0], "alpha.txt"));
+    fireEvent.click(rowNamed(boxes[0], "Documents"), { ctrlKey: true });
+    fireEvent.keyDown(boxes[0], { key: "F8" });
+    const dialog = await screen.findByRole("dialog", { name: "Delete items" });
+    expect(within(dialog).getByRole("heading", { name: "Delete 2 items for good?" })).toBeTruthy();
+    expect(within(dialog).getByText(/deleted for good — nothing brings them back/)).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete for good" }));
+    await waitFor(() => expect(calls.some((c) => c.cmd === "commander_trash")).toBe(true));
+  });
+
+  it("a mixed plan says both halves, and one item is said as one item", async () => {
+    answers.commander_trash_plan = () => ({ recycle: 1, destroy: 1 });
+    mountLocal();
+    const boxes = await lists();
+    fireEvent.click(rowNamed(boxes[0], "alpha.txt"));
+    fireEvent.click(rowNamed(boxes[0], "Documents"), { ctrlKey: true });
+    fireEvent.keyDown(boxes[0], { key: "F8" });
+    const dialog = await screen.findByRole("dialog", { name: "Delete items" });
+    expect(
+      within(dialog).getByRole("heading", { name: "Move 1 item to the Recycle Bin and delete 1 item for good?" }),
+    ).toBeTruthy();
+    expect(within(dialog).getByText(/for 1 item of them/)).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Move and delete" }));
+    await waitFor(() => expect(calls.some((c) => c.cmd === "commander_trash")).toBe(true));
+  });
+
+  it("a computer whose app cannot answer the plan gets the old question", async () => {
+    answers.commander_trash_plan = () => {
+      throw new Error("unknown op");
+    };
+    mountLocal();
+    const boxes = await lists();
+    fireEvent.click(rowNamed(boxes[0], "alpha.txt"));
+    fireEvent.keyDown(boxes[0], { key: "F8" });
+    const dialog = await screen.findByRole("dialog", { name: "Move to the Recycle Bin" });
+    expect(within(dialog).getByRole("heading", { name: "Move 1 item to the Recycle Bin?" })).toBeTruthy();
+  });
+
+  it("a delete Windows took beyond the plan is said after it", async () => {
+    answers.commander_trash_plan = () => ({ recycle: 2, destroy: 0 });
+    answers.commander_trash = () => ({ trashed: 1, destroyed: 1, failed: [] });
+    mountLocal();
+    const boxes = await lists();
+    fireEvent.click(rowNamed(boxes[0], "alpha.txt"));
+    fireEvent.click(rowNamed(boxes[0], "Documents"), { ctrlKey: true });
+    fireEvent.keyDown(boxes[0], { key: "F8" });
+    const dialog = await screen.findByRole("dialog", { name: "Move to the Recycle Bin" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Move to the Recycle Bin" }));
+    await waitFor(() =>
+      expect(
+        screen.getByText(/Windows deleted 1 item for good instead of recycling it/),
+      ).toBeTruthy(),
     );
   });
 

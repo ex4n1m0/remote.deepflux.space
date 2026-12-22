@@ -372,7 +372,7 @@ fn commander_results_carry_metadata_only() {
     use remote_desktop_app_lib::commander::engine::{Conflict, Job, JobKind, JobState};
     use remote_desktop_app_lib::commander::host::{CopyRequest, PeerView};
     use remote_desktop_app_lib::commander::{
-        Entry, Kind, Listing, Resolution, Root, Stat, TrashOutcome,
+        Entry, Kind, Listing, Resolution, Root, Stat, TrashOutcome, TrashPlan,
     };
     let entry = |name: &str| Entry {
         name: name.to_owned(),
@@ -460,8 +460,16 @@ fn commander_results_carry_metadata_only() {
             "TrashOutcome",
             serde_json::to_value(TrashOutcome {
                 trashed: 2,
-                refused: 1,
+                destroyed: 1,
                 failed: vec!["C:\\locked.txt".to_owned()],
+            })
+            .unwrap(),
+        ),
+        (
+            "TrashPlan",
+            serde_json::to_value(TrashPlan {
+                recycle: 1,
+                destroy: 1,
             })
             .unwrap(),
         ),

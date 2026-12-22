@@ -12,7 +12,7 @@
 //! This file is written without a single backslash: the separator is
 //! [`SEP`], a value.
 
-use super::{Entry, Kind, Listing, Root, Stat, TrashOutcome};
+use super::{Entry, Kind, Listing, Root, Stat, TrashOutcome, TrashPlan};
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::io;
@@ -22,15 +22,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
-use windows::Win32::Foundation::E_ABORT;
 use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    GetVolumeNameForVolumeMountPointW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    MoveFileExW,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
     CoInitializeEx, CoUninitialize,
 };
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOTE, DRIVE_REMOVABLE};
 use windows::Win32::UI::Shell::{
     FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_EARLYFAILURE,
@@ -541,17 +542,20 @@ pub(crate) fn set_modified(file: &fs::File, modified_ms: u64) -> Result<(), Stri
         .map_err(|e| io_word("The copy's date could not be kept", &e))
 }
 
-/// To the Recycle Bin, never gone for good. A drive's root and the
-/// signed-in person's own folder are refused outright, and so is a network
-/// folder, which has no Recycle Bin to go to. Anything the Bin cannot take
-/// stays where it is: the shell is allowed to recycle and nothing else
-/// (see [`OnlyToRecycleBin`]).
+/// To the Recycle Bin where the drive has one; for good where it does not
+/// (the owner, 2026-12-22: "if recycle is off, computer can delete
+/// anyway") — said plainly before the question and again in the outcome.
+/// A drive's root and the signed-in person's own folder are refused
+/// outright, and so is a network folder, which has no Recycle Bin to go
+/// to. What happens to each file is watched per file (see
+/// [`WatchingEachDelete`]) and the outcome says how many were recycled
+/// and how many were destroyed.
 pub fn trash(sent: &[String]) -> Result<TrashOutcome, String> {
     let mut paths = Vec::with_capacity(sent.len());
     for one in sent {
         let path = normalize(one)?;
         if is_protected(&path) {
-            return Err(format!("{path} cannot be put in the Recycle Bin"));
+            return Err(format!("{path} cannot be deleted"));
         }
         if is_network(&path) {
             return Err(
@@ -573,6 +577,75 @@ pub fn trash(sent: &[String]) -> Result<TrashOutcome, String> {
     });
     rx.recv()
         .map_err(|_| "The Recycle Bin did not answer".to_owned())?
+}
+
+/// What a Recycle Bin call would do to these paths: how many would be
+/// recycled, how many destroyed for good — their drive's Recycle Bin is
+/// turned off. The window asks its question in these words before
+/// anything is asked of Windows. The same refusals as the delete itself
+/// (a drive's root, the person's own folder, a network folder).
+pub fn trash_plan(sent: &[String]) -> Result<TrashPlan, String> {
+    let mut plan = TrashPlan::default();
+    for one in sent {
+        let path = normalize(one)?;
+        if is_protected(&path) {
+            return Err(format!("{path} cannot be deleted"));
+        }
+        if is_network(&path) {
+            return Err(
+                "A network folder has no Recycle Bin, so nothing there is deleted".to_owned(),
+            );
+        }
+        if bin_turned_off(&path) {
+            plan.destroy += 1;
+        } else {
+            plan.recycle += 1;
+        }
+    }
+    Ok(plan)
+}
+
+/// Whether the drive of this path has its Recycle Bin turned off
+/// (`NukeOnDelete` in the per-volume BitBucket key — the same setting
+/// Windows' own Bin page writes). Unknown says on: the delete is asked to
+/// recycle, and what actually happens is watched per file and said in the
+/// outcome.
+fn bin_turned_off(display: &str) -> bool {
+    let root: String = display.chars().take(3).collect();
+    let root_wide = wide(&root);
+    let mut volume = [0u16; 50];
+    // SAFETY: `root_wide` is a NUL-terminated root path that outlives the
+    // call; `volume` is the declared 50-character buffer the call wants.
+    let named =
+        unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(root_wide.as_ptr()), &mut volume) };
+    if named.is_err() {
+        return false;
+    }
+    let volume = String::from_utf16_lossy(&volume);
+    let Some(guid) = volume
+        .trim_end_matches(['\\', '\0'])
+        .strip_prefix(r"\\?\Volume")
+    else {
+        return false;
+    };
+    let subkey = format!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\{guid}"
+    );
+    let (mut value, mut size) = (0u32, 4u32);
+    // SAFETY: two NUL-terminated names that outlive the call, and a
+    // DWORD-sized buffer of exactly the size said.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(wide(&subkey).as_ptr()),
+            PCWSTR(wide("NukeOnDelete").as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as _),
+            Some(&mut size),
+        )
+    };
+    read.is_ok() && value == 1
 }
 
 /// Whether two paths of this computer lead to one and the same file or
@@ -661,19 +734,20 @@ fn trash_on_shell_thread(paths: &[String]) -> Result<TrashOutcome, String> {
 /// What the Windows shell is asked before it deletes each file. It says,
 /// for that one, whether it is on its way to the Recycle Bin; one that is
 /// not — the Bin is turned off for the drive, has no room for it, the
-/// drive has none — is refused here, and the shell leaves it, and
-/// everything after it, where it is. This is the only thing that holds
-/// "never gone for good": asked merely to recycle, the same shell call
-/// destroys the file and reports success (measured on a drive whose Bin is
-/// turned off, 2026-12-21).
+/// drive has none — is counted here as going for good, and allowed: the
+/// owner ruled (2026-12-22) that a computer may delete anyway where its
+/// Bin is off. The outcome names how many were destroyed, and the
+/// question before it said so. (Asked merely to recycle, the shell
+/// destroys such a file and reports success — measured on a drive whose
+/// Bin is turned off, 2026-12-21.)
 #[implement(IFileOperationProgressSink)]
-struct OnlyToRecycleBin {
-    /// How many files this refused.
-    refused: Arc<AtomicUsize>,
+struct WatchingEachDelete {
+    /// How many files the shell said are NOT on their way to the Bin.
+    destroyed: Arc<AtomicUsize>,
 }
 
 #[allow(clippy::too_many_arguments)]
-impl IFileOperationProgressSink_Impl for OnlyToRecycleBin_Impl {
+impl IFileOperationProgressSink_Impl for WatchingEachDelete_Impl {
     fn StartOperations(&self) -> windows_core::Result<()> {
         Ok(())
     }
@@ -744,11 +818,10 @@ impl IFileOperationProgressSink_Impl for OnlyToRecycleBin_Impl {
         _psiitem: windows_core::Ref<'_, IShellItem>,
     ) -> windows_core::Result<()> {
         let recycles = dwflags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0;
-        if recycles {
-            return Ok(());
+        if !recycles {
+            self.destroyed.fetch_add(1, Ordering::Relaxed);
         }
-        self.refused.fetch_add(1, Ordering::Relaxed);
-        Err(windows_core::Error::from(E_ABORT))
+        Ok(())
     }
     fn PostDeleteItem(
         &self,
@@ -794,15 +867,16 @@ impl IFileOperationProgressSink_Impl for OnlyToRecycleBin_Impl {
 }
 
 fn trash_with_shell(paths: &[String]) -> Result<TrashOutcome, String> {
-    let refused = Arc::new(AtomicUsize::new(0));
+    let destroyed_will = Arc::new(AtomicUsize::new(0));
     // SAFETY: the FileOperation class is in-process; the calls below pass
     // a flag word, a number and shell items, and the flags say no window
     // is shown.
     unsafe {
         let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| os_word("The Windows file operation did not start", &e))?;
-        // Recycle where the Bin can take the file — and, through the
-        // guard below, nothing else anywhere.
+        // Recycle where the Bin can take the file; where it cannot, the
+        // owner has ruled that the delete goes ahead — watched per file,
+        // and said in the outcome.
         op.SetOperationFlags(
             FOF_ALLOWUNDO
                 | FOF_NOCONFIRMATION
@@ -812,8 +886,8 @@ fn trash_with_shell(paths: &[String]) -> Result<TrashOutcome, String> {
                 | FOFX_EARLYFAILURE,
         )
         .map_err(|e| os_word("The Windows file operation did not start", &e))?;
-        let sink: IFileOperationProgressSink = OnlyToRecycleBin {
-            refused: Arc::clone(&refused),
+        let sink: IFileOperationProgressSink = WatchingEachDelete {
+            destroyed: Arc::clone(&destroyed_will),
         }
         .into();
         let guard = op
@@ -838,28 +912,21 @@ fn trash_with_shell(paths: &[String]) -> Result<TrashOutcome, String> {
         let _ = op.GetAnyOperationsAborted();
         let _ = op.Unadvise(guard);
         // What the operation did is found by looking at the disk, never by
-        // what the shell accepted: a file counts as recycled only when the
-        // shell had it and it is gone (the guard sees to it that nothing
-        // goes any other way), and everything still there — or never
-        // there — is named.
-        outcome.trashed = queued.iter().filter(|path| !there(path)).count();
-        outcome.refused = refused.load(Ordering::Relaxed);
+        // what the shell accepted: a file counts as dealt with only when
+        // the shell had it and it is gone. Of those, the shell's own
+        // per-file word says how many it destroyed rather than recycled;
+        // everything still there — or never there — is named.
+        let gone = queued.iter().filter(|path| !there(path)).count();
+        outcome.destroyed = destroyed_will.load(Ordering::Relaxed).min(gone);
+        outcome.trashed = gone - outcome.destroyed;
         outcome.failed = paths
             .iter()
             .filter(|path| !queued.contains(path) || there(path))
             .cloned()
             .collect();
-        if outcome.trashed == 0 && refused.load(Ordering::Relaxed) > 0 {
-            return Err(
-                "Windows was going to delete it for good instead of recycling it — that drive's Recycle Bin is turned off, or has no room. Nothing was deleted"
-                    .to_owned(),
-            );
-        }
         // (Nothing queued is no failure of the shell's: it was not asked.)
-        if went_wrong && !queued.is_empty() && outcome.trashed == 0 {
-            return Err(
-                "Windows did not move it to the Recycle Bin. Nothing was deleted".to_owned(),
-            );
+        if went_wrong && !queued.is_empty() && gone == 0 {
+            return Err("Windows did not delete it. Nothing was deleted".to_owned());
         }
         Ok(outcome)
     }
@@ -1179,7 +1246,7 @@ mod tests {
         assert!(
             trash(&[format!("C:{SEP}")])
                 .unwrap_err()
-                .contains("cannot be put")
+                .contains("cannot be deleted")
         );
         let home = std::env::var("USERPROFILE").expect("USERPROFILE");
         assert!(trash(&[home]).is_err());
@@ -1201,25 +1268,45 @@ mod tests {
         assert_eq!(stat(&file).expect("stat"), None);
     }
 
-    /// The guard's decision, the way the shell asks it: a file it says is
-    /// on its way to the Bin goes; one it does not say so about is refused
-    /// and counted. (The real shell asking is the test run by hand below.)
+    /// The sink no longer refuses a file the shell would destroy (the
+    /// owner, 2026-12-22: delete anyway where the Bin is off) — it counts
+    /// it, so the outcome can say how many went for good. The flag word
+    /// is the shell's own per-file answer. (The real shell asking is the
+    /// test run by hand below.)
     #[test]
-    fn the_bin_guard_refuses_what_the_shell_would_destroy() {
+    fn the_sink_counts_what_would_be_destroyed_and_stays_out_of_the_way() {
         use windows::Win32::UI::Shell::IFileOperationProgressSink as Asked;
-        let refused = Arc::new(AtomicUsize::new(0));
-        let sink: Asked = OnlyToRecycleBin {
-            refused: Arc::clone(&refused),
+        let destroyed = Arc::new(AtomicUsize::new(0));
+        let sink: Asked = WatchingEachDelete {
+            destroyed: Arc::clone(&destroyed),
         }
         .into();
         // SAFETY: a plain callback on this thread; the item is not looked at.
+        // 0x202: no TSF_DELETE_RECYCLE_IF_POSSIBLE — for good.
         let answer = unsafe { sink.PreDeleteItem(0x202, None::<&IShellItem>) };
-        assert_eq!(answer.as_ref().map_err(|err| err.code()), Err(E_ABORT));
-        assert_eq!(refused.load(Ordering::Relaxed), 1);
-        // SAFETY: as above.
+        assert!(answer.is_ok(), "nothing is refused any more");
+        assert_eq!(destroyed.load(Ordering::Relaxed), 1);
+        // SAFETY: as above. 0x282: on its way to the Bin.
         let answer = unsafe { sink.PreDeleteItem(0x282, None::<&IShellItem>) };
         assert!(answer.is_ok());
-        assert_eq!(refused.load(Ordering::Relaxed), 1);
+        assert_eq!(destroyed.load(Ordering::Relaxed), 1, "not counted twice");
+    }
+
+    /// The plan reads the drive's own Bin setting: with the Bin on (this
+    /// machine, the owner switched it on), everything is said to recycle.
+    /// The refusals of the delete itself are the plan's too.
+    #[test]
+    fn the_plan_says_what_the_delete_would_do() {
+        let dir = scratch("plan");
+        dir.write("a.txt", b"x");
+        dir.write("b.txt", b"y");
+        let plan = trash_plan(&[dir.path("a.txt"), dir.path("b.txt")]).expect("the plan");
+        assert_eq!(plan.recycle, 2, "{plan:?}");
+        assert_eq!(plan.destroy, 0, "{plan:?}");
+        let why = trash_plan(&[format!("C:{SEP}")]).unwrap_err();
+        assert!(why.contains("cannot be deleted"), "{why}");
+        let why = trash_plan(&[format!("{SEP}{SEP}box{SEP}share{SEP}n")]).unwrap_err();
+        assert!(why.contains("no Recycle Bin"), "{why}");
     }
 
     #[test]
@@ -1290,33 +1377,29 @@ mod tests {
         );
     }
 
-    /// Runs by hand only (`cargo test -- --ignored`), because where the Bin
-    /// is on it puts ONE small file into this user's Recycle Bin, where it
-    /// stays until the Bin is emptied. Either way is right, and the run
-    /// says which one this machine did: the Bin took the file, or — its Bin
-    /// turned off for the drive — the Commander refused and left it there.
-    /// Gone without the Bin having taken it is the one wrong answer.
+    /// Runs by hand only (`cargo test -- --ignored`): where this drive's
+    /// Bin is on it puts ONE small file into it, where it stays until the
+    /// Bin is emptied; where the Bin is off the file is deleted for good
+    /// (the owner, 2026-12-22). The run says which one this machine did,
+    /// and the outcome must match the truth either way.
     #[test]
-    #[ignore = "puts a small test file into the user's Recycle Bin where one is on"]
-    fn trash_goes_to_the_bin_or_nowhere() {
+    #[ignore = "puts one small test file into the user's Recycle Bin, or deletes it for good where its Bin is off"]
+    fn trash_is_recycled_or_deleted_for_good_and_says_which() {
         let dir = scratch("recycle");
         let file = dir.path("deeparzak-commander-test.txt");
         write(&file, b"recycled by the Deeparzak Commander test");
-        match trash(std::slice::from_ref(&file)) {
-            Ok(outcome) => {
-                assert_eq!(outcome.trashed, 1, "{outcome:?}");
-                assert!(outcome.failed.is_empty(), "{outcome:?}");
-                assert_eq!(stat(&file).expect("stat"), None, "still there, yet counted");
-                eprintln!("BY HAND: the Recycle Bin took the file");
-            }
-            Err(why) => {
-                assert!(
-                    why.contains("Nothing was deleted"),
-                    "a refusal that does not say nothing was deleted: {why}"
-                );
-                assert_ne!(stat(&file).expect("stat"), None, "gone, and not by the Bin");
-                eprintln!("BY HAND: refused and left alone — {why}");
-            }
+        let outcome = trash(std::slice::from_ref(&file)).expect("the delete");
+        assert!(outcome.failed.is_empty(), "{outcome:?}");
+        assert_eq!(stat(&file).expect("stat"), None, "still there, yet counted");
+        if outcome.destroyed == 0 {
+            assert_eq!(outcome.trashed, 1, "{outcome:?}");
+            eprintln!("BY HAND: the Recycle Bin took the file");
+        } else {
+            // The owner, 2026-12-22: where the drive's Bin is off, the
+            // delete goes ahead — for good, and said so.
+            assert_eq!(outcome.destroyed, 1, "{outcome:?}");
+            assert_eq!(outcome.trashed, 0, "{outcome:?}");
+            eprintln!("BY HAND: deleted for good (this drive's Bin is off), and said so");
         }
     }
 

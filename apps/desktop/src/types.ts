@@ -93,13 +93,22 @@ export interface CommanderConflict {
   dstModifiedMs: number;
 }
 
-/** What `commander_trash` answers: how many went, how many Windows was
- * going to destroy for good instead of recycling (so the Commander kept
- * them where they are), and the names that did not go. */
+/** What `commander_trash` answers: how many were recycled, how many
+ * Windows deleted for good (their drive's Recycle Bin is turned off — the
+ * owner, 2026-12-22: delete anyway, and say so), and the names that did
+ * not go. */
 export interface CommanderTrashResult {
   trashed: number;
-  refused: number;
+  destroyed: number;
   failed: string[];
+}
+
+/** What `commander_trash_plan` answers before anything is asked of
+ * Windows: how many would be recycled, how many deleted for good — so
+ * the question can say it in true words. */
+export interface CommanderTrashPlan {
+  recycle: number;
+  destroy: number;
 }
 
 /** One queued copy or move — Rust owns it; the window only shows it. */

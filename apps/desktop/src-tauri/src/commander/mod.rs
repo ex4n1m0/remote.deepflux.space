@@ -98,13 +98,24 @@ pub struct Stat {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrashOutcome {
-    /// How many went.
+    /// How many were recycled.
     pub trashed: usize,
-    /// How many Windows was going to destroy for good instead of
-    /// recycling — the drive's Bin is off, or has no room — so the guard
-    /// kept them where they are.
-    pub refused: usize,
+    /// How many Windows destroyed for good — their drive's Recycle Bin is
+    /// turned off, or had no room for them. The owner ruled (2026-12-22)
+    /// that a computer may delete anyway where its Bin is off; the
+    /// question said so before, and this says it after.
+    pub destroyed: usize,
     pub failed: Vec<String>,
+}
+
+/// What a Recycle Bin call WOULD do, asked before anything is: how many
+/// would be recycled, how many destroyed for good (their drive's Bin is
+/// turned off).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashPlan {
+    pub recycle: usize,
+    pub destroy: usize,
 }
 
 /// What to do with a name that already exists at the destination. Nothing

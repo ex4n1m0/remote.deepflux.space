@@ -9,7 +9,7 @@
 use super::engine::{self, CopyArgs, Endpoint, Engine, Job, JobAction, LocalEndpoint};
 use super::relay::{Link, LinkOptions, RelayedEndpoint};
 use super::service::FileService;
-use super::{Listing, Resolution, Root, TrashOutcome, local, now_ms};
+use super::{Listing, Resolution, Root, TrashOutcome, TrashPlan, local, now_ms};
 use crate::agent::audit::{AuditEntry, AuditLog};
 use crate::commands::AppServices;
 use serde::{Deserialize, Serialize};
@@ -464,6 +464,23 @@ pub async fn commander_trash(
     blocking(move || match machine.as_deref() {
         None => local::trash(&paths),
         Some(key) => call(&app, key, "trash", json!({ "paths": paths })).and_then(from),
+    })
+    .await
+}
+
+/// What a Recycle Bin call WOULD do: how many would be recycled, how many
+/// deleted for good (their drive's Recycle Bin is turned off) — asked
+/// before anything is, so the question can say it in true words (the
+/// owner, 2026-12-22: delete anyway where the Bin is off — said so).
+#[tauri::command]
+pub async fn commander_trash_plan(
+    paths: Vec<String>,
+    machine: Option<String>,
+    app: AppHandle,
+) -> Result<TrashPlan, String> {
+    blocking(move || match machine.as_deref() {
+        None => local::trash_plan(&paths),
+        Some(key) => call(&app, key, "trashPlan", json!({ "paths": paths })).and_then(from),
     })
     .await
 }
