@@ -1,8 +1,8 @@
 # ADR-028 — Small files, pictures and emoji in the Only Humans Chat
 
-Status: **built and reviewed (2026-12-22); release 0.18.0 was in flight when
-this was committed — the record at the end says how it ended.** Follows
-ADR-013 D4 (the humans-only wall) and ADR-020 (the app's release practice).
+Status: **built, reviewed and released as 0.18.0 (2026-12-22) — the record
+is the last section.** Follows ADR-013 D4 (the humans-only wall) and
+ADR-020 (the app's release practice).
 
 ## The owner's words (2026-12-22)
 
@@ -171,4 +171,45 @@ unknown is not older.
 
 ## Release record — 0.18.0
 
-(To be written when the release is live.)
+Released 2026-12-22 evening on the owner's word ("1 - do it 2 - do it 3 -
+24k is fine 4 - ok i will do this later"). App `feat/deepclaw`: `db27eee`
+(ADR-027), `8cfabd8` (the feature), **`0fb163c` "release 0.18.0" = tag
+`v0.18.0`**. Tracker `feat/account-password-rule`: **`66e9953`** (the
+manifest). Installer `Deeparzak-0.18.0-x64-setup.exe`, **7,376,973 bytes,
+sha256 `285e5480b577ab17b24a4b725ffb863335d82f81a1762f69abb3f143ca613899`**
+(the built exe's file version says 0.18.0). Production
+**`tracker-qa3zlatnb`**; the deploy's build log skips 0016 and 0017 as
+already applied.
+
+Verified live, spaced: `/latest.json` byte-identical to the committed
+manifest (2,120 bytes); a whole download at the manifest's own url =
+7,376,973 bytes, sha256 `285e5480…`, byte-identical to the built file;
+`verify-site.sh` 36/36 (six installers served); the update-order route
+401 `unsigned_request`; the landing identical but for four sentences —
+the version in three places, and the installer's name, size and hash in
+the spec table; one real agent turn with the 69 tools on the release
+build through the account server (answered in 2.7 s).
+
+Gates on the tagged tree: window typecheck, ESLint, 368 tests; Rust fmt,
+clippy `-D warnings`, `cargo test --release --workspace` **648 passed /
+0 failed** (19 binaries). One Commander test
+(`after_a_restart_the_bar_is_where_the_job_is`) flaked ONCE in the first
+full run: the pause's journal write races the test's engine restart,
+and the engine is designed to re-recognize done files, so nothing in
+the product is lost — 8 of 8 alone, the full rerun green. Noted, not
+fixed; the third flake of this class on record (the http transport
+one, ADR-024; the cancelled-transfer one, ADR-025).
+
+The same deploy carries a model switch the owner ordered while the
+release was in flight ("let's give the agent another API", and a Venice
+inference key for "deeepseek v4.1 flash (1214)"): the account server's
+agent proxy now calls **Venice** (`api.venice.ai`,
+`deepseek-v4-1-flash-1214`) on the owner's new key — env on the Vercel
+project `tracker` (`MODEL_API_KEY`, `MODEL_ID`, `AGENT_UPSTREAM_URL`),
+server-side only, no app change; every machine switched with this
+deploy. **The agent's web search is OFF from this deploy**: it is Z.ai's
+own search API on the Z.ai key, and the route refuses to run when the
+model upstream is not Z.ai, so the Venice key is never sent there
+(`search_not_configured`, read from the code; the Z.ai key is no longer
+in the server's env — the owner holds it).
+
