@@ -285,6 +285,8 @@ describe("the account's chat opens with the sign-in (ADR-020)", () => {
         last_seen_at_ms: 1,
         signaling_device_id: "02375c66e2ac993d",
         is_self: true,
+        app_version: null,
+        update_order: null,
       },
       {
         installation_id: "LeAMpVF5rNPLbCkWdKJhYtgxXsUeZaQvRfMEnIcDpSq",
@@ -292,6 +294,8 @@ describe("the account's chat opens with the sign-in (ADR-020)", () => {
         last_seen_at_ms: 1,
         signaling_device_id: "0123456789abcdef",
         is_self: false,
+        app_version: null,
+        update_order: null,
       },
     ]);
     render(<App />);

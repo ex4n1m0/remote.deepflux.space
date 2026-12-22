@@ -22,6 +22,7 @@ const LIVE_VERBS = [
   "accountDirectoryMachines",
   "accountLogin",
   "accountLogout",
+  "accountOrderUpdate",
   "accountSignup",
   "agentConfirm",
   "agentListenList",

@@ -119,6 +119,8 @@ const self: AccountMachine = {
   last_seen_at_ms: Date.now(),
   signaling_device_id: "02375c66e2ac993d",
   is_self: true,
+  app_version: null,
+  update_order: null,
 };
 const laptop: AccountMachine = {
   installation_id: "LeAMpVF5rNPLbCkWdKJhYtgxXsUeZaQvRfMEnIcDpSq",
@@ -126,6 +128,8 @@ const laptop: AccountMachine = {
   last_seen_at_ms: Date.now(),
   signaling_device_id: "11275e319b21a48c",
   is_self: false,
+  app_version: null,
+  update_order: null,
 };
 
 /** One drive, as commander_roots answers — both panes start here. */

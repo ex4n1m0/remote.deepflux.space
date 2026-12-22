@@ -185,6 +185,43 @@ fn update_state_carries_metadata_only() {
     assert_result_clean(&serde_json::to_value(&state).unwrap(), "UpdateUiState");
 }
 
+/// ADR-026: the account's machines list — the payload that gained each
+/// machine's app version and update order — carries ids, names, versions
+/// and words: never a ticket, a key, or anything to run. Built as the
+/// window really receives it (the type's serialization), so a field added
+/// later is walked too.
+#[test]
+fn account_machines_carry_metadata_only() {
+    use remote_desktop_app_lib::account_directory::{AccountMachineDto, MachineUpdateOrderDto};
+    let machine = AccountMachineDto {
+        installation_id: "9ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2".into(),
+        label: Some("Studio PC".into()),
+        last_seen_at_ms: Some(1),
+        signaling_device_id: Some("0123456789abcdef".into()),
+        is_self: false,
+        room_id: Some("ab".repeat(16)),
+        chat_peer_id: Some(format!("12D3KooW{}", "a".repeat(44))),
+        chat_peer_proof: Some(format!("{}==", "A".repeat(86))),
+        app_version: Some("0.17.1".into()),
+        update_order: Some(MachineUpdateOrderDto {
+            ordered_at_ms: 1,
+            ordered_by: "b".repeat(16),
+            version: Some("0.17.2".into()),
+            taken_at_ms: Some(2),
+            state: Some("failed".into()),
+            note: Some("the network is down".into()),
+            reported_at_ms: Some(3),
+        }),
+    };
+    let sent = serde_json::to_value(&machine).expect("serialize account machine");
+    assert_result_clean(&sent, "AccountMachineDto");
+    // The two new fields cross under the names the window reads them by.
+    assert_eq!(sent["app_version"], "0.17.1");
+    assert_eq!(sent["update_order"]["state"], "failed");
+    assert_eq!(sent["update_order"]["ordered_by"], "b".repeat(16));
+    assert_eq!(sent["update_order"]["note"], "the network is down");
+}
+
 /// Swarm membership state (ADR-013): every variant of the `swarm://state`
 /// payload — the installation id and human-readable reasons are metadata;
 /// the session bearer is structurally absent (Rust state + credstore only),

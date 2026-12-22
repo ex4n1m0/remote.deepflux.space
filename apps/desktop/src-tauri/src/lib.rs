@@ -319,6 +319,8 @@ pub fn run() {
             swarm::account_login,
             swarm::account_signup,
             swarm::account_logout,
+            // ADR-026: an update order for another machine of the account.
+            swarm::account_order_update,
             // ADR-019, ADR-020: the account's chat — its room is the
             // account's own, started by the sign-in; there is no join by
             // hand and nothing to leave.

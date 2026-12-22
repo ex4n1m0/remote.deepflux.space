@@ -99,6 +99,7 @@ vi.mock("../ipc", () => ({
     commanderJobs: vi.fn(async () => []),
     commanderPeers: vi.fn(async () => []),
     commanderScreenshot: vi.fn(async () => {}),
+    accountOrderUpdate: vi.fn(async () => {}),
   },
   EVENT: { info: "engine://info" },
   ASSISTANT_EVENT: {
@@ -187,6 +188,8 @@ const self: AccountMachine = {
   last_seen_at_ms: 1,
   signaling_device_id: "02375c66e2ac993d",
   is_self: true,
+  app_version: null,
+  update_order: null,
 };
 const laptop: AccountMachine = {
   installation_id: "LeAMpVF5rNPLbCkWdKJhYtgxXsUeZaQvRfMEnIcDpSq",
@@ -194,6 +197,8 @@ const laptop: AccountMachine = {
   last_seen_at_ms: Date.now(),
   signaling_device_id: "11275e319b21a48c",
   is_self: false,
+  app_version: null,
+  update_order: null,
 };
 
 describe("machineTalk — what a machine's page carries", () => {
@@ -374,6 +379,8 @@ describe("a machine of this account that the list names no code for (ADR-019 ste
     last_seen_at_ms: Date.now(),
     signaling_device_id: null,
     is_self: false,
+    app_version: null,
+    update_order: null,
   };
   const type = (text: string) => {
     const input = within(agentBox()!).getByLabelText("Instruction for their agent");

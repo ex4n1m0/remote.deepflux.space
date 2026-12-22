@@ -31,6 +31,8 @@ describe("machinesFromAccount (the account's machines, one row each)", () => {
     last_seen_at_ms: NOW - 30_000,
     signaling_device_id: signaling,
     is_self: false,
+    app_version: null,
+    update_order: null,
     ...over,
   });
   const rows = (account: AccountMachine[], selectedKey: string | null = null) =>

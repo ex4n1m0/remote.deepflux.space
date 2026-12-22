@@ -219,6 +219,16 @@ pub struct UpdateEngine {
     force_check: AtomicBool,
     /// A download is in flight (one at a time).
     download_running: AtomicBool,
+    /// ADR-026: the update order from another machine of the account this
+    /// one is acting on — at most one, at a time.
+    order: Mutex<Option<Order>>,
+    /// ADR-026: the order this machine answered last (its stamp) — read
+    /// again off a list that has not heard the answer yet, it is not taken
+    /// up a second time.
+    answered: Mutex<Option<u64>>,
+    /// ADR-026: this machine's last word on an update order, waiting to
+    /// leave with its next heartbeat.
+    report: Mutex<Option<OrderReport>>,
 }
 
 impl Default for UpdateEngine {
@@ -233,6 +243,9 @@ impl Default for UpdateEngine {
             dismissed: Mutex::new(None),
             force_check: AtomicBool::new(false),
             download_running: AtomicBool::new(false),
+            order: Mutex::new(None),
+            answered: Mutex::new(None),
+            report: Mutex::new(None),
         }
     }
 }
@@ -419,6 +432,16 @@ pub fn note_post_update(app: &AppHandle) -> bool {
             s.current_version = current.into();
             s.error.clear();
         });
+        // ADR-026: the app that came back IS the new one — the word the
+        // machine that ordered it waits for. It names no order (this app
+        // knows of none); the account server hears it while one is open, so
+        // an update by the person's own presses, with no order, makes none.
+        *engine.report.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderReport {
+            state: "done".to_owned(),
+            note: Some(marker.to.clone()),
+            order: None,
+        });
+        crate::swarm::wake_heartbeat(app);
     } else {
         // The relaunched process predates the installer's final writes
         // (e.g. a manual relaunch inside the install task's +20 s
@@ -486,13 +509,426 @@ fn human_size(bytes: u64) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// An order from another machine of the account (ADR-026)
+// ---------------------------------------------------------------------------
+
+/// This machine's word on an update order, sent with its next heartbeat:
+/// taken | downloading | installing | done | failed | current — the moment
+/// of the order it is about (the account server lays no word on an order
+/// that was made again since), and, when there is one, the version reached
+/// or why it stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderReport {
+    pub state: String,
+    pub note: Option<String>,
+    /// The order's `orderedAt` as the account server stamps it (Unix time
+    /// in milliseconds). None for the app that came back after an install:
+    /// it knows of no order, and the server hears it while one is open.
+    pub order: Option<u64>,
+}
+
+/// The order this machine is acting on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Order {
+    /// The ordering machine's installation id.
+    pub by: String,
+    /// The order as the account server stamps it (`orderedAt`, Unix time in
+    /// milliseconds): what tells one order from the one made again after it.
+    pub stamp_ms: u64,
+    /// When this machine first read the order (Unix time in milliseconds).
+    pub received_ms: u64,
+    /// The last word said of it for the account server.
+    said: String,
+    /// Tries that ended in an error.
+    tries: u32,
+    /// Nothing more is tried before this moment (Unix time in milliseconds).
+    next_try_ms: u64,
+}
+
+/// An order's check and download get three tries in all, …
+const ORDER_TRIES: u32 = 3;
+/// … this far apart after a try that ended in an error: twenty seconds,
+/// then two minutes — a machine that has just come on may not have its
+/// network yet. (Indexed by the tries already behind it.)
+const ORDER_RETRY_MS: [u64; 2] = [20_000, 120_000];
+/// … and an order that has not started its download by then is answered. (A
+/// download in flight is left to finish or fail on its own.)
+const ORDER_LIMIT_MS: u64 = 15 * 60_000;
+/// How long the word "installing" is given to leave before the app closes.
+const ORDER_LAST_WORD_MS: u64 = 2_000;
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// What the poller does for the order, from the updater's state right now.
+#[derive(Debug, PartialEq, Eq)]
+enum OrderStep {
+    Nothing,
+    Check,
+    Download,
+    Install,
+    /// The order is answered and let go: the state, and the note.
+    Answer(&'static str, String),
+}
+
+/// The order's next step. An installer this machine's own person already
+/// downloaded and verified (`ready`) is installed as it is; the person's
+/// "Not now" does not stand in an order's way (every check is a forced one).
+fn order_step(
+    status: &str,
+    order: &Order,
+    current_version: &str,
+    error: &str,
+    now_ms: u64,
+) -> OrderStep {
+    let elapsed = now_ms.saturating_sub(order.received_ms);
+    match status {
+        "downloading" | "installing" => OrderStep::Nothing,
+        "ready" => OrderStep::Install,
+        "available" => OrderStep::Download,
+        // The forced check said so: nothing newer than what this machine runs.
+        "none" => OrderStep::Answer("current", current_version.to_owned()),
+        // An install is already on its way; none other is started on top of it.
+        "pending-restart" => OrderStep::Answer(
+            "failed",
+            "this machine is waiting for a restart to finish an earlier update".to_owned(),
+        ),
+        "error" if order.tries + 1 >= ORDER_TRIES || elapsed >= ORDER_LIMIT_MS => {
+            OrderStep::Answer(
+                "failed",
+                if error.trim().is_empty() {
+                    "the update did not complete".to_owned()
+                } else {
+                    error.trim().to_owned()
+                },
+            )
+        }
+        // idle, checking, updated, or an error with tries left: the manifest
+        // is not read for this order yet — read it.
+        _ if elapsed >= ORDER_LIMIT_MS => OrderStep::Answer(
+            "failed",
+            "the update did not finish in 15 minutes".to_owned(),
+        ),
+        _ => OrderStep::Check,
+    }
+}
+
+impl UpdateEngine {
+    /// ADR-026: whether this machine is acting on an order.
+    pub fn ordered(&self) -> bool {
+        self.order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// This machine's word on an order that no heartbeat has taken yet.
+    pub fn report_pending(&self) -> Option<OrderReport> {
+        self.report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The heartbeat that carried `sent` was taken: that word is said, and
+    /// only that one. A word said while the request was on its way — a
+    /// newer one, or none — stays for the next heartbeat.
+    pub fn report_sent(&self, sent: Option<&OrderReport>) {
+        let mut report = self.report.lock().unwrap_or_else(|e| e.into_inner());
+        if report.as_ref() == sent {
+            *report = None;
+        }
+    }
+
+    /// ADR-026: let the order go — this machine left, or was removed from,
+    /// the account it came from. Nothing more is checked, downloaded or
+    /// installed for it, and no word is said of it; an install already
+    /// scheduled runs its course (the app is closing for it), as the
+    /// person's own would.
+    pub fn order_let_go(&self, app: &AppHandle, why: &str) {
+        let had_order = self
+            .order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .is_some();
+        if had_order {
+            *self.report.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            log_update(app, &format!("the ordered update is let go: {why}"));
+        }
+        *self.answered.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Say a word: kept until a heartbeat takes it, and one is woken for.
+    /// The note is cut to the account server's rule first — a word the
+    /// server would refuse is a heartbeat refused, and a machine that
+    /// looks offline.
+    fn say(&self, app: &AppHandle, report: OrderReport) {
+        let report = OrderReport {
+            state: report.state,
+            note: order_note(report.note),
+            order: report.order,
+        };
+        *self.report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+        crate::swarm::wake_heartbeat(app);
+    }
+}
+
+/// The most of a note the account server takes (its heartbeat rule).
+const ORDER_NOTE_MAX: usize = 200;
+
+/// A note as the account server takes one: trimmed, no longer than its rule
+/// counts (UTF-16 units, as it counts), and None when nothing is left — an
+/// empty note is not said at all.
+fn order_note(note: Option<String>) -> Option<String> {
+    let note = note?;
+    let mut kept = String::new();
+    let mut units = 0;
+    for ch in note.trim().chars() {
+        units += ch.len_utf16();
+        if units > ORDER_NOTE_MAX {
+            break;
+        }
+        kept.push(ch);
+    }
+    (!kept.trim().is_empty()).then_some(kept)
+}
+
+/// Another machine's text as one line for a log or a notice: no control
+/// character (a name with a line break in it would write a line of its
+/// own — a run of them reads as one space), and no longer than a name may
+/// be.
+fn one_line(text: &str) -> String {
+    let mut line = String::new();
+    for ch in text.chars() {
+        if line.chars().count() >= 64 {
+            break;
+        }
+        if ch.is_control() {
+            if !line.ends_with(' ') {
+                line.push(' ');
+            }
+        } else {
+            line.push(ch);
+        }
+    }
+    line.trim().to_owned()
+}
+
+/// ADR-026: another machine of the account ordered an update for this one
+/// (read off this machine's own row of the machines list; `stamp_ms` is the
+/// order as the account server stamps it). It is taken at once — the
+/// owner's ruling, 2026-12-22 — and the same steps run as the person's two
+/// presses run: the manifest, the download, the size and hash check, the
+/// install. Nothing of the order is executed: not its version, not its
+/// sender.
+///
+/// Read again, an order starts nothing twice: one this machine acts on is
+/// left to its work (made again meanwhile, the work goes on under the new
+/// stamp), and one it just answered is not taken up while the list has not
+/// heard the answer yet.
+pub fn order_received(
+    app: &AppHandle,
+    by: &str,
+    named: Option<&str>,
+    version: Option<&str>,
+    stamp_ms: u64,
+) {
+    let services = app.state::<crate::commands::AppServices>();
+    let engine = &services.update;
+    let held = engine
+        .order
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let again = match held {
+        Some(held) if held.stamp_ms == stamp_ms => return,
+        // Made again while this machine acts on it.
+        Some(mut held) => {
+            held.stamp_ms = stamp_ms;
+            held
+        }
+        None => {
+            let answered = *engine.answered.lock().unwrap_or_else(|e| e.into_inner());
+            if answered == Some(stamp_ms) {
+                return;
+            }
+            // The manifest is read FIRST, and the order is stored after: a
+            // poller tick that falls between the two sees no order yet, so
+            // nothing is done on the strength of a status from before the
+            // order (an old offer downloaded, "current" answered unchecked).
+            engine.force_check_now(app);
+            Order {
+                by: by.to_owned(),
+                stamp_ms,
+                received_ms: unix_ms(),
+                said: "taken".to_owned(),
+                tries: 0,
+                next_try_ms: 0,
+            }
+        }
+    };
+    *engine.order.lock().unwrap_or_else(|e| e.into_inner()) = Some(again);
+    let (by, named) = (one_line(by), named.map(one_line));
+    log_update(
+        app,
+        &format!(
+            "update ordered by {by} ({}; it had seen {}) — updating now",
+            named.as_deref().unwrap_or("unnamed"),
+            version.unwrap_or("no version")
+        ),
+    );
+    // The machine's name when its list has it — the order may come from a
+    // machine in another of the account's rooms, which this list does not show.
+    let from = match named.as_deref().filter(|named| !named.is_empty()) {
+        Some(named) => format!("from {named}"),
+        None => "from another computer of this account".to_owned(),
+    };
+    let _ = app.emit(
+        crate::commands::events::INFO,
+        Some(serde_json::json!({
+            "message": format!("Update ordered {from} — this computer is updating now"),
+        })),
+    );
+    engine.say(
+        app,
+        OrderReport {
+            state: "taken".to_owned(),
+            note: None,
+            order: Some(stamp_ms),
+        },
+    );
+}
+
+/// The order after a check was asked for: one more try behind it when the
+/// last one ended in an error, and the wait before the next — twenty
+/// seconds after the first error, two minutes after the second.
+fn check_scheduled(order: &Order, errored: bool, now_ms: u64) -> Order {
+    let mut next = order.clone();
+    next.next_try_ms =
+        now_ms + ORDER_RETRY_MS[(order.tries as usize).min(ORDER_RETRY_MS.len() - 1)];
+    if errored {
+        next.tries += 1;
+    }
+    next
+}
+
+/// The poller's step for the order, once a second.
+fn ordered_tick(app: &AppHandle) {
+    let services = app.state::<crate::commands::AppServices>();
+    let engine = &services.update;
+    let Some(order) = engine
+        .order
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    else {
+        return;
+    };
+    let state = engine.state();
+    match order_step(
+        &state.status,
+        &order,
+        &state.current_version,
+        &state.error,
+        unix_ms(),
+    ) {
+        OrderStep::Nothing => {
+            // The download began since the last look: said once.
+            if state.status == "downloading" && order.said != "downloading" {
+                let stamp_ms = order.stamp_ms;
+                let mut order = order;
+                order.said = "downloading".to_owned();
+                *engine.order.lock().unwrap_or_else(|e| e.into_inner()) = Some(order);
+                engine.say(
+                    app,
+                    OrderReport {
+                        state: "downloading".to_owned(),
+                        note: (!state.latest_version.is_empty())
+                            .then(|| state.latest_version.clone()),
+                        order: Some(stamp_ms),
+                    },
+                );
+            }
+        }
+        OrderStep::Check => {
+            let now = unix_ms();
+            if now < order.next_try_ms {
+                return;
+            }
+            let next = check_scheduled(&order, state.status == "error", now);
+            *engine.order.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+            engine.force_check_now(app);
+        }
+        OrderStep::Download => {
+            // A failure to start lands in the error state by itself, and
+            // the next tick reads it.
+            if let Err(why) = start_download(app.clone()) {
+                eprintln!("[update] the ordered download could not start: {why}");
+            }
+        }
+        OrderStep::Install => {
+            engine.say(
+                app,
+                OrderReport {
+                    state: "installing".to_owned(),
+                    note: (!state.latest_version.is_empty()).then(|| state.latest_version.clone()),
+                    order: Some(order.stamp_ms),
+                },
+            );
+            log_update(app, "the ordered update is installing");
+            // The install closes this app: give that last word a moment to leave.
+            let deadline = std::time::Instant::now() + Duration::from_millis(ORDER_LAST_WORD_MS);
+            while engine.report_pending().is_some() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // Let go while that word was leaving (the account ended here):
+            // the install is not started on the strength of an order that is
+            // no longer this machine's.
+            if !engine.ordered() {
+                log_update(
+                    app,
+                    "the ordered install is not started: the order was let go",
+                );
+                return;
+            }
+            if let Err(why) = install(app.clone()) {
+                // Said in the error state by the install itself.
+                eprintln!("[update] the ordered install could not start: {why}");
+            }
+        }
+        OrderStep::Answer(word, note) => {
+            *engine.answered.lock().unwrap_or_else(|e| e.into_inner()) = Some(order.stamp_ms);
+            *engine.order.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            log_update(
+                app,
+                &format!("the ordered update is answered: {word} — {note}"),
+            );
+            engine.say(
+                app,
+                OrderReport {
+                    state: word.to_owned(),
+                    note: Some(note),
+                    order: Some(order.stamp_ms),
+                },
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Poller (startup + daily + on-demand)
 // ---------------------------------------------------------------------------
 
 /// Background poller: waits out [`FIRST_CHECK_DELAY`], checks, then
 /// re-checks every [`CHECK_INTERVAL`] (or immediately when forced). The
 /// settings toggle (`auto_update`) gates the automatic checks only — an
-/// explicit Help → Check for updates always runs.
+/// explicit Help → Check for updates always runs. Each tick also takes the
+/// order's step (ADR-026, [`ordered_tick`]).
 pub fn spawn_poller(app: AppHandle) {
     std::thread::Builder::new()
         .name("update-poller".into())
@@ -505,6 +941,9 @@ pub fn spawn_poller(app: AppHandle) {
                     services.update.force_check.swap(false, Ordering::Relaxed)
                 };
                 if !forced && Instant::now() < next_check {
+                    // ADR-026: no check this second — the order's step
+                    // still is.
+                    ordered_tick(&app);
                     continue;
                 }
                 next_check = Instant::now() + CHECK_INTERVAL;
@@ -519,6 +958,8 @@ pub fn spawn_poller(app: AppHandle) {
                 if forced || auto {
                     run_check(&app, forced);
                 }
+                // ADR-026: the order this machine is acting on, if any.
+                ordered_tick(&app);
             }
         })
         .expect("spawn update poller");
@@ -537,8 +978,11 @@ fn run_check(app: &AppHandle, forced: bool) {
     let status = services.update.state().status;
     // The post-update confirmation cards live until dismissed for this
     // session — a 20 s auto-check must not replace them while the user
-    // is away from the machine (review finding 10).
-    if matches!(status.as_str(), "updated" | "pending-restart") {
+    // is away from the machine (review finding 10). "Updated" gives way
+    // to an order: someone asked for this machine to update (ADR-026).
+    if matches!(status.as_str(), "pending-restart")
+        || (status == "updated" && !services.update.ordered())
+    {
         return;
     }
     if matches!(status.as_str(), "downloading" | "ready" | "installing") {
@@ -1169,6 +1613,165 @@ mod tests {
         assert!(!is_newer("latest", "0.8.1"));
         assert!(!is_newer("", "0.8.1"));
         assert!(!is_newer("0.9", "not-a-version"));
+    }
+
+    /// An order read `elapsed_ms` ago, with `tries` tries that ended in an
+    /// error behind it.
+    fn order_at(tries: u32) -> Order {
+        Order {
+            by: "other-machine".to_owned(),
+            stamp_ms: 500,
+            received_ms: 1_000_000,
+            said: "taken".to_owned(),
+            tries,
+            next_try_ms: 0,
+        }
+    }
+
+    /// ADR-026: a check asked for counts the try that ended in an error,
+    /// and spaces the next — twenty seconds after the first error, two
+    /// minutes after the second; never less for a count beyond the table.
+    #[test]
+    fn a_failed_try_is_waited_twenty_seconds_then_two_minutes() {
+        let now = 9_000_000;
+        // The first check (nothing has failed): no try behind it yet.
+        let first = check_scheduled(&order_at(0), false, now);
+        assert_eq!((first.tries, first.next_try_ms), (0, now + 20_000));
+        // The first error: one try behind, the next in twenty seconds.
+        let after_one = check_scheduled(&first, true, now);
+        assert_eq!((after_one.tries, after_one.next_try_ms), (1, now + 20_000));
+        // The second error: two behind, the third try in two minutes.
+        let after_two = check_scheduled(&after_one, true, now);
+        assert_eq!((after_two.tries, after_two.next_try_ms), (2, now + 120_000));
+        // Beyond the table the longest wait holds.
+        let beyond = check_scheduled(&order_at(9), true, now);
+        assert_eq!((beyond.tries, beyond.next_try_ms), (10, now + 120_000));
+        // Nothing else of the order moves.
+        assert_eq!(after_two.stamp_ms, 500);
+        assert_eq!(after_two.received_ms, 1_000_000);
+    }
+
+    /// ADR-026: another machine's name reaches a log line or a notice as
+    /// one line — a line break in it writes no line of the log's own — and
+    /// never longer than a name may be.
+    #[test]
+    fn another_machines_text_is_one_bounded_line() {
+        assert_eq!(one_line("Studio PC"), "Studio PC");
+        assert_eq!(one_line("  padded  "), "padded");
+        assert_eq!(one_line("two\r\nlines\tand a tab"), "two lines and a tab");
+        assert_eq!(one_line(""), "");
+        assert_eq!(one_line("\n\r\n"), "");
+        assert_eq!(one_line(&"n".repeat(100)).len(), 64);
+        let emoji = String::from_utf8(vec![0xF0, 0x9F, 0x98, 0x80]).unwrap();
+        assert_eq!(one_line(&emoji.repeat(100)).chars().count(), 64);
+    }
+
+    /// ADR-026: what the poller does for an order, from the updater's state.
+    fn ordered_step(status: &str, tries: u32, error: &str, elapsed_ms: u64) -> OrderStep {
+        order_step(
+            status,
+            &order_at(tries),
+            "0.17.1",
+            error,
+            1_000_000 + elapsed_ms,
+        )
+    }
+
+    /// ADR-026: an order runs the person's two presses and nothing else —
+    /// the manifest is read, what it names is downloaded and installed — and
+    /// an installer the person's own presses verified is installed as it is.
+    #[test]
+    fn an_order_follows_the_updaters_state() {
+        let step =
+            |status: &str, tries: u32, elapsed_ms: u64| ordered_step(status, tries, "", elapsed_ms);
+        // Nothing started yet: the manifest is read (a forced check).
+        for status in ["idle", "checking", "updated"] {
+            assert_eq!(step(status, 0, 0), OrderStep::Check, "{status}");
+        }
+        // Read: the download, then the install.
+        assert_eq!(step("available", 0, 0), OrderStep::Download);
+        assert_eq!(step("ready", 0, 0), OrderStep::Install);
+        // In flight: left alone.
+        for status in ["downloading", "installing"] {
+            assert_eq!(step(status, 0, 0), OrderStep::Nothing, "{status}");
+            assert_eq!(
+                step(status, 0, ORDER_LIMIT_MS),
+                OrderStep::Nothing,
+                "{status}, past the limit"
+            );
+        }
+        // The forced check said so: this machine runs the latest already.
+        assert_eq!(
+            step("none", 0, 0),
+            OrderStep::Answer("current", "0.17.1".to_owned())
+        );
+        // An earlier update waits for its restart: none is started on top.
+        assert_eq!(
+            step("pending-restart", 0, 0),
+            OrderStep::Answer(
+                "failed",
+                "this machine is waiting for a restart to finish an earlier update".to_owned()
+            )
+        );
+        // An error: read again twice, then answered with it.
+        assert_eq!(step("error", 0, 0), OrderStep::Check);
+        assert_eq!(step("error", 1, 0), OrderStep::Check);
+        assert_eq!(
+            ordered_step("error", 2, " the network is down ", 0),
+            OrderStep::Answer("failed", "the network is down".to_owned())
+        );
+        assert_eq!(
+            step("error", 2, 0),
+            OrderStep::Answer("failed", "the update did not complete".to_owned())
+        );
+        // Fifteen minutes from the order and nothing in flight: answered.
+        for status in ["idle", "checking", "updated"] {
+            assert_eq!(
+                step(status, 0, ORDER_LIMIT_MS),
+                OrderStep::Answer(
+                    "failed",
+                    "the update did not finish in 15 minutes".to_owned()
+                ),
+                "{status}"
+            );
+        }
+        assert_eq!(step("idle", 0, ORDER_LIMIT_MS - 1), OrderStep::Check);
+        assert_eq!(
+            ordered_step("error", 0, "still down", ORDER_LIMIT_MS),
+            OrderStep::Answer("failed", "still down".to_owned()),
+            "at the limit an error is answered with its own text"
+        );
+        // Past the limit, an installer that is there is still installed.
+        assert_eq!(step("ready", 0, ORDER_LIMIT_MS), OrderStep::Install);
+    }
+
+    /// ADR-026: a note is said as the account server takes it — trimmed, no
+    /// longer than its rule counts, and not at all when nothing is left. (A
+    /// note the server would refuse is a heartbeat refused: a machine that
+    /// looks offline, whose word never lands.)
+    #[test]
+    fn a_note_is_cut_to_the_servers_rule() {
+        assert_eq!(order_note(None), None);
+        assert_eq!(order_note(Some(String::new())), None);
+        assert_eq!(order_note(Some("   ".to_owned())), None);
+        assert_eq!(
+            order_note(Some("  0.17.2 ".to_owned())).as_deref(),
+            Some("0.17.2")
+        );
+        assert_eq!(
+            order_note(Some("n".repeat(ORDER_NOTE_MAX))).map(|note| note.len()),
+            Some(ORDER_NOTE_MAX)
+        );
+        assert_eq!(
+            order_note(Some("n".repeat(500))).map(|note| note.len()),
+            Some(ORDER_NOTE_MAX)
+        );
+        // The rule counts UTF-16 units: 150 of these are 300 of them, and
+        // 100 fit whole.
+        let emoji = String::from_utf8(vec![0xF0, 0x9F, 0x98, 0x80]).unwrap();
+        let cut = order_note(Some(emoji.repeat(150))).unwrap();
+        assert_eq!(cut.encode_utf16().count(), ORDER_NOTE_MAX);
+        assert_eq!(cut.chars().count(), 100);
     }
 
     fn manifest_fixture() -> UpdateManifest {

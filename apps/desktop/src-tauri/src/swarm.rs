@@ -731,6 +731,11 @@ pub struct SwarmService {
     /// only applied while the cycle they were spawned for is still
     /// current — a stale thread can never clobber a newer cycle's state.
     cycle: AtomicU64,
+    /// ADR-026: the account server said (`updateOrders` in the directory)
+    /// that it keeps update orders — so the two heartbeat fields that belong
+    /// to them may be said. A server from before them never hears them: its
+    /// strict schema would refuse the whole heartbeat.
+    pub update_fields: AtomicBool,
 }
 
 impl Default for SwarmService {
@@ -740,6 +745,7 @@ impl Default for SwarmService {
             sign_out: Mutex::new(None),
             room_wake: Mutex::new(None),
             cycle: AtomicU64::new(0),
+            update_fields: AtomicBool::new(false),
         }
     }
 }
@@ -1098,9 +1104,20 @@ struct TrackerClient {
     /// 2026-12-20: this machine's name, said in the heartbeat while the
     /// account server has not been told it (the tracker's `label`).
     name: Option<String>,
+    /// ADR-026: say the app's version, and this machine's word on its
+    /// update order — only once the account server said it keeps them.
+    update_fields: bool,
+    report: Option<crate::updater::OrderReport>,
 }
 
 impl TrackerClient {
+    /// ADR-026: say the two update fields in every heartbeat (the server
+    /// said it keeps orders), with this word when there is one waiting.
+    fn with_update_fields(mut self, report: Option<crate::updater::OrderReport>) -> Self {
+        self.update_fields = true;
+        self.report = report;
+        self
+    }
     /// Say this chat identity, with its proof, in every heartbeat.
     fn with_chat_identity(mut self, peer: Option<String>, proof: Option<String>) -> Self {
         self.chat_identity = match (peer, proof) {
@@ -1124,6 +1141,8 @@ impl TrackerClient {
             base: tracker_url().trim_end_matches('/').to_owned(),
             chat_identity: None,
             name: None,
+            update_fields: false,
+            report: None,
             // The workspace's pinned agent (`crate::http::https_agent_pinned`):
             // schannel TLS, and no redirect ever followed — a 3xx must
             // surface as an error, never be followed with the MSP1
@@ -1298,6 +1317,27 @@ impl TrackerClient {
         if let Some(name) = &self.name {
             fields["label"] = json!(name);
         }
+        // ADR-026: the app's version, and — when one is waiting — this
+        // machine's word on its update order. Only to a server that said
+        // it keeps them ([`SwarmService::update_fields`]). The version is
+        // said only while it is one as the server counts them (a build
+        // whose version string it would refuse must not have every
+        // heartbeat refused).
+        if self.update_fields {
+            if is_app_version(env!("CARGO_PKG_VERSION")) {
+                fields["appVersion"] = json!(env!("CARGO_PKG_VERSION"));
+            }
+            if let Some(report) = &self.report {
+                let mut word = json!({ "state": report.state });
+                if let Some(note) = &report.note {
+                    word["note"] = json!(note);
+                }
+                if let Some(order) = report.order {
+                    word["order"] = json!(order);
+                }
+                fields["update"] = word;
+            }
+        }
         let body =
             canonical_json(&fields).ok_or_else(|| "swarm heartbeat: canonical body".to_owned())?;
         let auth = msp1_authorization(&identity.identity, "POST", &path, &body)?;
@@ -1361,7 +1401,7 @@ impl TrackerClient {
         &self,
         identity: &SwarmIdentity,
         session_token: &str,
-    ) -> Result<Vec<crate::account_directory::AccountMachineDto>, Option<u16>> {
+    ) -> Result<DirectoryRead, Option<u16>> {
         let path = "/api/v1/account/directory";
         let auth = msp1_authorization(&identity.identity, "GET", path, "").map_err(|e| {
             eprintln!("swarm directory: {e}");
@@ -1433,6 +1473,14 @@ impl TrackerClient {
                 }
                 _ => (None, None),
             };
+            // ADR-026: the machine's app version, and the last update order
+            // for it — each read only when it is what it should be.
+            let app_version = row
+                .get("appVersion")
+                .and_then(|v| v.as_str())
+                .filter(|v| is_app_version(v))
+                .map(str::to_owned);
+            let update_order = row.get("updateOrder").and_then(read_update_order);
             machines.push(crate::account_directory::AccountMachineDto {
                 installation_id,
                 label,
@@ -1442,9 +1490,17 @@ impl TrackerClient {
                 room_id,
                 chat_peer_id,
                 chat_peer_proof,
+                app_version,
+                update_order,
             });
         }
-        Ok(machines)
+        // ADR-026: the server's word that it keeps update orders — the two
+        // heartbeat fields that belong to them are said while it says so.
+        let update_orders = value.get("updateOrders").and_then(|v| v.as_bool()) == Some(true);
+        Ok(DirectoryRead {
+            machines,
+            update_orders,
+        })
     }
 }
 
@@ -1554,6 +1610,72 @@ enum RoomField<'a> {
     Id(&'a str),
     NoRoom,
     Unreported,
+}
+
+/// One read of the account's machines ([`TrackerClient::account_directory`]).
+struct DirectoryRead {
+    machines: Vec<crate::account_directory::AccountMachineDto>,
+    /// ADR-026: the account server said it keeps update orders.
+    update_orders: bool,
+}
+
+/// An app version as the apps name theirs (ADR-026): two to four numbers,
+/// each one to five digits. Anything else is not one.
+pub(crate) fn is_app_version(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    (2..=4).contains(&parts.len())
+        && parts.iter().all(|part| {
+            !part.is_empty() && part.len() <= 5 && part.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// What a machine may say of an update order (ADR-026).
+const UPDATE_STATES: [&str; 6] = [
+    "taken",
+    "downloading",
+    "installing",
+    "done",
+    "failed",
+    "current",
+];
+
+/// ADR-026: the update order in a directory row, read only while it is one
+/// — every field what it should be. An order that is not (no moment it was
+/// made, no machine that made it) is None: nothing waits. A row is never
+/// dropped for its order — the machines list is worth more than an order.
+fn read_update_order(
+    value: &serde_json::Value,
+) -> Option<crate::account_directory::MachineUpdateOrderDto> {
+    if value.is_null() {
+        return None;
+    }
+    let text = |key: &str| value.get(key).and_then(|v| v.as_str());
+    let ordered_at_ms = text("orderedAt").and_then(parse_iso_ms)?;
+    // The machine that made it, as every machine is named to the server.
+    let ordered_by = text("orderedBy")
+        .filter(|s| is_account_machine_id(s))?
+        .to_owned();
+    // Taken is read the safe way round: a "takenAt" that is there and reads
+    // as nothing is still taken (the moment is only shown) — an order is
+    // never acted on twice for a clock that could not be read.
+    let taken_at_ms = match value.get("takenAt") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(_) => Some(text("takenAt").and_then(parse_iso_ms).unwrap_or(0)),
+    };
+    Some(crate::account_directory::MachineUpdateOrderDto {
+        ordered_at_ms,
+        ordered_by,
+        version: text("version")
+            .filter(|v| is_app_version(v))
+            .map(str::to_owned),
+        taken_at_ms,
+        state: text("state")
+            .filter(|s| UPDATE_STATES.contains(s))
+            .map(str::to_owned),
+        // That machine's own text: shown as text, and never longer than this.
+        note: text("note").map(|n| n.chars().take(200).collect()),
+        reported_at_ms: text("reportedAt").and_then(parse_iso_ms),
+    })
 }
 
 /// The heartbeat's answer ([`TrackerClient::heartbeat_reply`]).
@@ -1805,6 +1927,11 @@ pub fn account_logout(app: AppHandle) -> CmdResult<()> {
     app.state::<crate::commands::AppServices>()
         .account_directory
         .clear();
+    // ADR-026: the update order came from the account this machine is
+    // leaving — nothing more is done for it.
+    app.state::<crate::commands::AppServices>()
+        .update
+        .order_let_go(&app, "this computer left the account");
     let _ = app.emit(crate::commands::events::SWARM, dto);
     if let Some(session) = session {
         match SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore) {
@@ -1833,6 +1960,16 @@ pub fn account_logout(app: AppHandle) -> CmdResult<()> {
         }
     }
     Ok(())
+}
+
+/// ADR-026: order an update for another machine of the account — the
+/// person's press on that machine's row. The signed request runs off the
+/// UI thread, and a refusal comes back in plain words.
+#[tauri::command]
+pub async fn account_order_update(target: String) -> CmdResult<()> {
+    tauri::async_runtime::spawn_blocking(move || order_update(&target))
+        .await
+        .map_err(|e| format!("the order did not finish: {e}"))?
 }
 
 /// Leaving an account ends the trust made in it: account machines pair
@@ -1891,7 +2028,7 @@ pub fn agent_completions(body_json: &str) -> Result<serde_json::Value, String> {
     agent_post(
         PATH,
         body_json,
-        "model call",
+        "agent model call",
         Duration::from_secs(55),
         None,
         agent_completion_error,
@@ -1917,21 +2054,88 @@ pub fn agent_search(body_json: &str) -> Result<serde_json::Value, String> {
     agent_post(
         PATH,
         body_json,
-        "search",
+        "agent search",
         Duration::from_secs(35),
         Some(SEARCH_REPLY_CAP),
         agent_search_error,
     )
 }
 
-/// One POST of the assistant's to the account server — the model call and
-/// the search both — signed like every account request (MSP1 device
-/// signature + session). `what` names the call in a transport error ("model
-/// call", "search"); `refusal` words an HTTP error, so that each call says
-/// what its status means; `reply_cap` is the most that is read of a
-/// reply's body (`None`: all of it). On 2xx the reply's JSON; any other
-/// status is the call's refusal — a 3xx among them, since nothing is
-/// followed.
+/// ADR-026: order an update for another machine of this account — the
+/// person's press on that machine's row (`POST
+/// /api/v1/account/machines/<machine>/update`). The account server checks
+/// that both machines are the same account's; the machine that takes the
+/// order then runs what its own person's two presses run (the manifest,
+/// the download, the size and hash check, the install) — the order itself
+/// carries nothing that runs. `target` is that machine's installation id,
+/// checked here before any of it goes in a path. Blocks for up to 10 s —
+/// never on the UI thread.
+pub fn order_update(target: &str) -> Result<(), String> {
+    // The body names no version: the machine updates to what the site's
+    // manifest names. It is the exact string sent (the digest is over it).
+    agent_post(
+        &order_path(target)?,
+        "{}",
+        "update order",
+        Duration::from_secs(10),
+        Some(ORDER_REPLY_CAP),
+        order_refusal,
+    )
+    .map(|_| ())
+}
+
+/// The route of a machine's update order — and only for an id that is one,
+/// so nothing a window may send goes in a path.
+fn order_path(target: &str) -> Result<String, String> {
+    if !is_account_machine_id(target) {
+        return Err("that is not a machine of this account".to_owned());
+    }
+    Ok(format!("/api/v1/account/machines/{target}/update"))
+}
+
+/// The most that is read of an update order's reply — its four short
+/// fields are a few hundred bytes; a reply past it is cut short, and does
+/// not parse.
+const ORDER_REPLY_CAP: u64 = 16 * 1024;
+
+/// A machine's installation id as the account server takes one in a path:
+/// 8 to 64 base58 characters (its `BASE58_ID_PATTERN`). Anything else is
+/// never put in a URL.
+fn is_account_machine_id(value: &str) -> bool {
+    (8..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'))
+}
+
+/// ADR-026: what a refused update order says.
+fn order_refusal(status: u16, body: &str) -> String {
+    let (code, _) = tracker_error(body);
+    match (status, code.as_deref()) {
+        (401, Some("unauthorized")) => {
+            "this computer is no longer signed in — sign in again".to_owned()
+        }
+        // The server's own 400: a machine does not order itself.
+        (400, _) => "a computer does not order its own update".to_owned(),
+        (404, Some("unknown_machine")) => {
+            "that computer is not in this account any more — the list is read again".to_owned()
+        }
+        // Any other 404 — the page a server from before the route answers
+        // with, measured on the live site — says there is no such route yet.
+        (404, _) => "the account server does not take update orders yet".to_owned(),
+        (429, _) => "too many asks just now — try again in a little while".to_owned(),
+        _ => "the account server did not take the order — try again".to_owned(),
+    }
+}
+
+/// One POST of this app's to the account server — the assistant's model
+/// call and search, and a person's update order — signed like every account
+/// request (MSP1 device signature + session). `what` names the call in a
+/// transport error ("agent model call", "agent search", "update order");
+/// `refusal` words an HTTP error, so that each call says what its status
+/// means; `reply_cap` is the most that is read of a reply's body (`None`:
+/// all of it). On 2xx the reply's JSON; any other status is the call's
+/// refusal — a 3xx among them, since nothing is followed.
 fn agent_post(
     path: &str,
     body_json: &str,
@@ -1941,9 +2145,34 @@ fn agent_post(
     refusal: fn(u16, &str) -> String,
 ) -> Result<serde_json::Value, String> {
     let identity = SwarmIdentity::load_or_create(&crate::credstore::WindowsCredStore)
-        .map_err(|e| format!("agent {what}: {e}"))?;
+        .map_err(|e| format!("{what}: {e}"))?;
     let session = load_session(&crate::credstore::WindowsCredStore)
         .ok_or_else(|| "not signed in to an account".to_owned())?;
+    signed_post(
+        &identity,
+        &session.token,
+        path,
+        body_json,
+        what,
+        timeout,
+        reply_cap,
+        refusal,
+    )
+}
+
+/// The request of [`agent_post`] itself, with the machine's identity and
+/// the session given.
+#[allow(clippy::too_many_arguments)]
+fn signed_post(
+    identity: &SwarmIdentity,
+    session_token: &str,
+    path: &str,
+    body_json: &str,
+    what: &str,
+    timeout: Duration,
+    reply_cap: Option<u64>,
+    refusal: fn(u16, &str) -> String,
+) -> Result<serde_json::Value, String> {
     let auth = msp1_authorization(&identity.identity, "POST", path, body_json)?;
     let url = format!("{}{path}", tracker_url().trim_end_matches('/'));
     // No redirect is followed (a security review finding, 2026-12-20): the
@@ -1953,7 +2182,7 @@ fn agent_post(
     match agent
         .post(&url)
         .set("authorization", &auth)
-        .set("x-msp-session", &session.token)
+        .set("x-msp-session", session_token)
         .set("Content-Type", "application/json")
         .send_string(body_json)
     {
@@ -1961,11 +2190,11 @@ fn agent_post(
         // not a reply to read, but a status to word.
         Ok(resp) if (200..300).contains(&resp.status()) => {
             reply_json(resp.into_reader(), reply_cap)
-                .map_err(|e| format!("agent {what}: unreadable reply: {e}"))
+                .map_err(|e| format!("{what}: unreadable reply: {e}"))
         }
         Ok(resp) => Err(refusal(resp.status(), &read_error_body(resp))),
         Err(ureq::Error::Status(status, resp)) => Err(refusal(status, &read_error_body(resp))),
-        Err(e) => Err(format!("agent {what}: {e}")),
+        Err(e) => Err(format!("{what}: {e}")),
     }
 }
 
@@ -2512,7 +2741,18 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                 let say_name = contact.2
                     && !name_refused_at.is_some_and(|at| tick.wrapping_sub(at) < ROOM_RETRY_TICKS);
                 let say_room = !matches!(room_field, RoomField::Unreported);
-                if tick.is_multiple_of(2) || room_changed || chat_changed || name_changed {
+                // ADR-026: whether the account server keeps update orders,
+                // as of its last machines list — the heartbeat says the two
+                // update fields only then (a server from before them refuses
+                // a heartbeat that carries them).
+                let services = app.state::<crate::commands::AppServices>();
+                let update_fields = services.swarm.update_fields.load(Ordering::Relaxed);
+                // ADR-026: a word on an order waiting to leave is a reason
+                // to heartbeat on its own — the wake that asks for one is
+                // answered whatever the tick, and the install, which gives
+                // its last word two seconds, is not left guessing.
+                let word_waiting = update_fields && services.update.report_pending().is_some();
+                if tick.is_multiple_of(2) || room_changed || chat_changed || name_changed || word_waiting {
                     let (signaling, name, _) = &contact;
                     let beat = |with_chat: bool, with_name: bool, room: RoomField<'_>| {
                         let client = if with_chat {
@@ -2528,6 +2768,18 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                         } else {
                             client
                         };
+                        // ADR-026: the app's version, and this machine's
+                        // word on its update order, go with every attempt —
+                        // said only to a server that said it keeps them. The
+                        // word is read per attempt, and the attempt that is
+                        // taken has said THAT word (it comes back with the
+                        // answer: a newer word said meanwhile stays).
+                        let (client, carried) = if update_fields {
+                            let carried = services.update.report_pending();
+                            (client.with_update_fields(carried.clone()), carried)
+                        } else {
+                            (client, None)
+                        };
                         client
                             .heartbeat_reply(
                                 &identity,
@@ -2536,6 +2788,7 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                                 name,
                                 room,
                             )
+                            .map(|reply| (reply, carried))
                             .ok()
                     };
                     // Until one is taken: each try says less than the one
@@ -2543,6 +2796,7 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                     // taken says which fields the tracker is from before.
                     let mut reply = None;
                     let mut taken = (false, false, false);
+                    let mut carried = None;
                     for attempt in heartbeat_attempts(say_chat, say_name, say_room) {
                         let room = if attempt.2 {
                             room_field
@@ -2550,9 +2804,17 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             RoomField::Unreported
                         };
                         match beat(attempt.0, attempt.1, room) {
-                            Some(beat_reply) if beat_reply.room_refused => reply = Some(beat_reply),
-                            other => {
-                                reply = other;
+                            Some((beat_reply, _)) if beat_reply.room_refused => {
+                                reply = Some(beat_reply)
+                            }
+                            Some((beat_reply, word)) => {
+                                reply = Some(beat_reply);
+                                carried = word;
+                                taken = attempt;
+                                break;
+                            }
+                            None => {
+                                reply = None;
                                 taken = attempt;
                                 break;
                             }
@@ -2614,6 +2876,28 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                         crate::human_chat::join_account_room(&app);
                     }
                     let status = reply.as_ref().map(|reply| reply.status);
+                    // ADR-026: the heartbeat that carried the word on the
+                    // order was taken — THAT word is said. A refused or lost
+                    // one keeps the word for the next.
+                    if update_fields && status == Some(200) {
+                        services.update.report_sent(carried.as_ref());
+                    }
+                    // ADR-026: the bare heartbeat — the last try, every
+                    // other field dropped — refused with 400 while it still
+                    // carried the update fields: they are what the server
+                    // refused (a server rolled back to before them). They
+                    // are not said again until the server says it keeps
+                    // orders, which the next machines list settles.
+                    if update_fields && status == Some(400) && taken == (false, false, false) {
+                        eprintln!(
+                            "[swarm] the account server refused the update fields — they are not said \
+                             until its machines list says it keeps orders"
+                        );
+                        services
+                            .swarm
+                            .update_fields
+                            .store(false, Ordering::Relaxed);
+                    }
                     let decision = heartbeat_decision(status, session_expires, now_ms());
                     match decision {
                         HeartbeatDecision::Keep | HeartbeatDecision::Retry => {
@@ -2637,6 +2921,11 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                                 return;
                             }
                             clear_session(&crate::credstore::WindowsCredStore);
+                            // ADR-026: the account ended for this machine —
+                            // the order that came through it goes with it.
+                            app.state::<crate::commands::AppServices>()
+                                .update
+                                .order_let_go(&app, "the account ended for this computer");
                             // Membership is gone: the directory cache dies with
                             // it (finding 2 — never leave a stale account view
                             // behind an exited poller).
@@ -2697,12 +2986,21 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                     // tracker has simply not heard the room yet (the heartbeat
                     // that carries it did not get through): the last snapshot
                     // stays.
-                    Ok(machines) if machines.is_empty() && in_room => {}
-                    Ok(machines) => {
-                        let own_label = machines
+                    Ok(read) if read.machines.is_empty() && in_room => {
+                        // ADR-026: the server's word on update orders is still
+                        // its word, from an answer that said nothing else.
+                        app.state::<crate::commands::AppServices>()
+                            .swarm
+                            .update_fields
+                            .store(read.update_orders, Ordering::Relaxed);
+                    }
+                    Ok(read) => {
+                        let machines = read.machines;
+                        let own_row = machines
                             .iter()
                             .find(|machine| machine.installation_id == identity.installation_id())
-                            .and_then(|machine| machine.label.clone());
+                            .cloned();
+                        let own_label = own_row.as_ref().and_then(|machine| machine.label.clone());
                         let present: Vec<String> =
                             machines.iter().map(|m| m.installation_id.clone()).collect();
                         {
@@ -2713,9 +3011,37 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             if !heartbeat_owns_account(&app, cycle, &session_token) {
                                 return;
                             }
+                            // ADR-026: the heartbeat says the two update
+                            // fields while the server says it keeps orders —
+                            // and stops the tick after a server that does not.
+                            services
+                                .swarm
+                                .update_fields
+                                .store(read.update_orders, Ordering::Relaxed);
                             services
                                 .account_directory
                                 .update(&identity.installation_id(), machines.clone());
+                        }
+                        // ADR-026 (2026-12-22): every machine of an account
+                        // is one owner's — an update order waiting on this
+                        // machine's own row is taken at once, with nobody
+                        // here. The same order read again before the server
+                        // has the word "taken" starts nothing twice.
+                        if let Some(order) = own_row
+                            .as_ref()
+                            .and_then(|machine| machine.waiting_order())
+                        {
+                            let named = machines
+                                .iter()
+                                .find(|machine| machine.installation_id == order.ordered_by)
+                                .and_then(|machine| machine.label.clone());
+                            crate::updater::order_received(
+                                &app,
+                                &order.ordered_by,
+                                named.as_deref(),
+                                order.version.as_deref(),
+                                order.ordered_at_ms,
+                            );
                         }
                         // 2026-12-20: the account server holds this machine's
                         // name — nothing of it is owed from now on. (After
@@ -4820,6 +5146,423 @@ mod tests {
                 .find(|(k, _)| k == name)
                 .map(|(_, v)| v.as_str())
         }
+    }
+
+    /// ADR-026: the heartbeat says the app's version, and this machine's
+    /// word on its update order, only to a server that said it keeps them
+    /// — and the word only while one is waiting.
+    #[test]
+    fn the_heartbeat_says_the_update_fields_only_when_they_are_asked_for() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: std::sync::Arc<Mutex<Vec<CapturedRequest>>> = Default::default();
+        let sink = captured.clone();
+        std::thread::spawn(move || {
+            for _ in 0..5 {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let request = serve_exchange(
+                    stream,
+                    Some(&http_response(
+                        "200 OK",
+                        r#"{"seenAt":"2026-12-22T10:00:00.000Z"}"#,
+                    )),
+                );
+                sink.lock().unwrap_or_else(|p| p.into_inner()).push(request);
+            }
+        });
+        unsafe { std::env::set_var("DEEPFLUX_TRACKER_URL", format!("http://{addr}")) };
+        let identity = SwarmIdentity::load_or_create(&InMemorySessionStore::default()).unwrap();
+        let token = "t".repeat(64);
+        let beat = |client: &TrackerClient| {
+            client
+                .heartbeat_reply(&identity, &token, None, "Test Rig", RoomField::NoRoom)
+                .unwrap()
+                .status
+        };
+        let word =
+            |state: &str, note: Option<&str>, order: Option<u64>| crate::updater::OrderReport {
+                state: state.to_owned(),
+                note: note.map(str::to_owned),
+                order,
+            };
+        // A server that did not say it keeps them: nothing of either.
+        assert_eq!(beat(&TrackerClient::new()), 200);
+        // One that did: the version — and no word while none is waiting.
+        assert_eq!(beat(&TrackerClient::new().with_update_fields(None)), 200);
+        // A word waiting: its state, and its note with it.
+        assert_eq!(
+            beat(&TrackerClient::new().with_update_fields(Some(word(
+                "downloading",
+                Some("0.17.2"),
+                None
+            )))),
+            200
+        );
+        // A word with no note says none — not an empty one, which the
+        // server's rule refuses.
+        assert_eq!(
+            beat(&TrackerClient::new().with_update_fields(Some(word("taken", None, None)))),
+            200
+        );
+        // A word that names its order (the app that acts on one): the
+        // order's moment goes with it.
+        assert_eq!(
+            beat(&TrackerClient::new().with_update_fields(Some(word(
+                "failed",
+                Some("the network is down"),
+                Some(1_700_000_000_000),
+            )))),
+            200
+        );
+        unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
+        let requests = recorded(&captured, 5);
+        for (n, request) in requests.iter().enumerate() {
+            assert_eq!(
+                request.header("x-msp-session"),
+                Some(token.as_str()),
+                "request {n}"
+            );
+            assert!(
+                request
+                    .header("authorization")
+                    .is_some_and(|v| v.starts_with("MSP1 ")),
+                "request {n} is signed"
+            );
+        }
+        assert!(
+            !requests[0].body.contains("appVersion") && !requests[0].body.contains("update"),
+            "{}",
+            requests[0].body
+        );
+        assert!(
+            requests[1]
+                .body
+                .contains(&format!(r#""appVersion":"{}""#, env!("CARGO_PKG_VERSION"))),
+            "{}",
+            requests[1].body
+        );
+        assert!(
+            !requests[1].body.contains(r#""update""#),
+            "{}",
+            requests[1].body
+        );
+        assert!(
+            requests[2]
+                .body
+                .contains(r#""update":{"note":"0.17.2","state":"downloading"}"#),
+            "{}",
+            requests[2].body
+        );
+        assert!(
+            requests[3].body.contains(r#""update":{"state":"taken"}"#),
+            "{}",
+            requests[3].body
+        );
+        assert!(
+            requests[4].body.contains(
+                r#""update":{"note":"the network is down","order":1700000000000,"state":"failed"}"#
+            ),
+            "{}",
+            requests[4].body
+        );
+        // The app's own version is one the account server takes — or this
+        // test, not every heartbeat in the field, says so.
+        assert!(
+            is_app_version(env!("CARGO_PKG_VERSION")),
+            "{}",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+
+    /// ADR-026: the machines list carries each machine's app version and
+    /// the last update order for it — each read only when it is what it
+    /// should be — and the server's word that it keeps orders at all.
+    #[test]
+    fn the_directory_reads_each_machines_version_and_order() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: std::sync::Arc<Mutex<Vec<CapturedRequest>>> = Default::default();
+        let sink = captured.clone();
+        std::thread::spawn(move || {
+            let orders = http_response(
+                "200 OK",
+                &format!(
+                    concat!(
+                        r#"{{"updateOrders":true,"machines":["#,
+                        r#"{{"installationId":"{a}","label":"Studio PC","appVersion":"0.17.1","updateOrder":null}},"#,
+                        r#"{{"installationId":"{b}","label":null,"appVersion":"not a version","updateOrder":{{"orderedAt":"2026-12-22T10:00:00.000Z","orderedBy":"{c}","version":"0.17.2","takenAt":null,"state":null,"note":null,"reportedAt":null}}}},"#,
+                        r#"{{"installationId":"{c}","updateOrder":{{"orderedAt":"yesterday","orderedBy":"{b}"}}}}"#,
+                        r#"]}}"#
+                    ),
+                    a = "a".repeat(16),
+                    b = "b".repeat(16),
+                    c = "c".repeat(16),
+                ),
+            );
+            let before = http_response("200 OK", r#"{"machines":[]}"#);
+            for response in [&orders, &before] {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let request = serve_exchange(stream, Some(response));
+                sink.lock().unwrap_or_else(|p| p.into_inner()).push(request);
+            }
+        });
+        unsafe { std::env::set_var("DEEPFLUX_TRACKER_URL", format!("http://{addr}")) };
+        let identity = SwarmIdentity::load_or_create(&InMemorySessionStore::default()).unwrap();
+        let token = "t".repeat(64);
+        let client = TrackerClient::new();
+        let read = client.account_directory(&identity, &token).unwrap();
+        unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
+
+        assert!(read.update_orders, "the server said it keeps orders");
+        assert_eq!(
+            read.machines.len(),
+            3,
+            "a row is never dropped for its order"
+        );
+        // A version that is one, and no order.
+        assert_eq!(read.machines[0].app_version.as_deref(), Some("0.17.1"));
+        assert!(read.machines[0].update_order.is_none());
+        // A version that is not one is not shown; the order is read whole.
+        assert_eq!(read.machines[1].app_version, None);
+        let order = read.machines[1]
+            .update_order
+            .as_ref()
+            .expect("the order is read");
+        assert_eq!(order.ordered_by, "c".repeat(16));
+        assert_eq!(order.version.as_deref(), Some("0.17.2"));
+        assert_eq!(
+            Some(order.ordered_at_ms),
+            parse_iso_ms("2026-12-22T10:00:00.000Z")
+        );
+        assert!(order.waiting(), "nothing has taken it yet");
+        assert_eq!((order.state.clone(), order.note.clone()), (None, None));
+        // An order with no moment it was made is no order: nothing waits.
+        assert!(read.machines[2].update_order.is_none());
+        // A server from before the orders does not say the word.
+        let read = client.account_directory(&identity, &token).unwrap();
+        assert!(!read.update_orders);
+        assert!(read.machines.is_empty());
+
+        let requests = recorded(&captured, 2);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/api/v1/account/directory");
+        assert_eq!(requests[0].header("x-msp-session"), Some(token.as_str()));
+    }
+
+    /// ADR-026: an update order goes to that machine's own route, signed
+    /// over a body that names nothing to run, with the session — and
+    /// anything that is not a machine's id is refused before any request.
+    #[test]
+    fn an_update_order_goes_to_that_machines_route_signed_with_the_session() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: std::sync::Arc<Mutex<Vec<CapturedRequest>>> = Default::default();
+        let sink = captured.clone();
+        std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let request = serve_exchange(
+                stream,
+                Some(&http_response(
+                    "200 OK",
+                    r#"{"ordered":true,"version":null}"#,
+                )),
+            );
+            sink.lock().unwrap_or_else(|p| p.into_inner()).push(request);
+        });
+        unsafe { std::env::set_var("DEEPFLUX_TRACKER_URL", format!("http://{addr}")) };
+        let identity = SwarmIdentity::load_or_create(&InMemorySessionStore::default()).unwrap();
+        let token = "t".repeat(64);
+        let target = "ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2";
+        let path = order_path(target).unwrap();
+        assert_eq!(path, format!("/api/v1/account/machines/{target}/update"));
+        let reply = signed_post(
+            &identity,
+            &token,
+            &path,
+            "{}",
+            "update order",
+            Duration::from_secs(10),
+            Some(ORDER_REPLY_CAP),
+            order_refusal,
+        )
+        .unwrap();
+        assert_eq!(reply["ordered"], true);
+        unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
+
+        let request = &recorded(&captured, 1)[0];
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, path);
+        assert_eq!(request.body, "{}", "nothing to run is named");
+        assert_eq!(request.header("x-msp-session"), Some(token.as_str()));
+        // The envelope is signed over exactly that path and that body.
+        let auth = request.header("authorization").unwrap();
+        let decoded = URL_SAFE_NO_PAD
+            .decode(auth.strip_prefix("MSP1 ").expect("MSP1 prefix"))
+            .unwrap();
+        let envelope: SignedEnvelope =
+            serde_json::from_str(&String::from_utf8(decoded).unwrap()).unwrap();
+        assert_eq!(envelope.method, "POST");
+        assert_eq!(envelope.path, path);
+        assert_eq!(envelope.installation_id, identity.installation_id());
+        assert!(envelope.verify(&identity.identity.verifying_key()));
+        assert_eq!(
+            envelope.body_digest,
+            format!("sha256:{}", hex_lower(&Sha256::digest(b"{}")))
+        );
+        // Not a machine's id: no route — and the stub heard the one request.
+        let too_long = "a".repeat(65);
+        for bad in [
+            "",
+            "short",
+            "has space",
+            "../update",
+            "aaaaaaaa/update",
+            "0aaaaaaaaaaaaa",
+            "Oaaaaaaaaaaaaa",
+            "Iaaaaaaaaaaaaa",
+            "laaaaaaaaaaaaa",
+            too_long.as_str(),
+        ] {
+            assert!(order_path(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(captured.lock().unwrap_or_else(|p| p.into_inner()).len(), 1);
+    }
+
+    /// ADR-026: each way the account server may refuse an order says what
+    /// became of it — a machine that is gone, a server from before orders,
+    /// a lost session, too many asks.
+    #[test]
+    fn a_refused_order_says_what_became_of_it() {
+        let gone =
+            r#"{"error":{"code":"unknown_machine","message":"no active machine with that id"}}"#;
+        let unauthorized = r#"{"error":{"code":"unauthorized","message":"nope"}}"#;
+        assert!(order_refusal(404, gone).contains("that computer is not in this account any more"));
+        // A bare 404 — with a page's body, or none — is a server from
+        // before the route.
+        assert!(order_refusal(404, "").contains("does not take update orders yet"));
+        assert!(
+            order_refusal(404, "<html>404: This page could not be found</html>")
+                .contains("does not take update orders yet")
+        );
+        assert!(
+            order_refusal(404, r#"{"error":{"code":"other"}}"#)
+                .contains("does not take update orders yet")
+        );
+        assert!(
+            order_refusal(400, r#"{"error":{"code":"invalid_body"}}"#)
+                .contains("does not order its own update")
+        );
+        assert!(order_refusal(401, unauthorized).contains("sign in again"));
+        assert!(order_refusal(429, "").contains("too many asks"));
+        assert!(order_refusal(500, "").contains("did not take the order"));
+        assert!(order_refusal(302, "").contains("did not take the order"));
+    }
+
+    /// ADR-026: an app version is two to four numbers — what a machine's
+    /// list shows of it, and the only thing an order may name.
+    #[test]
+    fn an_app_version_is_two_to_four_numbers() {
+        for good in ["0.17.1", "1.2", "1.2.3.4", "0.0.0.0", "12345.1"] {
+            assert!(is_app_version(good), "{good}");
+        }
+        for bad in [
+            "",
+            "1",
+            "1.2.3.4.5",
+            "1..2",
+            ".1.2",
+            "1.2.",
+            "a.b",
+            "1.2a",
+            "123456.1",
+            " 1.2",
+            "1.2 ",
+        ] {
+            assert!(!is_app_version(bad), "{bad:?}");
+        }
+    }
+
+    /// ADR-026: an order is read only while it is one, and "taken" is read
+    /// the safe way round — a "takenAt" that does not read is still taken,
+    /// never a waiting order (the updater holds the order it acts on, so
+    /// the same one starts nothing twice).
+    #[test]
+    fn an_order_is_read_only_while_it_is_one() {
+        let order = |fields: &str| {
+            read_update_order(&serde_json::from_str::<serde_json::Value>(fields).unwrap())
+        };
+        let base = r#"{"orderedAt":"2026-12-22T10:00:00.000Z","orderedBy":"cccccccc"}"#;
+        let with = |more: &str| format!("{{{}{}}}", &base[1..base.len() - 1], more);
+
+        // No order; no moment it was made; no machine that made it.
+        assert!(order("null").is_none());
+        assert!(order("{}").is_none());
+        assert!(order(r#"{"orderedAt":"2026-12-22T10:00:00.000Z"}"#).is_none());
+        assert!(order(r#"{"orderedBy":"cccccccc"}"#).is_none());
+        // Not a machine's id: no machine made it, as far as this app is concerned.
+        assert!(order(r#"{"orderedAt":"2026-12-22T10:00:00.000Z","orderedBy":"who"}"#).is_none());
+        assert!(
+            order(r#"{"orderedAt":"2026-12-22T10:00:00.000Z","orderedBy":"0aaaaaaaaaaaaa"}"#)
+                .is_none()
+        );
+        assert!(order(r#"{"orderedAt":"2026-12-22T10:00:00.000Z","orderedBy":"  "}"#).is_none());
+
+        // Waiting: no moment it was taken.
+        let waiting = order(base).unwrap();
+        assert_eq!(waiting.taken_at_ms, None);
+        assert!(waiting.waiting());
+        assert_eq!(
+            Some(waiting.ordered_at_ms),
+            parse_iso_ms("2026-12-22T10:00:00.000Z")
+        );
+
+        // Taken at a moment, no word said: that moment is read. (Whether
+        // such an order waits again is the updater's rule, on its last
+        // word — see account_directory.rs.)
+        let taken = order(&with(r#","takenAt":"2026-12-22T10:01:00.000Z""#)).unwrap();
+        assert_eq!(taken.taken_at_ms, parse_iso_ms("2026-12-22T10:01:00.000Z"));
+        assert!(!taken.waiting());
+        // "Taken", at a moment that does not read: still not waiting.
+        let unreadable = order(&with(r#","takenAt":"whenever""#)).unwrap();
+        assert_eq!(unreadable.taken_at_ms, Some(0));
+        assert!(!unreadable.waiting());
+        // "Taken: null" is the server's way of saying not taken.
+        assert!(order(&with(r#","takenAt":null"#)).unwrap().waiting());
+
+        // A version that is not one is not shown; the order still is.
+        assert_eq!(order(&with(r#","version":"soon""#)).unwrap().version, None);
+        assert_eq!(
+            order(&with(r#","version":"0.17.2""#))
+                .unwrap()
+                .version
+                .as_deref(),
+            Some("0.17.2")
+        );
+        // A state is one of the six words, or not shown.
+        for state in UPDATE_STATES {
+            assert_eq!(
+                order(&with(&format!(r#","state":"{state}""#)))
+                    .unwrap()
+                    .state
+                    .as_deref(),
+                Some(state)
+            );
+        }
+        assert_eq!(order(&with(r#","state":"rebooting""#)).unwrap().state, None);
+        // That machine's own text: shown as text, never longer than the
+        // rule (the window shows it; nothing runs it).
+        let long = order(&with(&format!(r#","note":"{}""#, "n".repeat(500)))).unwrap();
+        assert_eq!(long.note.as_deref().map(str::len), Some(200));
+        assert_eq!(order(&with(r#","note":null"#)).unwrap().note, None);
     }
 
     /// One canned tracker exchange: reads a full HTTP/1.1 request (headers

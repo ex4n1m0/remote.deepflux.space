@@ -163,6 +163,12 @@ export const api = {
     invoke("account_signup", { userName, password, displayName }),
   accountLogout: (): Promise<void> => invoke("account_logout"),
 
+  // ADR-026: order an update for another machine of the account — the
+  // machine page's Update press. It returns once the account server took
+  // the order (or says why it did not); what that machine then says of it
+  // arrives with the machines list. `target` is its installation id.
+  accountOrderUpdate: (target: string): Promise<void> => invoke("account_order_update", { target }),
+
   // Human chat (ADR-013 D4/P3): humans-only E2E chat over the pinned
   // OnlyHumans protocol. ADR-020: the room is the account's own and starts
   // with the sign-in — there is no join or leave verb and no room word

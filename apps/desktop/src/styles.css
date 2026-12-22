@@ -635,6 +635,13 @@ html.pane-dragging body * {
   margin: 0 0 4px;
 }
 
+/* The head's presses (Screenshot, and ADR-026's Update), side by side. */
+.machine-presses {
+  display: flex;
+  gap: 8px;
+  flex: none;
+}
+
 .machine-head .muted {
   display: flex;
   align-items: center;

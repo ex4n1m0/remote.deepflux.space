@@ -248,17 +248,37 @@ export interface HumanRoomLog {
   message: string;
 }
 
+/** ADR-026: the last update order for a machine, as the account server
+ * keeps it — who made it and when, the version they had seen (shown, never
+ * used), and the machine's own last word on it. Times are Unix
+ * milliseconds; null until there is one. `state` is null until the machine
+ * said something. */
+export interface MachineUpdateOrder {
+  ordered_at_ms: number;
+  ordered_by: string;
+  version: string | null;
+  taken_at_ms: number | null;
+  state: "taken" | "downloading" | "installing" | "done" | "failed" | "current" | null;
+  /** The version it reached, or why it stopped: that machine's own text. */
+  note: string | null;
+  reported_at_ms: number | null;
+}
+
 /** ADR-013 P2: one machine of the website account, as the heartbeat
  * thread's tracker poll reports it. `signaling_device_id` is the key its
  * talk goes by while the account's list names one (null = none: ADR-019
  * step 4 keeps the row, under its `installation_id`, for its assistant);
- * `is_self` keeps this machine's own row out of the rail's list. */
+ * `is_self` keeps this machine's own row out of the rail's list. ADR-026:
+ * `app_version` is what that machine's heartbeat last named (null from a
+ * Deeparzak from before the orders), and `update_order` its last order. */
 export interface AccountMachine {
   installation_id: string;
   label: string | null;
   last_seen_at_ms: number | null;
   signaling_device_id: string | null;
   is_self: boolean;
+  app_version: string | null;
+  update_order: MachineUpdateOrder | null;
 }
 
 /** Online window for the account directory's last-seen (mirrors the

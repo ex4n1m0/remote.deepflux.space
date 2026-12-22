@@ -34,6 +34,7 @@ import { Commander } from "./components/Commander";
 import { useUpdate } from "./hooks/useUpdate";
 import { useTheme } from "./hooks/useTheme";
 import { useCommander } from "./hooks/useCommander";
+import { useMachineUpdate } from "./hooks/useMachineUpdate";
 import { api } from "./ipc";
 import { ARZAK, readViewTab, THIS_PC, writeViewTab, type ViewTab } from "./viewTab";
 import { signInGate } from "./state/swarm";
@@ -179,6 +180,16 @@ export default function App() {
         }
       : null;
   const selected = machines.find((m) => m.key === selectedKey) ?? null;
+  // ADR-026: the picked machine's own row of the account's list — its
+  // version and its update order are there (a rail row keeps only what
+  // addresses a machine) — and, from them, its Update press and the word
+  // on its order. Never this machine: its own banner has the press.
+  const selectedAccount = selected
+    ? (accountDirectory.machines.find(
+        (m) => !m.is_self && m.installation_id === selected.installation,
+      ) ?? null)
+    : null;
+  const machineUpdate = useMachineUpdate(selectedAccount);
   // ADR-025: the Commander tabs' names are the rail's names (same
   // derivation); a machine key as words elsewhere ("This computer" when
   // none — the transfer lines say it that way).
@@ -399,24 +410,36 @@ export default function App() {
                     <p className="muted machine-meta">
                       <span className={`dot ${selected.online ? "on" : "off"}`} aria-hidden="true" />
                       <span>{selected.online ? "online" : "offline"}</span>
+                      {selectedAccount?.app_version ? (
+                        <span>v{selectedAccount.app_version}</span>
+                      ) : null}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    className="ghost small"
-                    disabled={shotBusy}
-                    onClick={() => {
-                      if (shotBusy) return;
-                      setShotBusy(true);
-                      setShotError(null);
-                      api
-                        .commanderScreenshot(selected.key === selfInstallationId ? null : selected.key)
-                        .catch((e) => setShotError(e instanceof Error ? e.message : String(e)))
-                        .finally(() => setShotBusy(false));
-                    }}
-                  >
-                    {shotBusy ? "Taking…" : "Screenshot"}
-                  </button>
+                  <div className="machine-presses">
+                    <button
+                      type="button"
+                      className="ghost small"
+                      disabled={shotBusy}
+                      onClick={() => {
+                        if (shotBusy) return;
+                        setShotBusy(true);
+                        setShotError(null);
+                        api
+                          .commanderScreenshot(selected.key === selfInstallationId ? null : selected.key)
+                          .catch((e) => setShotError(e instanceof Error ? e.message : String(e)))
+                          .finally(() => setShotBusy(false));
+                      }}
+                    >
+                      {shotBusy ? "Taking…" : "Screenshot"}
+                    </button>
+                    {/* ADR-026: order an update for this machine — it
+                     * updates at once, with nobody at it. */}
+                    {selectedAccount && machineUpdate.view.press ? (
+                      <button type="button" className="ghost small" onClick={machineUpdate.order}>
+                        Update
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               ) : (
                 <div className="machine-head">
@@ -426,6 +449,20 @@ export default function App() {
               {shotError ? (
                 <p className="form-error" role="alert">
                   {shotError}
+                </p>
+              ) : null}
+              {/* ADR-026: what the picked machine's order stands at — its own
+               * word, or why the press was refused. */}
+              {machineUpdate.error ? (
+                <p className="form-error" role="alert">
+                  {machineUpdate.error}
+                </p>
+              ) : machineUpdate.view.line ? (
+                <p
+                  className={machineUpdate.view.tone === "error" ? "form-error" : "muted machine-meta"}
+                  role={machineUpdate.view.tone === "error" ? "alert" : "status"}
+                >
+                  {machineUpdate.view.line}
                 </p>
               ) : null}
 

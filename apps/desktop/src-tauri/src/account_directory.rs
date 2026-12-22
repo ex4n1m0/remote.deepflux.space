@@ -45,6 +45,52 @@ pub struct AccountMachineDto {
     pub chat_peer_id: Option<String>,
     #[serde(skip)]
     pub chat_peer_proof: Option<String>,
+    /// ADR-026: the app version this machine's heartbeat last named. None
+    /// until it did (a machine on a build from before the orders).
+    pub app_version: Option<String>,
+    /// ADR-026: the last update order for this machine — None until one was
+    /// made. It waits while [`MachineUpdateOrderDto::taken_at_ms`] is None:
+    /// the machine it is for reads it off its own row and acts on it.
+    pub update_order: Option<MachineUpdateOrderDto>,
+}
+
+/// An update order for one machine of the account (ADR-026), as the account
+/// server keeps it: who ordered it, when, and the version they had seen —
+/// shown, never used — then the machine's own words on it.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct MachineUpdateOrderDto {
+    /// Unix time in milliseconds.
+    pub ordered_at_ms: u64,
+    /// The ordering machine's installation id.
+    pub ordered_by: String,
+    /// The version the ordering machine had seen. None when it said none.
+    pub version: Option<String>,
+    /// When the machine said it took the order; None while it waits.
+    pub taken_at_ms: Option<u64>,
+    /// The machine's last word: taken | downloading | installing | done |
+    /// failed | current. None until it said one.
+    pub state: Option<String>,
+    /// The version it reached, or why it stopped: that machine's own text.
+    pub note: Option<String>,
+    /// Unix time in milliseconds; None until it said one.
+    pub reported_at_ms: Option<u64>,
+}
+
+impl MachineUpdateOrderDto {
+    /// Waiting for the machine it is for. An order no word was said of
+    /// waits while it was never taken. One left at "taken" or "downloading"
+    /// waits again: the app may have been closed behind that word, and its
+    /// memory of the order went with it — the machine takes it again and
+    /// goes on from where its updater is (while the app lives, the same
+    /// order starts nothing twice). Any other word ends it: by "installing"
+    /// the install is the scheduler's, and an answer is an answer.
+    pub fn waiting(&self) -> bool {
+        match self.state.as_deref() {
+            None => self.taken_at_ms.is_none(),
+            Some("taken" | "downloading") => true,
+            Some(_) => false,
+        }
+    }
 }
 
 /// One read of the directory: the rows, and the room they belong to.
@@ -55,6 +101,13 @@ struct Snapshot {
 }
 
 impl AccountMachineDto {
+    /// ADR-026: the update order waiting for this machine — one made and
+    /// not yet taken, or one left at a word the app may have died behind
+    /// ([`MachineUpdateOrderDto::waiting`]). None once it is installing or
+    /// answered: the scheduler has it by then, and an answer is an answer.
+    pub fn waiting_order(&self) -> Option<&MachineUpdateOrderDto> {
+        self.update_order.as_ref().filter(|order| order.waiting())
+    }
     /// ADR-019 step 4: the key of a machine — what addresses it, and what
     /// its conversation is stored under. Its device code while it shares
     /// one; a machine that shares no screen is addressed by its
@@ -309,7 +362,55 @@ mod tests {
             room_id: room.map(str::to_owned),
             chat_peer_id: None,
             chat_peer_proof: None,
+            app_version: None,
+            update_order: None,
         }
+    }
+
+    #[test]
+    fn an_order_waits_until_it_is_taken_and_is_not_asked_for_again() {
+        let waiting = MachineUpdateOrderDto {
+            ordered_at_ms: 1,
+            ordered_by: "other-machine".to_owned(),
+            version: Some("0.17.2".to_owned()),
+            taken_at_ms: None,
+            state: None,
+            note: None,
+            reported_at_ms: None,
+        };
+        let mut mine = row("me", Some("ab"));
+        assert!(mine.waiting_order().is_none(), "no order, nothing waits");
+        mine.update_order = Some(waiting.clone());
+        assert_eq!(mine.waiting_order(), Some(&waiting));
+        // Taken, and said so: still one to take up again — the app may have
+        // been closed behind that word. (The updater holds the order while
+        // the app lives, so the same one starts nothing twice.)
+        for state in ["taken", "downloading"] {
+            mine.update_order = Some(MachineUpdateOrderDto {
+                taken_at_ms: Some(2),
+                state: Some(state.to_owned()),
+                ..waiting.clone()
+            });
+            assert_eq!(mine.waiting_order(), mine.update_order.as_ref(), "{state}");
+        }
+        // Ended — installing is the scheduler's by then, and the other
+        // three are answers: none of them is asked for again.
+        for state in ["installing", "done", "failed", "current"] {
+            mine.update_order = Some(MachineUpdateOrderDto {
+                taken_at_ms: Some(2),
+                state: Some(state.to_owned()),
+                ..waiting.clone()
+            });
+            assert!(mine.waiting_order().is_none(), "{state}");
+        }
+        // An answer that landed without the "taken" before it (that one was
+        // lost): the order is answered, not waiting.
+        mine.update_order = Some(MachineUpdateOrderDto {
+            taken_at_ms: None,
+            state: Some("current".to_owned()),
+            ..waiting.clone()
+        });
+        assert!(mine.waiting_order().is_none());
     }
 
     /// `chat_peer_of` on its own thread, under a time limit: its first
