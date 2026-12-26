@@ -2657,7 +2657,7 @@ dependencies = [
 
 [[package]]
 name = "input-windows"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4664,6 +4664,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "rustls-pki-types",
+ "rustls-platform-verifier",
  "slab",
  "thiserror 2.0.21",
  "tinyvec",
@@ -4851,18 +4852,22 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "remote-desktop-app"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
  "ed25519-dalek 2.2.0",
  "getrandom 0.3.3",
+ "if-addrs",
  "image",
  "input-windows",
  "modelswarm-identity",
  "native-tls",
  "onlyhumans_core",
+ "quinn",
+ "rcgen",
  "rmcp",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5049,7 +5054,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d41d731c7d2f962d1ccc364cec258de3c0e93b38c2fb3ba97ac74513048d634"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
