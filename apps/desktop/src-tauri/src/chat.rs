@@ -452,6 +452,12 @@ pub(crate) const ANSWER_TO_ASSISTANT: &str = "agent-answer";
 /// review: the first cut kept it as an ARRIVAL of theirs, and a fleet read
 /// its own "was not sent" back as an answer — status `ok`).
 pub(crate) const ASK_NOT_SENT: &str = "agent-unsent";
+/// 2026-12-26 (the private chat): the line that closes a PERSON's direct
+/// line to a machine's person which never went out — the same honest
+/// words as an ask's ([`NOT_SENT_PREFIX`]), under the line's id, shown in
+/// the pane it was typed in. The agent's box shows its own closes; this
+/// one is the private chat's, and no agent tool may read it.
+pub(crate) const HUMAN_NOT_SENT: &str = "human-unsent";
 /// How such a line begins.
 pub(crate) const NOT_SENT_PREFIX: &str = "was not sent: ";
 
@@ -502,20 +508,31 @@ pub fn record_line(
     body: &str,
     fleet_call_id: Option<String>,
 ) -> ChatLine {
-    let now = now_ms();
-    let line = ChatLine {
-        id: next_line_id(now),
-        ts_ms: now,
-        sender: format!("peer-{sender}"),
-        body: body.to_owned(),
-        fleet_call_id,
-    };
+    let line = arrival_line(sender, body, fleet_call_id, now_ms());
     append_history(app, peer, line.clone());
     let _ = app.emit(
         "engine://chat",
         json!({ "peer": peer.trim().to_lowercase(), "id": line.id, "ts_ms": line.ts_ms, "sender": sender, "body": body }),
     );
     line
+}
+
+/// [`record_line`]'s line as it is stored (pure core): the wire's word
+/// with `peer-` in front — the one perspective rule for every arrival, an
+/// agent's answer and a person's private line alike.
+pub(crate) fn arrival_line(
+    sender: &str,
+    body: &str,
+    fleet_call_id: Option<String>,
+    now: u64,
+) -> ChatLine {
+    ChatLine {
+        id: next_line_id(now),
+        ts_ms: now,
+        sender: format!("peer-{sender}"),
+        body: body.to_owned(),
+        fleet_call_id,
+    }
 }
 
 /// Outgoing line (this machine's user or agent) → store.
@@ -572,8 +589,34 @@ pub(crate) fn not_sent_body(reason: &str) -> String {
 /// [`record_unsent`]'s line (pure core) — the ONE shape of that line, for
 /// the store and for every reader's test.
 pub(crate) fn unsent_line(call: &str, reason: &str, now: u64) -> ChatLine {
-    let mut line = own_line(ASK_NOT_SENT, &not_sent_body(reason), Some(call.to_owned()));
+    unsent_line_as(ASK_NOT_SENT, call, reason, now)
+}
+
+/// 2026-12-26 (the private chat): [`record_unsent_person`]'s line (pure
+/// core) — the same ONE shape, said in the private chat's own word
+/// ([`HUMAN_NOT_SENT`]) so it shows where the line was typed, never in
+/// the agent's box.
+pub(crate) fn person_unsent_line(call: &str, reason: &str, now: u64) -> ChatLine {
+    unsent_line_as(HUMAN_NOT_SENT, call, reason, now)
+}
+
+/// A line that closes what THIS machine sent and never went out (pure
+/// core): the one honest body ([`not_sent_body`]) under the sender that
+/// says which pane it belongs to — the ask's word or the person's.
+fn unsent_line_as(sender: &str, call: &str, reason: &str, now: u64) -> ChatLine {
+    let mut line = own_line(sender, &not_sent_body(reason), Some(call.to_owned()));
     line.ts_ms = now;
+    line
+}
+
+/// 2026-12-26 (the private chat): a person's direct line never went out,
+/// for `reason` (one of [`crate::human_dm`]'s `NOT_SENT_*` lines) — it is
+/// closed in the conversation of the machine it was for, under the line's
+/// id, and told to the window as it is kept.
+pub fn record_unsent_person(app: &AppHandle, peer: &str, reason: &str, call: &str) -> ChatLine {
+    let line = person_unsent_line(call, reason, now_ms());
+    append_history(app, peer, line.clone());
+    tell_outgoing(app, peer, &line);
     line
 }
 
@@ -873,6 +916,55 @@ mod tests {
             !imitates_a_refusal("send me the report that was not sent: x"),
             "the words in the middle of a sentence are an instruction"
         );
+    }
+
+    /// 2026-12-26 (the private chat): an arriving person's line is stored as
+    /// the FAR side's — `peer-user`, whoever's pane reads it — and carries
+    /// the line's id, so a frame the hub delivers again is recognised by
+    /// the conversation that already keeps it.
+    #[test]
+    fn a_persons_private_line_arrives_as_theirs_under_its_id() {
+        let line = arrival_line(
+            "user",
+            "hi",
+            Some("humandm-1-0".to_owned()),
+            1_760_000_000_000,
+        );
+        assert_eq!(line.sender, "peer-user");
+        assert_eq!(line.body, "hi");
+        assert_eq!(line.fleet_call_id.as_deref(), Some("humandm-1-0"));
+        assert!(line_carries(std::slice::from_ref(&line), "humandm-1-0"));
+        assert!(
+            !line_carries(std::slice::from_ref(&line), "humandm-2-0"),
+            "another line's id"
+        );
+        // The agent's answer keeps its own word — one rule, each kind its
+        // own sender.
+        assert_eq!(arrival_line("agent", "done", None, 2).sender, "peer-agent");
+    }
+
+    /// 2026-12-26 (the private chat): the line that closes a person's
+    /// never-sent line is the ONE honest shape, in the private chat's own
+    /// word — never the agent box's, which shows its own closes.
+    #[test]
+    fn a_persons_line_that_never_went_out_closes_in_the_private_chats_word() {
+        let closed = person_unsent_line(
+            "humandm-1760000000000-1",
+            "that machine was not reached while the line waited for it",
+            2,
+        );
+        assert_eq!(closed.sender, HUMAN_NOT_SENT);
+        assert_eq!(
+            closed.fleet_call_id.as_deref(),
+            Some("humandm-1760000000000-1")
+        );
+        assert_eq!(
+            closed.body,
+            "was not sent: that machine was not reached while the line waited for it"
+        );
+        assert_ne!(closed.sender, ASK_NOT_SENT, "the agent's box shows its own");
+        // An ask's close keeps its own word as it was.
+        assert_eq!(unsent_line("agentdm-1-0", "why", 3).sender, ASK_NOT_SENT);
     }
 
     #[test]

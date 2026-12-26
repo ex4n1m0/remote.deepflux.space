@@ -420,11 +420,12 @@ describe("AgentChat", () => {
   it("carries only the agent traffic and always sends with the agent flag", () => {
     const chat = chatBinding(mixed);
     render(<AgentChat name="Office" chat={chat} />);
-    expect(screen.getByText("Office's agent")).toBeTruthy();
+    // The owner's title for the pane (2026-12-26): the machine's own Arzak.
+    expect(screen.getByText("Arzak on Office")).toBeTruthy();
     expect(screen.getByText("you → their agent")).toBeTruthy();
     expect(screen.getByText("their agent")).toBeTruthy();
     expect(screen.getByText("done, freed 3 GB")).toBeTruthy();
-    // A person's lines are not the box's (they have no box any more).
+    // A person's lines are not the box's (they have their own pane).
     expect(screen.queryByText("hi mom")).toBeNull();
     expect(screen.queryByText("hello dear")).toBeNull();
     type("empty the recycle bin");

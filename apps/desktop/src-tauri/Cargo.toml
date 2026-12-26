@@ -128,7 +128,10 @@ getrandom = { workspace = true }
 # agent. Official Tier-1 Rust SDK; runs on its own tokio current-thread
 # runtime inside the app.
 rmcp = { version = "=3.6.0", default-features = false, features = ["server", "transport-io", "macros"] }
-tokio = { workspace = true }
+# The MCP bridge runs on a current-thread runtime; the Commander's direct
+# path (ADR-027) drives quinn's sockets on a multi-thread one, which needs
+# the net feature the workspace's list does not carry.
+tokio = { workspace = true, features = ["net"] }
 # Base64 for MCP image content (screenshot JPEGs).
 base64 = { workspace = true }
 # Assistant provider client (ADR-005): OpenAI-compatible chat completions.
@@ -151,4 +154,15 @@ argon2 = "0.5.3"
 # uses — the helper cannot express a redirect policy, and the MSP1
 # Authorization header must never be re-sent cross-host by a 3xx.
 native-tls = { workspace = true }
+# ADR-027 (the Commander's direct path, Phase 1): QUIC between two
+# computers of one account. The stack is already in the tree through the
+# chat's libp2p (quinn 0.11.12 in the lock); quinn brings its rustls-ring
+# provider, and the direct dep names the ring provider explicitly so this
+# crate does not lean on quinn's feature choices. rcgen makes the
+# throwaway transport-sealing certificate; if-addrs lists this machine's
+# adapter addresses.
+quinn = "0.11"
+rustls = { version = "0.23", features = ["ring"] }
+rcgen = "0.13"
+if-addrs = "0.15"
 

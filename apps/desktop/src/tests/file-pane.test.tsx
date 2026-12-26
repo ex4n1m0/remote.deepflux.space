@@ -70,6 +70,7 @@ const job = (id: string, over: Partial<CommanderJob> = {}): CommanderJob => ({
   doneBytes: 1572864,
   rateBytesPerSec: 262144,
   current: "C:\\big\\file.iso",
+  via: null,
   error: null,
   createdMs: 1000,
   conflicts: [],

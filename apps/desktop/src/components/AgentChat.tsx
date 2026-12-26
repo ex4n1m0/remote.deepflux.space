@@ -1,12 +1,14 @@
 /** Agent chat box: YOUR line to the peer machine's agent, and its replies —
  * in its own box, separate from the human chat. (The code's name for it is
  * the assistant; in the window it is the agent, by the owner's word of
- * 2026-12-19.) It is on a machine's page whenever this machine's room chat
- * is up: the message then travels as a direct message between the two chat
- * nodes (ADR-019 step 3; ADR-020: there is no screen session any more). A
- * message that could not be sent says so under the box, and the text comes
- * back. Give the agent instructions; it executes them ON that machine and
- * answers here.
+ * 2026-12-19.) Since the owner's design of 2026-12-26 it is the RIGHT pane
+ * of a machine's view — titled "Arzak on <machine name>", beside the
+ * private chat with that machine's person in the center. It is there
+ * whenever this machine's room chat is up: the message then travels as a
+ * direct message between the two chat nodes (ADR-019 step 3; ADR-020:
+ * there is no screen session any more). A message that could not be sent
+ * says so under the box, and the text comes back. Give the agent
+ * instructions; it executes them ON that machine and answers here.
  *
  * ADR-019 step 4: the box also shows what the OTHER side's agent asked
  * THIS machine's agent, and its answer — said to be the agents', never as
@@ -101,7 +103,9 @@ export function AgentChat({
       <header className="agent-box-head">
         <span className="agent-box-title" title={`Runs on ${name ?? "that machine"} — it executes there and answers here`}>
           <Icon name="bot" />
-          {name ? `${name}'s agent` : "Their agent"}
+          {/* The owner's title for the pane (2026-12-26): the machine's own
+              Arzak, as the right pane of its view. */}
+          {name ? `Arzak on ${name}` : "Arzak"}
         </span>
       </header>
       <div className="conversation-log" ref={logRef}>

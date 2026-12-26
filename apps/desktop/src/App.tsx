@@ -1,15 +1,20 @@
 /** The shell (ADR-020): a simple agent app — one window, three panes. The
  * rail (left) lists the account's machines; the center column is the
  * account's human chat, or — when a machine is picked in the rail — that
- * machine's page (its name and online state, then the direct agent box for
- * it); the assistant panel stays on the right. Everything configurable
- * lives in the top menu bar (File / Config / Help).
+ * machine's view: its head (name, online state, Screenshot, Update) and
+ * the private chat with the person at it (the owner's design of
+ * 2026-12-26: a machine pressed in the rail talks to its PERSON in the
+ * middle, and its Arzak is the right pane — the local Arzak shows while
+ * the group chat does). Everything configurable lives in the top menu bar
+ * (File / Config / Help).
  *
  * ADR-019: the window opens on the account sign-in card and nothing else
  * until the sign-in succeeds (`AccountGate`) — the machine joins the
  * account by itself. ADR-020: there is no second gate — a room is the
  * account's own, so the app opens on the account's chat as soon as the
- * sign-in is through. */
+ * sign-in is through. The panes stay MOUNTED while hidden (the Commander
+ * tab precedent): a switch of view never resets the group chat, its
+ * draft, or the local Arzak. */
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { useApp } from "./hooks/useApp";
@@ -20,6 +25,7 @@ import { useSwarm } from "./hooks/useSwarm";
 import { useHumanRooms } from "./hooks/useHumanRooms";
 import { MachinesRail, machinesFromAccount, type MachineRow } from "./components/MachinesRail";
 import { HumanRoomConversation } from "./components/HumanRoomConversation";
+import { PrivateChat } from "./components/PrivateChat";
 import { filesBlockedBy as machinesBehindFiles } from "./components/chatShare";
 import { MenuBar } from "./components/MenuBar";
 import { ConfigDialog } from "./components/ConfigDialog";
@@ -214,14 +220,18 @@ export default function App() {
       setView(ARZAK);
     }
   }, [accountDirectory.loaded, machines, view]);
-  // Landing with machines but no selection: open the first one — the
-  // center column should never be an empty "pick something" screen when
-  // there is an obvious page to show.
+  // The owner's design of 2026-12-26: no machine is picked by landing —
+  // the app opens on the group chat, and a machine's view is entered only
+  // by a press. A picked machine that leaves the account is nobody's to
+  // show: back to the group view, once the directory is in (before that
+  // the list is simply not in yet, not empty).
   useEffect(() => {
-    if (selectedKey === null && machines.length > 0) {
-      setSelectedKey(machines[0].key);
+    if (!accountDirectory.loaded) return;
+    if (selectedKey !== null && !machines.some((m) => m.key === selectedKey)) {
+      setSelectedKey(null);
+      setHumanRoomOpen(true);
     }
-  });
+  }, [accountDirectory.loaded, machines, selectedKey]);
 
   // ADR-019 step 3: what the picked machine's page carries. A machine of
   // this account answers its agent box — a direct message over the
@@ -274,6 +284,10 @@ export default function App() {
     humanRoomOpen &&
     (accountSignedIn ||
       (humanRooms.state === null ? bridgePresent : humanRooms.state.room_set));
+  // The owner's design of 2026-12-26: a machine's view is a machine picked
+  // AND the group chat not showing; the group view is everything else. It
+  // decides which pane each column shows — the other stays mounted.
+  const machineView = !roomViewOpen && selected !== null;
 
   // ADR-025: the strip — Arzak, then this computer's Commander tab, then
   // one per other machine of the account (the rail's rows: same names,
@@ -401,21 +415,26 @@ export default function App() {
         />
 
         <section className="center" aria-label="Selected machine" ref={chatRef}>
-          {/* ADR-013 D4/P3: the humans-only E2E room conversation replaces
-           * the machine page while the user is viewing the room (ADR-019:
-           * open by default — the room is the main view; the rail's chat
-           * icon brings it back). Picking a machine switches back. */}
-          {roomViewOpen ? (
+          {/* ADR-013 D4/P3, the owner's design of 2026-12-26: the group
+           * chat is mounted from the sign-in on and STAYS mounted while a
+           * machine's view shows — hidden, not unmounted, so a switch of
+           * view never resets its lines or its draft. The rail's top tile
+           * brings it back; Close puts it away until then. */}
+          <div className="pane-slot" hidden={!roomViewOpen}>
             <HumanRoomConversation
               rooms={humanRooms}
               onClose={() => setHumanRoomOpen(false)}
               filesBlockedBy={filesBlockedBy}
             />
-          ) : (
-            <>
-              {/* The picked machine's page: its name and state, then the
-               * direct agent box for it. */}
-              {selected ? (
+          </div>
+          {/* The machine view: the picked machine's head (exactly as it
+           * always was) and the private chat with the person at it — or,
+           * with nothing picked, the one line that says to pick (the app
+           * opens on the group chat; Close with nothing picked lands
+           * here). */}
+          <div className="pane-slot" hidden={roomViewOpen}>
+            {selected ? (
+              <>
                 <div className="machine-head">
                   <div className="machine-title">
                     <h2>{selected.name}</h2>
@@ -453,47 +472,80 @@ export default function App() {
                     ) : null}
                   </div>
                 </div>
-              ) : (
-                <div className="machine-head">
-                  <h2>Pick a machine</h2>
-                </div>
-              )}
-              {shotError ? (
-                <p className="form-error" role="alert">
-                  {shotError}
-                </p>
-              ) : null}
-              {/* ADR-026: what the picked machine's order stands at — its own
-               * word, or why the press was refused. */}
-              {machineUpdate.error ? (
-                <p className="form-error" role="alert">
-                  {machineUpdate.error}
-                </p>
-              ) : machineUpdate.view.line ? (
-                <p
-                  className={machineUpdate.view.tone === "error" ? "form-error" : "muted machine-meta"}
-                  role={machineUpdate.view.tone === "error" ? "alert" : "status"}
-                >
-                  {machineUpdate.view.line}
-                </p>
-              ) : null}
-
-              {/* The agent box. A machine of this account answers it over
-               * the account's chat (ADR-019 step 3); until this machine's
-               * chat is up, one line says so. */}
-              {selected && talk?.kind === "agent" ? (
-                <AgentChat name={selected.name} chat={chat} />
-              ) : null}
-              {selected && talk?.kind === "waiting" ? (
-                <p className="muted machine-meta" role="status">
-                  {selected.name} {TALK_WAITING}
-                </p>
-              ) : null}
-            </>
-          )}
+                {shotError ? (
+                  <p className="form-error" role="alert">
+                    {shotError}
+                  </p>
+                ) : null}
+                {/* ADR-026: what the picked machine's order stands at — its own
+                 * word, or why the press was refused. */}
+                {machineUpdate.error ? (
+                  <p className="form-error" role="alert">
+                    {machineUpdate.error}
+                  </p>
+                ) : machineUpdate.view.line ? (
+                  <p
+                    className={machineUpdate.view.tone === "error" ? "form-error" : "muted machine-meta"}
+                    role={machineUpdate.view.tone === "error" ? "alert" : "status"}
+                  >
+                    {machineUpdate.view.line}
+                  </p>
+                ) : null}
+                {/* The private chat with that machine's person (the owner's
+                 * design of 2026-12-26): text and emoji only, live delivery
+                 * only — the pane says what it waits for while this
+                 * machine's room chat cannot carry a line. */}
+                {/* Keyed by the machine: a draft is one person's words to
+                 * one machine's person, never carried into another's pane
+                 * (a review finding of 2026-12-26 — the Arzak pane in the
+                 * right column is keyed the same). */}
+                <PrivateChat
+                  key={selected.key}
+                  name={selected.name}
+                  chat={chat}
+                  roomChatUp={roomChatUp}
+                />
+              </>
+            ) : (
+              <div className="machine-head">
+                <h2>Pick a machine</h2>
+              </div>
+            )}
+          </div>
         </section>
 
-        <AssistantPanel assistant={assistant} ref={agentRef} />
+        {/* The right column holds one of two panes (the owner's design of
+         * 2026-12-26): the group view's is THIS machine's Arzak; a machine
+         * view's is THAT machine's Arzak — the same agent box the machine
+         * page carried, moved over. The other stays mounted, hidden, so a
+         * switch of view never resets either; the divider sizes the column
+         * whatever pane it holds. */}
+        <div
+          className="agent-column"
+          // The divider measures this column whatever pane it holds; the
+          // callback keeps the ref's wide type (HTMLElement, as the
+          // AssistantPanel's own ref was).
+          ref={(el) => {
+            agentRef.current = el;
+          }}
+        >
+          <div className="pane-slot" hidden={machineView}>
+            <AssistantPanel assistant={assistant} />
+          </div>
+          {selected && talk?.kind === "agent" ? (
+            <div className="pane-slot" hidden={!machineView}>
+              <AgentChat key={selected.key} name={selected.name} chat={chat} />
+            </div>
+          ) : null}
+          {/* A machine of this account answers its agent box over the
+           * account's chat (ADR-019 step 3); until this machine's chat is
+           * up, one line says so in the column's place. */}
+          {selected && talk?.kind === "waiting" && machineView ? (
+            <p className="muted machine-meta" role="status">
+              {selected.name} {TALK_WAITING}
+            </p>
+          ) : null}
+        </div>
         {/* In the gap between the two panes (it takes no column of its own,
             so the panes sit exactly where they did). */}
         <PaneDivider

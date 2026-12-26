@@ -27,8 +27,12 @@ use std::path::{Path, PathBuf};
 /// coupling — the separation is structural, so the agent code simply never
 /// names it. `onlyhumans` covers the pinned crate; `rooms_*`/`human-chat://`
 /// cover the Tauri command/event surface; `HumanRoom` covers the UI/DTO types.
+/// 2026-12-26 (the private chat): `human_dm`/`DeepMulti-human` cover the
+/// person's direct lines the same way — no agent tool may read or post one.
 const FORBIDDEN_TOKENS: &[&str] = &[
     "human_chat",
+    "human_dm",
+    "DeepMulti-human",
     "onlyhumans",
     "rooms_join",
     "rooms_send",
@@ -271,5 +275,50 @@ fn the_direct_message_module_never_touches_the_room() {
     assert!(
         violations.is_empty(),
         "a direct message to an agent is never carried into or out of a room; found:\n{violations:#?}"
+    );
+}
+
+/// 2026-12-26 (the private chat) — the person's direct lines are walled off
+/// from the agent layer the other way around too: the module that carries
+/// them talks to no room (its own `Ctrl::HumanDm` is its only way out) and
+/// never names the agent layer at all — no wake, no refusal, no tool of
+/// its own. A comment may explain; the module's tests may pin the
+/// mutual drop against the ask path's reader, so the walk ends at the
+/// test module.
+#[test]
+fn the_person_direct_message_module_wakes_no_agent_and_touches_no_room() {
+    let path = manifest_src().join("human_dm.rs");
+    let text = std::fs::read_to_string(&path).expect("human_dm.rs");
+    let mut violations = Vec::new();
+    for (lineno, line) in text.lines().enumerate() {
+        let code = line.trim_start();
+        if code.starts_with("//") {
+            continue; // a comment may explain
+        }
+        if code == "#[cfg(test)]" {
+            break; // the pins against the ask path's reader live below it
+        }
+        for token in [
+            "Ctrl::Send",
+            "Ctrl::Join",
+            "Ctrl::Rotate",
+            "Ctrl::Leave",
+            "Ctrl::Rename",
+            "Command::",
+            "HUMAN_ROOM",
+            "rooms_join",
+            "rooms_send",
+            "crate::agent",
+            "agent_dm",
+        ] {
+            if line.contains(token) {
+                violations.push(format!("{}:{}: {token}", path.display(), lineno + 1));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "a person's direct line wakes no agent and is never carried into or out of a \
+         room; found:\n{violations:#?}"
     );
 }

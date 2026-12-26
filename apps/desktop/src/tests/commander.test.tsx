@@ -16,7 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import App from "../App";
 import { VIEW_STORAGE_KEY, parseViewTab, sameTab, viewTabId, writeViewTab } from "../viewTab";
-import type { AccountMachine, HumanRoomState, Settings, SwarmState } from "../types";
+import type { AccountMachine, CommanderJob, HumanRoomState, Settings, SwarmState } from "../types";
 
 // A controllable event bus (the machine-talk doctrine): every listener the
 // hooks install lands here, so a test can push a commander:// event the way
@@ -326,6 +326,57 @@ describe("the file-service switch (ADR-025 Trust)", () => {
     // The settings are snake_case on the wire: a camelCase key (the field's
     // old `fileService`) is one Rust ignores.
     expect(Object.keys(patch).filter((key) => key !== key.toLowerCase())).toEqual([]);
+  });
+});
+
+describe("the direct path's words (ADR-027)", () => {
+  /** A job as Rust names it on the wire, `via` and all. */
+  const job = (id: string, via: "direct" | "relay" | null): CommanderJob => ({
+    id,
+    kind: "copy",
+    srcMachine: null,
+    dstMachine: "11275e319b21a48c",
+    state: "transferring",
+    items: ["C:\\from"],
+    dstDir: "C:\\to",
+    totalFiles: 2,
+    doneFiles: 1,
+    totalBytes: 200,
+    doneBytes: 100,
+    rateBytesPerSec: 10,
+    current: "big.bin",
+    via,
+    error: null,
+    createdMs: Date.now(),
+    conflicts: [],
+  });
+
+  it("a transfer's row says which way the copy goes: direct, or through the relay", async () => {
+    await openApp();
+    fireEvent.click(screen.getByRole("tab", { name: "Commander · This PC" }));
+    // Three jobs pushed the way Rust does: one direct, one relayed, one
+    // local — the local one's row says nothing of the way.
+    act(() =>
+      emit("commander://jobs", [job("j1", "direct"), job("j2", "relay"), job("j3", null)]),
+    );
+    const rows = await screen.findAllByRole("listitem");
+    expect(rows).toHaveLength(3);
+    expect(within(rows[0]).getByText("direct")).toBeTruthy();
+    expect(within(rows[1]).getByText("relay")).toBeTruthy();
+    // A local-side job (via null) shows no word at all.
+    expect(within(rows[2]).queryByText("direct")).toBeNull();
+    expect(within(rows[2]).queryByText("relay")).toBeNull();
+  });
+
+  it("a machine served over a live direct connection says so on its pane", async () => {
+    answers.commander_peers = () => [
+      { machine: "11275e319b21a48c", state: "direct", detail: null },
+    ];
+    await openApp();
+    fireEvent.click(screen.getByRole("tab", { name: "Commander · LAPTOP" }));
+    await screen.findAllByRole("listbox");
+    const chip = document.querySelector(".fpane .chip") as HTMLElement;
+    expect(chip.textContent).toBe("Direct");
   });
 });
 

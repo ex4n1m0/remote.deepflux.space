@@ -15,10 +15,14 @@
 //! * [`service`] — the file service another computer's Commander talks to.
 //! * [`relay`] — the path between two computers: the account server's
 //!   ticket, and the relay's streams.
+//! * [`direct`] — the fast path between two computers of one account
+//!   (ADR-027): QUIC over the same network or IPv6, negotiated over the
+//!   relay, the relay kept as the always-works fallback.
 //!
 //! File bytes, tickets and keys never cross the IPC: the window sees
 //! names, sizes and progress.
 
+pub mod direct;
 pub mod engine;
 pub mod host;
 pub mod journal;

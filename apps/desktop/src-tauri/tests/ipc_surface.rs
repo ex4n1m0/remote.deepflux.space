@@ -479,6 +479,7 @@ fn commander_results_carry_metadata_only() {
         done_bytes: 4444,
         rate_bytes_per_sec: 1024,
         current: Some("notes.txt".to_owned()),
+        via: None,
         error: None,
         created_ms: 1_700_000_000_000,
         conflicts: vec![Conflict {

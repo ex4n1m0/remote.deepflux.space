@@ -341,11 +341,12 @@ pub struct ChatSendArgs {
 }
 
 /// Send one chat message to a machine: to its assistant, over the room's
-/// chat (ADR-019 steps 3 and 4). ADR-020: the live-session wire and the
-/// sealed inbox were removed with the engine — a plain line to one
-/// machine has no transport left (the account's human chat is the room's,
-/// `human_chat`), and an assistant ask reaches only a machine of this
-/// room whose chat is up.
+/// chat (ADR-019 steps 3 and 4), or — 2026-12-26, the owner's private
+/// chat — a plain line to the PERSON at it, over the same direct channel
+/// under a kind of its own (`human_dm`). ADR-020: the live-session wire
+/// and the sealed inbox were removed with the engine; an assistant ask
+/// and a person's line both reach only a machine of this room whose chat
+/// is up — one that cannot land is closed honestly, never queued.
 #[tauri::command]
 pub fn chat_send(app: AppHandle, args: ChatSendArgs) -> CmdResult<()> {
     let text = args.text.trim();
@@ -383,13 +384,13 @@ pub fn chat_send(app: AppHandle, args: ChatSendArgs) -> CmdResult<()> {
                 .to_owned(),
         );
     }
-    // A plain line to the PERSON at one machine: the session wire and the
-    // sealed inbox are gone (ADR-020). The account's human chat is the
-    // room's conversation — said plainly, not as a send that never lands.
-    Err(
-        "direct machine-to-machine chat is no longer available — use the account's room chat"
-            .to_owned(),
-    )
+    // A plain line to the PERSON at one machine: the private chat (the
+    // owner's design of 2026-12-26) — the same direct channel an ask
+    // travels, under a kind of its own, a person-to-person line that wakes
+    // nothing. Live delivery only: it goes once both machines' chats are
+    // up, and one that cannot land is closed in the conversation by the
+    // honest "was not sent" line — nothing is queued for later.
+    crate::human_dm::send_person(&app, &key, text)
 }
 
 /// Chat history with one machine, by the key that addresses it.

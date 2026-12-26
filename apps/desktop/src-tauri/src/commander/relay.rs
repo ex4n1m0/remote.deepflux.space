@@ -11,15 +11,18 @@
 //! Nothing here trusts the relay for anything but carrying bytes: a
 //! hostile relay can only cut a connection, never stand in for a computer.
 
+use super::direct::Direct;
 use super::engine::link_error;
 use super::seal::Sealed;
 use super::service::{FileService, RemoteEndpoint};
 use super::wire::Rpc;
 use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -69,6 +72,11 @@ const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(30);
 /// a relay that drops every stream at once is not asked a ticket for
 /// twice a second.
 const SESSION_STEADY: Duration = Duration::from_secs(30);
+/// How long the direct path's negotiator waits before proposing again
+/// (ADR-027): a refusal or an unreachable list is tried once more on this
+/// cadence while the relay's connection lives — at most one proposal per
+/// computer per minute, as the trust section says.
+const NEGOTIATE_EVERY: Duration = Duration::from_secs(60);
 /// This computer's own connection ids start here. The relay numbers the
 /// connections it hands out from 1, and it does not answer a call on an
 /// id it already has: the caller would wait out its whole timeout.
@@ -540,7 +548,9 @@ impl Write for ConnWriter {
 
 /// What both sides bind the handshake to: the two tickets, the caller's
 /// first — the same bytes on both sides, whichever end is computing them.
-fn prologue(caller: &Ticket, answerer: &Ticket) -> Vec<u8> {
+/// The direct path binds its handshakes to the same two tickets by
+/// construction, through this same function.
+pub(crate) fn prologue(caller: &Ticket, answerer: &Ticket) -> Vec<u8> {
     Sha256::digest([caller.bytes().as_slice(), answerer.bytes().as_slice()].concat()).to_vec()
 }
 
@@ -550,6 +560,12 @@ pub struct Link {
     current: Mutex<Option<Arc<Inner>>>,
     options: Arc<LinkOptions>,
     keep: AtomicBool,
+    /// The ticket of every computer a connection was made to, exactly the
+    /// bytes the relay answered with: the direct path's dial pre-checks
+    /// the account against the one the relay connection proved (ADR-027).
+    /// The handshake itself binds to the two tickets that cross the
+    /// direct stream, so a stale one here never blocks a dial.
+    tickets: Mutex<HashMap<[u8; 32], Ticket>>,
 }
 
 impl Link {
@@ -1003,6 +1019,7 @@ impl Link {
             current: Mutex::new(Some(first)),
             options,
             keep: AtomicBool::new(true),
+            tickets: Mutex::new(HashMap::new()),
         });
         let (me, options) = (Arc::clone(&link), Arc::clone(&link.options));
         std::thread::spawn(move || {
@@ -1103,6 +1120,12 @@ impl Link {
             .is_some_and(|inner| inner.live.load(Ordering::SeqCst))
     }
 
+    /// The ticket the relay last answered for one computer, as the direct
+    /// path's dial pre-checks the account with (ADR-027).
+    pub fn ticket_of(&self, target: [u8; 32]) -> Option<Ticket> {
+        lock(&self.tickets).get(&target).copied()
+    }
+
     /// A sealed connection to another computer's file service, made now.
     /// A refusal that starts with the link's error means "not now" (the
     /// relay is not reached, or that computer is not online).
@@ -1163,6 +1186,9 @@ impl Link {
         if theirs.account != mine.account {
             return Err("That computer is not in this account".to_owned());
         }
+        // The ticket, remembered for the direct path's pre-check (see the
+        // field's doc): exactly the bytes this connection proved.
+        lock(&self.tickets).insert(target, theirs);
         let (static_key, expect, prologue) = (
             self.options.identity.static_key,
             super::seal::expected_static(&theirs.public_key)?,
@@ -1240,19 +1266,37 @@ impl Link {
     }
 }
 
-/// Another computer's files through the relay: the same calls as
-/// [`RemoteEndpoint`], over a connection the link makes — and makes again
-/// when it ends. One per computer, kept for as long as it is used: every
-/// listing, verb and job to that computer go over it.
-pub struct RelayedEndpoint {
+/// Another computer's files, over whichever path carries them (ADR-027):
+/// a live direct connection first, the relay's connection behind it —
+/// made and made again as ever, and the one path that always works. One
+/// per computer, kept for as long as it is used: every listing, verb and
+/// job to that computer go over one of its connections.
+///
+/// The swap is per call, so a file in flight finishes on the path it
+/// began on; the next call takes the better path that exists by then.
+/// While the relay's connection serves and no direct one is live, one
+/// background thread looks for a direct path; when a direct one dies,
+/// everything falls back to the relay silently, and the next relay call
+/// starts the looking again.
+pub struct PeerEndpoint {
     pub link: Arc<Link>,
+    pub direct: Arc<Direct>,
     pub target: [u8; 32],
     rpc: Mutex<Option<Arc<Rpc>>>,
+    /// Whether the one negotiator thread for this endpoint runs: shared
+    /// with the thread, which gives the place back however it ends.
+    negotiating: Arc<Mutex<bool>>,
+    /// Whether the window was last told "direct" for this computer, so it
+    /// is told "ready" again when the direct connection dies and the
+    /// relay's serves.
+    said_direct: AtomicBool,
 }
 
-impl Drop for RelayedEndpoint {
-    /// Nothing uses this connection any more: it ends here, and the other
-    /// computer is told (rather than left open at the relay).
+impl Drop for PeerEndpoint {
+    /// Nothing uses the relay's connection any more: it ends here, and the
+    /// other computer is told (rather than left open at the relay). A
+    /// direct connection this computer holds is the direct endpoint's own
+    /// to keep — a later endpoint to the same computer reuses it.
     fn drop(&mut self) {
         if let Some(rpc) = lock(&self.rpc).as_ref() {
             rpc.close();
@@ -1260,24 +1304,71 @@ impl Drop for RelayedEndpoint {
     }
 }
 
-impl RelayedEndpoint {
-    pub fn new(link: Arc<Link>, target: [u8; 32]) -> Arc<Self> {
+impl PeerEndpoint {
+    pub fn new(link: Arc<Link>, direct: Arc<Direct>, target: [u8; 32]) -> Arc<Self> {
         Arc::new(Self {
             link,
+            direct,
             target,
             rpc: Mutex::new(None),
+            negotiating: Arc::new(Mutex::new(false)),
+            said_direct: AtomicBool::new(false),
         })
     }
 
-    /// The connection, kept while it lives and made again when it does not.
+    /// The connection, whichever path: a live direct one first (the relay
+    /// is the fallback, not the other way), else the relay's, kept while
+    /// it lives and made again when it does not. When the relay's serves
+    /// and no direct one is live, one background thread negotiates a
+    /// direct path for this computer.
     pub fn rpc(&self) -> Result<Arc<Rpc>, String> {
-        let mut held = lock(&self.rpc);
-        if let Some(rpc) = held.as_ref().filter(|rpc| rpc.is_live()) {
-            return Ok(Arc::clone(rpc));
+        if let Some(direct) = self.direct.rpc_of(self.target) {
+            self.say(true);
+            return Ok(direct);
         }
-        let made = self.link.connect_to(self.target)?;
-        *held = Some(Arc::clone(&made));
-        Ok(made)
+        let mut held = lock(&self.rpc);
+        let relay = if let Some(rpc) = held.as_ref().filter(|rpc| rpc.is_live()) {
+            Arc::clone(rpc)
+        } else {
+            let made = self.link.connect_to(self.target)?;
+            *held = Some(Arc::clone(&made));
+            made
+        };
+        drop(held);
+        self.say(false);
+        self.ensure_negotiator(Arc::clone(&relay));
+        Ok(relay)
+    }
+
+    /// Tells the window which path serves this computer, through the same
+    /// callback the relay uses: "direct" while a live direct connection
+    /// serves it, "ready" again once the relay's does (the relay's own
+    /// word for a connection it made).
+    fn say(&self, direct: bool) {
+        if self.said_direct.swap(direct, Ordering::SeqCst) != direct {
+            let state = if direct { "direct" } else { "ready" };
+            Link::peer_state(&self.link.options, &self.target, state, "");
+        }
+    }
+
+    /// One background thread per endpoint looks for a direct path while
+    /// the relay's connection serves; one at a time.
+    fn ensure_negotiator(&self, relay: Arc<Rpc>) {
+        let mut held = lock(&self.negotiating);
+        if *held {
+            return;
+        }
+        *held = true;
+        let (negotiating, link, direct, target) = (
+            Arc::clone(&self.negotiating),
+            Arc::clone(&self.link),
+            Arc::clone(&self.direct),
+            self.target,
+        );
+        std::thread::spawn(move || {
+            let _place = GiveBack(&negotiating);
+            negotiate(link, direct, target, relay);
+        });
     }
 
     fn with<T>(
@@ -1288,7 +1379,96 @@ impl RelayedEndpoint {
     }
 }
 
-impl super::engine::Endpoint for RelayedEndpoint {
+/// Gives the endpoint's negotiator place back however the thread ends (a
+/// panicked one included): the place is the one thing a later call must
+/// be able to take.
+struct GiveBack<'a>(&'a Arc<Mutex<bool>>);
+
+impl Drop for GiveBack<'_> {
+    fn drop(&mut self) {
+        *lock(self.0) = false;
+    }
+}
+
+/// Whether this side is the one that dials: the side whose installation
+/// id is lexicographically lower. Both sides know both ids from the
+/// tickets, so exactly one side dials; the other's accept loop takes the
+/// dial when it arrives.
+fn dials(ours: [u8; 32], theirs: [u8; 32]) -> bool {
+    ours < theirs
+}
+
+/// Looks for a direct path to one computer (ADR-027) over the relay
+/// connection that already serves it: this machine's candidates are
+/// proposed, the answer says the other side's, and the lower installation
+/// id dials. Every failure — an app from before the op answering an
+/// error, candidates that do not answer, a ticket that cannot be had —
+/// is waited out and tried again while the relay's connection lives;
+/// when the other side dials, its connection arrives at this machine's
+/// accept loop and registers itself, and this ends.
+fn negotiate(link: Arc<Link>, direct: Arc<Direct>, target: [u8; 32], relay: Arc<Rpc>) {
+    loop {
+        if !relay.is_live() || direct.rpc_of(target).is_some() {
+            return;
+        }
+        let ours: Vec<String> = direct.addresses().iter().map(|at| at.to_string()).collect();
+        // Any refusal at all says only "stay on the relay", never a fault
+        // — an app from before the op, the switch off there, a list that
+        // is not a list. So does an answer that is not one.
+        let offered: Vec<SocketAddr> = match relay.call("direct_proposal", json!({ "addrs": ours }))
+        {
+            Ok(answer) => answer["addrs"]
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|one| one.as_str())
+                        .filter_map(|text| text.parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        // The other side's list as this side dials it: trimmed to the
+        // diallable eight before any packet is sent.
+        let theirs = diallable(&offered);
+        if theirs.is_empty() {
+            std::thread::sleep(NEGOTIATE_EVERY);
+            continue;
+        }
+        // The tie-break: not our side to dial — the other side's dial
+        // arrives at this machine's accept loop and registers itself.
+        if !dials(direct.install_id(), target) {
+            return;
+        }
+        // The dial's pre-check ticket: the one the relay connection
+        // proved for this computer.
+        let Some(ticket) = link.ticket_of(target) else {
+            std::thread::sleep(NEGOTIATE_EVERY);
+            continue;
+        };
+        if direct.connect(&ticket, &theirs).is_ok() {
+            return;
+        }
+        std::thread::sleep(NEGOTIATE_EVERY);
+    }
+}
+
+/// The other side's offered list as this side will dial it (ADR-027):
+/// only the addresses this machine would offer of its own — loopback,
+/// link-local and unspecified are never diallable from another computer
+/// — and never more than the protocol's eight. A longer list, or a list
+/// of its own choosing, from a hostile computer of the account cannot
+/// make this one send packets beyond the bound the trust section names.
+fn diallable(offered: &[SocketAddr]) -> Vec<SocketAddr> {
+    offered
+        .iter()
+        .filter(|at| super::direct::worth_dialling(at))
+        .take(super::direct::DIRECT_ADDR_CAP)
+        .copied()
+        .collect()
+}
+
+impl super::engine::Endpoint for PeerEndpoint {
     fn stat(&self, path: &str) -> Result<Option<super::Stat>, String> {
         self.with(|far| far.stat(path))
     }
@@ -1338,17 +1518,28 @@ impl super::engine::Endpoint for RelayedEndpoint {
 
     fn ping(&self) -> Result<(), String> {
         self.rpc()
-            .and_then(|rpc| rpc.call("ping", serde_json::json!({})))
+            .and_then(|rpc| rpc.call("ping", json!({})))
             .map(|_| ())
+    }
+
+    /// Which path a connection freshly made to this computer uses: a live
+    /// direct one, else the relay's.
+    fn via(&self) -> Option<&'static str> {
+        Some(if self.direct.rpc_of(self.target).is_some() {
+            "direct"
+        } else {
+            "relay"
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commander::direct::{DIRECT_ADDR_CAP, DirectOptions};
     use crate::commander::engine::Endpoint;
     use crate::commander::engine::{CopyArgs, Engine, LocalEndpoint};
-    use crate::commander::engine::{Job, JobKind, JobState};
+    use crate::commander::engine::{Job, JobKind, JobState, Via};
     use crate::commander::local::SEP;
     use crate::commander::testkit::{Scratch, first_difference, pattern};
     use base64::Engine as _;
@@ -1448,9 +1639,25 @@ mod tests {
         }
     }
 
+    /// What one app's file service answers a direct proposal with
+    /// (ADR-027): this machine's real candidates, nothing at all (an old
+    /// app's shape, or the app's before the endpoint could start), or a
+    /// list nothing can dial — the fallback's case.
+    #[derive(Clone)]
+    enum Candidates {
+        Real,
+        None,
+        Unreachable,
+        /// A list the test names, answered as though it were this
+        /// machine's own.
+        List(Arc<Vec<SocketAddr>>),
+    }
+
     /// One app, as the Commander starts it.
     struct App {
         link: Arc<Link>,
+        /// The direct endpoint (ADR-027), started beside the link.
+        direct: Arc<Direct>,
         scratch: Scratch,
         /// Whether another computer is using this one's files now.
         active: Arc<AtomicBool>,
@@ -1458,6 +1665,11 @@ mod tests {
         allows: Arc<AtomicBool>,
         /// Connections this one answered (one per connection made to it).
         served: Arc<AtomicUsize>,
+        /// The file service this one last built for a connection — the
+        /// direct one, once a direct connection is answered.
+        last_service: Arc<Mutex<Option<Arc<FileService>>>>,
+        /// What this one was told of a computer: machine, state, line.
+        states: Arc<Mutex<Vec<(String, String, String)>>>,
         /// Set to make this computer's account server unreachable, so no
         /// fresh ticket can be had.
         ticket_fails: Arc<AtomicBool>,
@@ -1472,7 +1684,7 @@ mod tests {
         port: u16,
         names: Arc<HashMap<String, String>>,
     ) -> App {
-        app_patient(
+        app_planned(
             seed,
             signing,
             keys,
@@ -1482,6 +1694,7 @@ mod tests {
                 ping_every: PING_EVERY,
                 silent_max: SILENT_MAX,
             },
+            Candidates::None,
         )
     }
 
@@ -1494,6 +1707,22 @@ mod tests {
         names: Arc<HashMap<String, String>>,
         patience: Patience,
     ) -> App {
+        app_planned(seed, signing, keys, port, names, patience, Candidates::None)
+    }
+
+    /// One app with the link's patience and the direct path's plan set by
+    /// the test: the relay link and the direct endpoint side by side
+    /// (ADR-027), answering the same ticket source, the same switch and
+    /// the same file service.
+    fn app_planned(
+        seed: u8,
+        signing: Arc<SigningKey>,
+        keys: Vec<(u8, [u8; 32])>,
+        port: u16,
+        names: Arc<HashMap<String, String>>,
+        patience: Patience,
+        candidates: Candidates,
+    ) -> App {
         let identity = Identity::from_seed(&[seed; 32]);
         let (scratch, active, allows) = (
             Scratch::new("relay-app"),
@@ -1501,61 +1730,148 @@ mod tests {
             Arc::new(AtomicBool::new(true)),
         );
         let served = Arc::new(AtomicUsize::new(0));
+        let (last_service, states) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(Vec::new())));
         let (ticket_fails, signed) = (AtomicBool::new(false), AtomicBool::new(true));
         let (ticket_fails, signed) = (Arc::new(ticket_fails), Arc::new(signed));
-        let options = Arc::new(LinkOptions {
-            keys,
-            identity: identity.clone(),
-            ticket: Arc::new({
-                let fails = Arc::clone(&ticket_fails);
-                move || {
-                    if fails.load(Ordering::SeqCst) {
-                        return Err("the account server is not answering".to_owned());
-                    }
-                    Ok((
-                        format!("http://127.0.0.1:{port}"),
-                        ticket(&signing, identity.public_key, [5u8; 16]),
-                    ))
+        // The direct endpoint is made after the options are, and the file
+        // service answers the direct proposal from it: a holder joins them.
+        let direct_made = Arc::new(Mutex::new(None::<Arc<Direct>>));
+        let ticket: Arc<dyn Fn() -> Result<(String, Ticket), String> + Send + Sync> = {
+            let (fails, signing, identity) = (
+                Arc::clone(&ticket_fails),
+                Arc::clone(&signing),
+                identity.clone(),
+            );
+            Arc::new(move || {
+                if fails.load(Ordering::SeqCst) {
+                    return Err("the account server is not answering".to_owned());
                 }
-            }),
+                Ok((
+                    format!("http://127.0.0.1:{port}"),
+                    ticket(&signing, identity.public_key, [5u8; 16]),
+                ))
+            })
+        };
+        let accepts: Arc<dyn Fn(&Peer) -> bool + Send + Sync> = {
+            let allows = Arc::clone(&allows);
+            Arc::new(move |_| allows.load(Ordering::SeqCst))
+        };
+        let handler: ServiceFor = {
+            let (served, last_service, plan, direct_made, allows, signed) = (
+                Arc::clone(&served),
+                Arc::clone(&last_service),
+                candidates,
+                Arc::clone(&direct_made),
+                Arc::clone(&allows),
+                Arc::clone(&signed),
+            );
+            Arc::new(move |_| {
+                served.fetch_add(1, Ordering::SeqCst);
+                let addresses = match &plan {
+                    Candidates::Real => lock(&direct_made).clone().map(|direct| {
+                        Arc::new(move || direct.addresses())
+                            as Arc<dyn Fn() -> Vec<SocketAddr> + Send + Sync>
+                    }),
+                    Candidates::Unreachable => Some(Arc::new(|| {
+                        vec![SocketAddr::new(
+                            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                            1,
+                        )]
+                    })
+                        as Arc<dyn Fn() -> Vec<SocketAddr> + Send + Sync>),
+                    Candidates::List(list) => {
+                        let list = Arc::clone(list);
+                        Some(Arc::new(move || (*list).clone())
+                            as Arc<dyn Fn() -> Vec<SocketAddr> + Send + Sync>)
+                    }
+                    Candidates::None => None,
+                };
+                // The account session stands in front of every call, as
+                // the host wires it: a direct connection that was open
+                // when the sign-in ended stops serving at that moment,
+                // the same as a relayed one.
+                let (allows, signed) = (Arc::clone(&allows), Arc::clone(&signed));
+                let switch = Arc::new(move || {
+                    allows.load(Ordering::SeqCst) && signed.load(Ordering::SeqCst)
+                }) as Arc<dyn Fn() -> bool + Send + Sync>;
+                let service =
+                    FileService::with_addresses(Arc::new(|_, _| {}), Some(switch), None, addresses);
+                *lock(&last_service) = Some(Arc::clone(&service));
+                service
+            })
+        };
+        let signed_in: Arc<dyn Fn() -> bool + Send + Sync> = {
+            let signed = Arc::clone(&signed);
+            Arc::new(move || signed.load(Ordering::SeqCst))
+        };
+        let link = Link::start(Arc::new(LinkOptions {
+            keys: keys.clone(),
+            identity: identity.clone(),
+            ticket: Arc::clone(&ticket),
             resolve: Arc::new(move |id: &str| {
                 names
                     .get(id)
                     .map(|key| (key.clone(), Some(format!("the {key} computer"))))
             }),
-            accepts: Arc::new({
-                let allows = Arc::clone(&allows);
-                move |_| allows.load(Ordering::SeqCst)
-            }),
-            handler: Arc::new({
-                let served = Arc::clone(&served);
-                move |_| {
-                    served.fetch_add(1, Ordering::SeqCst);
-                    FileService::new(Arc::new(|_, _| {}))
-                }
-            }),
+            accepts: Arc::clone(&accepts),
+            handler: Arc::clone(&handler),
             remote_active: Arc::new({
                 let active = Arc::clone(&active);
                 move |peer| active.store(peer.is_some(), Ordering::SeqCst)
             }),
             session_ended: Arc::new(|_, _| {}),
-            peer_state: Arc::new(|_, _, _| {}),
-            patience,
-            signed_in: Arc::new({
-                let signed = Arc::clone(&signed);
-                move || signed.load(Ordering::SeqCst)
+            peer_state: Arc::new({
+                let states = Arc::clone(&states);
+                move |machine: &str, state: &str, detail: &str| {
+                    lock(&states).push((machine.to_owned(), state.to_owned(), detail.to_owned()));
+                }
             }),
-        });
-        let link = Link::start(options).expect("the link");
+            patience,
+            signed_in: Arc::clone(&signed_in),
+        }))
+        .expect("the link");
+        let direct = Direct::start(DirectOptions {
+            keys,
+            identity,
+            ticket,
+            resolve: Arc::new(|_: &str| None),
+            accepts,
+            handler,
+            remote_active: Arc::new({
+                let active = Arc::clone(&active);
+                move |peer| active.store(peer.is_some(), Ordering::SeqCst)
+            }),
+            session_ended: Arc::new(|_, _| {}),
+            signed_in,
+        })
+        .expect("the direct endpoint");
+        *lock(&direct_made) = Some(Arc::clone(&direct));
         App {
             link,
+            direct,
             scratch,
             active,
             allows,
             served,
+            last_service,
+            states,
             ticket_fails,
             signed,
         }
+    }
+
+    /// A candidate a computer on this same machine can dial at one app's
+    /// direct endpoint: its IPv4 port on the loopback address.
+    fn loopback_of(direct: &Direct) -> Option<SocketAddr> {
+        let port = direct
+            .addresses()
+            .into_iter()
+            .find(|at| at.is_ipv4())?
+            .port();
+        Some(SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+        ))
     }
 
     fn wait_for(engine: &Engine, id: &str, ready: impl Fn(&Job) -> bool) -> Job {
@@ -1727,7 +2043,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         // A reads B's folder through the relay.
-        let far = RelayedEndpoint::new(Arc::clone(&a.link), b_identity.install_id());
+        let far = PeerEndpoint::new(
+            Arc::clone(&a.link),
+            Arc::clone(&a.direct),
+            b_identity.install_id(),
+        );
         far.ping().expect("a ping through the relay");
         assert_eq!(
             far.stat(&b.scratch.root).expect("stat").map(|s| s.kind),
@@ -1744,7 +2064,7 @@ mod tests {
         let jobs = Scratch::new("relay-jobs");
         // The app keeps one connection per computer: the job goes over the
         // one the listing used, not over one of its own.
-        let kept: Arc<RelayedEndpoint> = Arc::clone(&far);
+        let kept: Arc<PeerEndpoint> = Arc::clone(&far);
         let engine_far: Arc<dyn super::super::engine::Endpoint> = kept;
         let engine = Engine::new(
             jobs.dir.clone(),
@@ -1793,7 +2113,11 @@ mod tests {
         );
         // A computer that switched file access off refuses.
         b.allows.store(false, Ordering::SeqCst);
-        let again = RelayedEndpoint::new(Arc::clone(&a.link), b_identity.install_id());
+        let again = PeerEndpoint::new(
+            Arc::clone(&a.link),
+            Arc::clone(&a.direct),
+            b_identity.install_id(),
+        );
         let why = again.ping().unwrap_err();
         assert!(
             why.contains("switched off") || why.contains("refused"),
@@ -1847,7 +2171,11 @@ mod tests {
         a.scratch.write("big.bin", &pattern(len, 13));
         b.scratch.folder("to");
         let jobs = Scratch::new("relay-jobs");
-        let far = RelayedEndpoint::new(Arc::clone(&a.link), b_identity.install_id());
+        let far = PeerEndpoint::new(
+            Arc::clone(&a.link),
+            Arc::clone(&a.direct),
+            b_identity.install_id(),
+        );
         let engine_far: Arc<dyn super::super::engine::Endpoint> = far;
         let engine = Engine::new(
             jobs.dir.clone(),
@@ -1911,6 +2239,15 @@ mod tests {
     /// The relay service, and two computers on it, both live. `None` where
     /// the relay service's file is not named for these tests.
     fn two_apps(patience: Patience) -> Option<(Relay, Arc<SigningKey>, App, App)> {
+        two_apps_planned(patience, Candidates::None)
+    }
+
+    /// The same, with the two computers' direct-path plan set by the test
+    /// (ADR-027).
+    fn two_apps_planned(
+        patience: Patience,
+        candidates: Candidates,
+    ) -> Option<(Relay, Arc<SigningKey>, App, App)> {
         let (signing, trusted) = keys();
         let signing = Arc::new(signing);
         let relay = start_relay(free_port(), trusted[0].1)?;
@@ -1923,15 +2260,24 @@ mod tests {
             (b58_encode(&b_identity.install_id()), "b".to_owned()),
             (b58_encode(&a_identity.install_id()), "a".to_owned()),
         ]));
-        let a = app_patient(
+        let a = app_planned(
             21,
             Arc::clone(&signing),
             trusted.clone(),
             port,
             Arc::clone(&names),
             patience,
+            candidates.clone(),
         );
-        let b = app_patient(22, Arc::clone(&signing), trusted, port, names, patience);
+        let b = app_planned(
+            22,
+            Arc::clone(&signing),
+            trusted,
+            port,
+            names,
+            patience,
+            candidates,
+        );
         let deadline = Instant::now() + Duration::from_secs(20);
         while !a.link.is_live() || !b.link.is_live() {
             assert!(Instant::now() < deadline, "the links never came up");
@@ -1942,6 +2288,277 @@ mod tests {
 
     fn b_id() -> [u8; 32] {
         Identity::from_seed(&[22; 32]).install_id()
+    }
+
+    /// The endpoint swap (ADR-027): a live direct connection serves first,
+    /// and when it dies the relay's serves the next call without a word.
+    /// The window is told "direct" while it serves, and "ready" again when
+    /// the relay takes over.
+    #[test]
+    fn a_live_direct_connection_serves_first_and_the_relay_takes_over_when_it_dies() {
+        let Some((_relay, signing, a, b)) = two_apps(Patience::default()) else {
+            return;
+        };
+        // The test dials the loopback where production dials the other
+        // machine's adapter addresses; without an IPv4 candidate on this
+        // machine there is nothing here to dial.
+        let Some(at) = loopback_of(&b.direct) else {
+            eprintln!("SKIPPED: this machine offered no IPv4 candidate to dial");
+            return;
+        };
+        let theirs = ticket(
+            &signing,
+            Identity::from_seed(&[22; 32]).public_key,
+            [5u8; 16],
+        );
+        let direct = a
+            .direct
+            .connect(&theirs, &[at])
+            .expect("the direct connection");
+        // The endpoint serves the direct one first, and says so.
+        let endpoint = PeerEndpoint::new(Arc::clone(&a.link), Arc::clone(&a.direct), b_id());
+        assert!(Arc::ptr_eq(&endpoint.rpc().expect("a connection"), &direct));
+        assert_eq!(endpoint.via(), Some("direct"));
+        // It dies: the next call falls back to the relay's connection, and
+        // the endpoint says that instead.
+        direct.close();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while a.direct.rpc_of(b_id()).is_some() {
+            assert!(Instant::now() < deadline, "the direct connection lived on");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let relay = endpoint.rpc().expect("the relay takes over");
+        assert!(!Arc::ptr_eq(&relay, &direct));
+        assert_eq!(endpoint.via(), Some("relay"));
+        // The window was told which path, through the same states the
+        // relay reports its own in.
+        let said = lock(&a.states).clone();
+        assert!(
+            said.contains(&("b".to_owned(), "direct".to_owned(), String::new())),
+            "{said:?}"
+        );
+        assert!(
+            said.contains(&("b".to_owned(), "ready".to_owned(), String::new())),
+            "{said:?}"
+        );
+    }
+
+    /// The tie-break (ADR-027): the side whose installation id is lower
+    /// dials, so of two computers exactly one sends — the other's accept
+    /// loop takes the dial when it arrives.
+    #[test]
+    fn the_lower_installation_id_dials_and_exactly_one_side_does() {
+        // The comparison, as the negotiator makes it.
+        let (low, high) = ([1u8; 32], [2u8; 32]);
+        assert!(dials(low, high));
+        assert!(!dials(high, low));
+        // Equal ids never happen (a listener refuses its own), and the
+        // word is still "no dial".
+        assert!(!dials(low, low));
+        // And what each side does with it, in one account on this machine:
+        // whichever of the two has the lower id dials, and the other side
+        // gets the connection from its accept loop.
+        let Some((_relay, signing, a, b)) = two_apps(Patience::default()) else {
+            return;
+        };
+        let (a_id, b_id) = (Identity::from_seed(&[21; 32]).install_id(), b_id());
+        // The test makes the lower side the dialer rather than assuming
+        // the seeds' order, and dials the other side's endpoint.
+        let (dialer, answerer, answerer_seed) = if dials(a_id, b_id) {
+            (&a, &b, [22u8; 32])
+        } else {
+            (&b, &a, [21u8; 32])
+        };
+        let Some(at) = loopback_of(&answerer.direct) else {
+            eprintln!("SKIPPED: this machine offered no IPv4 candidate to dial");
+            return;
+        };
+        let theirs = ticket(
+            &signing,
+            Identity::from_seed(&answerer_seed).public_key,
+            [5u8; 16],
+        );
+        dialer
+            .direct
+            .connect(&theirs, &[at])
+            .expect("the lower id dials");
+        let dialer_id = if dials(a_id, b_id) { a_id } else { b_id };
+        // The answerer's side of the handshake lands moments after the
+        // dialer's: the test waits for the accept loop to register it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !answerer
+            .direct
+            .rpc_of(dialer_id)
+            .is_some_and(|kept| kept.is_live())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the accept loop never took the dial"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A computer whose app is from before the direct path (or whose
+    /// service has none behind it) answers the proposal with an error:
+    /// the caller stays on the relay and never dials, trying again only
+    /// on the quiet cadence — old apps keep working, nothing to configure.
+    #[test]
+    fn an_app_without_the_direct_path_is_left_on_the_relay() {
+        let Some((_relay, _signing, a, _b)) = two_apps(Patience::default()) else {
+            return;
+        };
+        let endpoint = PeerEndpoint::new(Arc::clone(&a.link), Arc::clone(&a.direct), b_id());
+        endpoint.ping().expect("the relay serves");
+        // The negotiator asked, was refused, and waits: nothing is dialled.
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(
+            a.direct.rpc_of(b_id()).is_none(),
+            "no direct connection was made to a computer that refused the proposal"
+        );
+        assert_eq!(endpoint.via(), Some("relay"));
+        // And the relay's connection serves on.
+        endpoint.ping().expect("still the relay");
+    }
+
+    /// End to end (ADR-027): a copy between two engines of one account.
+    /// Where the direct path answers, the job's word says direct and the
+    /// bytes go over the direct connection; where the candidates do not
+    /// answer, the copy goes on through the relay and the word says
+    /// relay — the always-works path is never held up.
+    #[test]
+    fn a_copy_takes_the_direct_path_where_it_answers_and_the_relay_where_it_does_not() {
+        // The reachable case: two computers whose direct path answers.
+        let Some((_relay, _signing, a, b)) =
+            two_apps_planned(Patience::default(), Candidates::Real)
+        else {
+            return;
+        };
+        let (a_id, theirs) = (Identity::from_seed(&[21; 32]).install_id(), b_id());
+        // Whichever of the two has the lower id is the side whose endpoint
+        // dials (the tie-break); the copy is started from that side, the
+        // way a person's Commander starts one from their computer.
+        let (from, to, to_id) = if dials(a_id, theirs) {
+            (&a, &b, theirs)
+        } else {
+            (&b, &a, a_id)
+        };
+        let endpoint = PeerEndpoint::new(Arc::clone(&from.link), Arc::clone(&from.direct), to_id);
+        // One call over the relay starts the negotiator; the direct path
+        // comes up on its own (this machine's adapters stand in for the
+        // two machines').
+        endpoint
+            .ping()
+            .expect("the relay serves while the direct path is looked for");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while from.direct.rpc_of(to_id).is_none() {
+            assert!(Instant::now() < deadline, "the direct path was never found");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let len = 2 * super::super::transfer::CHUNK + 9;
+        from.scratch
+            .write(&format!("give{SEP}big.bin"), &pattern(len, 14));
+        to.scratch.folder("got");
+        let jobs = Scratch::new("direct-jobs");
+        let engine_far: Arc<dyn super::super::engine::Endpoint> = endpoint;
+        let engine = Engine::new(
+            jobs.dir.clone(),
+            Arc::new(move |machine: Option<&str>| match machine {
+                None => Ok(Arc::new(LocalEndpoint) as Arc<dyn super::super::engine::Endpoint>),
+                Some("b") => Ok(Arc::clone(&engine_far)),
+                _ => Err("not a machine".to_owned()),
+            }),
+            Arc::new(|| {}),
+        )
+        .expect("the engine");
+        let id = engine
+            .copy(CopyArgs {
+                kind: JobKind::Copy,
+                src_machine: None,
+                src_paths: vec![from.scratch.path("give")],
+                dst_machine: Some("b".to_owned()),
+                dst_dir: to.scratch.path("got"),
+            })
+            .expect("the job");
+        let job = wait_for(&engine, &id, settled);
+        assert_eq!(job.state, JobState::Done, "{job:?}");
+        // The row's word: direct.
+        assert_eq!(job.via, Some(Via("direct")), "{job:?}");
+        let (from_path, to_path) = (
+            from.scratch.path(&format!("give{SEP}big.bin")),
+            to.scratch.path(&format!("got{SEP}give{SEP}big.bin")),
+        );
+        assert!(
+            super::super::transfer::same_bytes(&from_path, &to_path),
+            "{}",
+            first_difference(&from_path, &to_path).unwrap_or_default()
+        );
+        // The bytes went over the direct connection: the file service the
+        // other side built for it received the file.
+        let service = lock(&to.last_service).clone().expect("the last service");
+        assert!(
+            service.tally().1 >= 1,
+            "the file was received over the direct connection's service"
+        );
+        drop(engine);
+
+        // The unreachable case: another pair, whose offered candidate
+        // nothing can dial. The copy goes on through the relay, the row
+        // says relay, and nothing was dialled.
+        let Some((_relay, _signing, a, b)) =
+            two_apps_planned(Patience::default(), Candidates::Unreachable)
+        else {
+            return;
+        };
+        let (a_id, theirs) = (Identity::from_seed(&[21; 32]).install_id(), b_id());
+        let (from, to, to_id) = if dials(a_id, theirs) {
+            (&a, &b, theirs)
+        } else {
+            (&b, &a, a_id)
+        };
+        let endpoint = PeerEndpoint::new(Arc::clone(&from.link), Arc::clone(&from.direct), to_id);
+        from.scratch
+            .write(&format!("give{SEP}big.bin"), &pattern(len, 15));
+        to.scratch.folder("got");
+        let jobs = Scratch::new("relay-fallback-jobs");
+        let engine_far: Arc<dyn super::super::engine::Endpoint> = endpoint;
+        let engine = Engine::new(
+            jobs.dir.clone(),
+            Arc::new(move |machine: Option<&str>| match machine {
+                None => Ok(Arc::new(LocalEndpoint) as Arc<dyn super::super::engine::Endpoint>),
+                Some("b") => Ok(Arc::clone(&engine_far)),
+                _ => Err("not a machine".to_owned()),
+            }),
+            Arc::new(|| {}),
+        )
+        .expect("the engine");
+        let id = engine
+            .copy(CopyArgs {
+                kind: JobKind::Copy,
+                src_machine: None,
+                src_paths: vec![from.scratch.path("give")],
+                dst_machine: Some("b".to_owned()),
+                dst_dir: to.scratch.path("got"),
+            })
+            .expect("the job");
+        // The negotiator gets its round in while the copy runs: the
+        // candidate is dialled and does not answer.
+        let job = wait_for(&engine, &id, settled);
+        assert_eq!(job.state, JobState::Done, "{job:?}");
+        assert_eq!(job.via, Some(Via("relay")), "{job:?}");
+        let (from_path, to_path) = (
+            from.scratch.path(&format!("give{SEP}big.bin")),
+            to.scratch.path(&format!("got{SEP}give{SEP}big.bin")),
+        );
+        assert!(
+            super::super::transfer::same_bytes(&from_path, &to_path),
+            "{}",
+            first_difference(&from_path, &to_path).unwrap_or_default()
+        );
+        assert!(
+            from.direct.rpc_of(to_id).is_none(),
+            "no direct connection was made to an unreachable candidate"
+        );
     }
 
     /// Answers like a relay that has gone quiet: the hello is taken and
@@ -2036,7 +2653,7 @@ mod tests {
         let Some((_relay, _signing, a, b)) = two_apps(patience) else {
             return;
         };
-        let far = RelayedEndpoint::new(Arc::clone(&a.link), b_id());
+        let far = PeerEndpoint::new(Arc::clone(&a.link), Arc::clone(&a.direct), b_id());
         let (started, mut asked) = (Instant::now(), 0u32);
         // More than twice the patience, without a pause.
         while started.elapsed() < Duration::from_secs(7) {
@@ -2090,10 +2707,11 @@ mod tests {
         let Some((_relay, _signing, a, b)) = two_apps(Patience::default()) else {
             return;
         };
-        let a_to_b = RelayedEndpoint::new(Arc::clone(&a.link), b_id());
+        let a_to_b = PeerEndpoint::new(Arc::clone(&a.link), Arc::clone(&a.direct), b_id());
         a_to_b.ping().expect("a to b");
-        let b_to_a = RelayedEndpoint::new(
+        let b_to_a = PeerEndpoint::new(
             Arc::clone(&b.link),
+            Arc::clone(&b.direct),
             Identity::from_seed(&[21; 32]).install_id(),
         );
         let started = Instant::now();
@@ -2124,7 +2742,7 @@ mod tests {
         );
         std::thread::sleep(Duration::from_millis(20));
         b.ticket_fails.store(true, Ordering::SeqCst);
-        let far = RelayedEndpoint::new(Arc::clone(&a.link), b_id());
+        let far = PeerEndpoint::new(Arc::clone(&a.link), Arc::clone(&a.direct), b_id());
         let (started, refused) = (Instant::now(), far.ping().expect_err("not yet"));
         assert!(
             refused.starts_with(super::super::engine::LINK),
@@ -2153,7 +2771,7 @@ mod tests {
         let Some((_relay, _signing, a, b)) = two_apps(Patience::default()) else {
             return;
         };
-        let a_to_b = RelayedEndpoint::new(Arc::clone(&a.link), b_id());
+        let a_to_b = PeerEndpoint::new(Arc::clone(&a.link), Arc::clone(&a.direct), b_id());
         a_to_b.ping().expect("a to b");
         b.signed.store(false, Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -2171,10 +2789,197 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         // …and a new call finds no seat to reach.
-        let why = RelayedEndpoint::new(Arc::clone(&a.link), b_id())
+        let why = PeerEndpoint::new(Arc::clone(&a.link), Arc::clone(&a.direct), b_id())
             .ping()
             .expect_err("nothing to reach");
         assert!(why.starts_with(super::super::engine::LINK), "{why}");
         assert!(why.contains("not connected to the relay"), "{why}");
+    }
+
+    /// The other side's offered list as this side dials it (ADR-027):
+    /// only what this machine would offer of its own — loopback,
+    /// link-local and unspecified are never diallable from another
+    /// computer — and never more than the protocol's eight.
+    #[test]
+    fn an_offered_list_is_trimmed_to_the_diallable_eight() {
+        let at = |text: &str| text.parse::<SocketAddr>().expect("an address");
+        let offered = vec![
+            at("192.168.1.5:7001"),
+            at("127.0.0.1:7002"),
+            at("169.254.1.9:7003"),
+            at("0.0.0.0:7004"),
+            at("10.0.0.7:7005"),
+            at("[fe80::1]:7006"),
+            at("[2600:1:2:3::4]:7007"),
+            at("[fd00::5]:7008"),
+            at("8.8.8.8:7009"),
+            at("192.168.1.6:7010"),
+        ];
+        assert_eq!(
+            diallable(&offered),
+            vec![
+                at("192.168.1.5:7001"),
+                at("10.0.0.7:7005"),
+                at("[2600:1:2:3::4]:7007"),
+                at("[fd00::5]:7008"),
+                at("8.8.8.8:7009"),
+                at("192.168.1.6:7010"),
+            ]
+        );
+        // However many diallable ones are offered, eight at most — the
+        // ADR's own mutation check: nine candidates, eight dials.
+        let nine: Vec<SocketAddr> = (0..9).map(|n| at(&format!("192.168.1.{n}:7"))).collect();
+        assert_eq!(diallable(&nine).len(), DIRECT_ADDR_CAP);
+    }
+
+    /// Nine candidates offered (ADR-027's own mutation check, end to
+    /// end): only the protocol's eight are dialled. The listener that
+    /// counts is a third computer of the account whose switch answers
+    /// no — every dial reaches its door and is refused there, fast, so
+    /// all eight are counted in one round.
+    #[test]
+    fn nine_offered_candidates_are_trimmed_to_the_protocol_s_eight_dials() {
+        let (signing, keys) = keys();
+        let signing = Arc::new(signing);
+        let tally = Arc::new(AtomicUsize::new(0));
+        let listener = Direct::start(DirectOptions {
+            keys: keys.clone(),
+            identity: Identity::from_seed(&[91; 32]),
+            ticket: {
+                let (signing, identity) = (Arc::clone(&signing), Identity::from_seed(&[91; 32]));
+                Arc::new(move || {
+                    Ok((
+                        "the origin is the relay's business".to_owned(),
+                        ticket(&signing, identity.public_key, [5u8; 16]),
+                    ))
+                })
+            },
+            resolve: Arc::new(|_: &str| None),
+            handler: Arc::new(|_| FileService::new(Arc::new(|_, _| {}))),
+            accepts: Arc::new({
+                let tally = Arc::clone(&tally);
+                move |_| {
+                    tally.fetch_add(1, Ordering::SeqCst);
+                    false
+                }
+            }),
+            remote_active: Arc::new(|_| {}),
+            session_ended: Arc::new(|_, _| {}),
+            signed_in: Arc::new(|| true),
+        })
+        .expect("the tallying listener");
+        // Its own candidate — this machine's IPv4, its port — offered
+        // nine times over; without an IPv4 candidate on this machine
+        // there is nothing here to dial.
+        let Some(at) = listener.addresses().into_iter().find(|at| at.is_ipv4()) else {
+            eprintln!("SKIPPED: this machine offered no IPv4 candidate to dial");
+            return;
+        };
+        let Some((_relay, _signing, a, b)) =
+            two_apps_planned(Patience::default(), Candidates::List(Arc::new(vec![at; 9])))
+        else {
+            return;
+        };
+        let (a_id, theirs) = (Identity::from_seed(&[21; 32]).install_id(), b_id());
+        let from = if dials(a_id, theirs) { &a } else { &b };
+        let to_id = if dials(a_id, theirs) { theirs } else { a_id };
+        let endpoint = PeerEndpoint::new(Arc::clone(&from.link), Arc::clone(&from.direct), to_id);
+        endpoint.ping().expect("the relay serves the round");
+        // The round dials at once: nine were offered, and eight were
+        // dialled — each refused at the tallying door.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while tally.load(Ordering::SeqCst) < 8 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            tally.load(Ordering::SeqCst),
+            8,
+            "nine candidates were offered; the protocol's eight were dialled"
+        );
+        assert!(
+            from.direct.rpc_of(to_id).is_none(),
+            "nothing came of them (the listener switches its files off)"
+        );
+    }
+
+    /// The negotiator's other arm (ADR-027): the higher installation id
+    /// does not dial even when the answer carries real candidates — its
+    /// thread ends, and only the lower side's dial would arrive (nothing
+    /// else calls here, so no direct connection appears at all).
+    #[test]
+    fn the_higher_installation_id_does_not_dial_even_with_the_candidates_in_hand() {
+        let Some((_relay, _signing, a, b)) =
+            two_apps_planned(Patience::default(), Candidates::Real)
+        else {
+            return;
+        };
+        let (a_id, theirs) = (Identity::from_seed(&[21; 32]).install_id(), b_id());
+        // The endpoint of the HIGHER id to the lower one: its negotiator
+        // is the one that must not dial.
+        let (higher, lower, lower_id, higher_id) = if dials(a_id, theirs) {
+            (&b, &a, a_id, theirs)
+        } else {
+            (&a, &b, theirs, a_id)
+        };
+        let endpoint = PeerEndpoint::new(
+            Arc::clone(&higher.link),
+            Arc::clone(&higher.direct),
+            lower_id,
+        );
+        endpoint.ping().expect("the relay serves");
+        // The round happens at once: the answer carries the lower side's
+        // real candidates, and the higher side dials none of them.
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(
+            higher.direct.rpc_of(lower_id).is_none(),
+            "the higher id dialled nothing"
+        );
+        assert!(
+            lower.direct.rpc_of(higher_id).is_none(),
+            "nothing dialled the other way either"
+        );
+        assert_eq!(endpoint.via(), Some("relay"));
+    }
+
+    /// Signed out, the direct path is cut like the relay's (ADR-027's
+    /// wiring): the account session stands in front of every call a live
+    /// direct connection carries — the next call refuses at once — and
+    /// the door is shut to new dials, no ticket of the account being
+    /// had to check a caller against.
+    #[test]
+    fn a_signed_out_computer_refuses_the_calls_of_its_live_direct_connection() {
+        let Some((_relay, signing, a, b)) = two_apps_planned(Patience::default(), Candidates::Real)
+        else {
+            return;
+        };
+        let Some(at) = loopback_of(&b.direct) else {
+            eprintln!("SKIPPED: this machine offered no IPv4 candidate to dial");
+            return;
+        };
+        let theirs = ticket(
+            &signing,
+            Identity::from_seed(&[22; 32]).public_key,
+            [5u8; 16],
+        );
+        let direct = a
+            .direct
+            .connect(&theirs, &[at])
+            .expect("the direct connection");
+        direct
+            .call("ping", json!({}))
+            .expect("a call while it is signed in");
+        // Signed out: the next call over the same live connection
+        // refuses at once.
+        b.signed.store(false, Ordering::SeqCst);
+        let why = direct
+            .call("stat", json!({ "path": format!("C:{SEP}") }))
+            .expect_err("the account session is gone");
+        assert!(why.contains("switched off"), "{why}");
+        // And the door takes no new dial.
+        let why = match a.direct.connect(&theirs, &[at]) {
+            Err(why) => why,
+            Ok(_) => panic!("a signed-out computer takes no new direct call"),
+        };
+        assert!(why.contains("No direct connection"), "{why}");
     }
 }

@@ -57,14 +57,17 @@ export interface FilePaneProps {
 }
 
 /** A channel state as the pane's chip words it (ADR-025): a computer
- * nothing was asked of yet is said so, gone is offline, and one that
- * cannot serve files at all — it refused the offer, or is a Deeparzak from
- * before the Commander — says so plainly. Every state Rust reports has its
+ * nothing was asked of yet is said so, gone is offline, one that cannot
+ * serve files at all — it refused the offer, or is a Deeparzak from before
+ * the Commander — says so plainly, and one whose files travel over a live
+ * direct connection (ADR-027) says that. Every state Rust reports has its
  * word here, and Rust reports no other. */
 export function peerWord(state: CommanderPeer["state"]): string {
   switch (state) {
     case "ready":
       return "Ready";
+    case "direct":
+      return "Direct";
     case "offline":
       return "Offline";
     case "idle":
@@ -78,6 +81,7 @@ export function peerWord(state: CommanderPeer["state"]): string {
 export function peerChipClass(state: CommanderPeer["state"]): string {
   switch (state) {
     case "ready":
+    case "direct":
       return "chip-good";
     case "offline":
       return "chip-warn";

@@ -2219,7 +2219,9 @@ pub fn execute(
                 return ToolOutput::text("chat_read requires code");
             };
             let lines = crate::chat::history(app, &machine_key(app, code));
-            let rendered = lines
+            // The private chat's lines are not the model's to read
+            // (2026-12-26): only the agent's traffic is rendered.
+            let rendered = agent_readable_lines(&lines)
                 .iter()
                 .map(|l| format!("[{}] {}: {}", l.sender, l.ts_ms, l.body))
                 .collect::<Vec<_>>()
@@ -2909,6 +2911,30 @@ fn ask_pending(history: &[crate::chat::ChatLine]) -> bool {
 /// chat is read by its own.
 fn is_agent_box_line(line: &crate::chat::ChatLine) -> bool {
     matches!(line.sender.as_str(), "to-agent" | "peer-agent" | "agent")
+}
+
+/// A PERSON's line of the private chat with a machine's person (the
+/// owner's design of 2026-12-26): theirs arriving, ours going out, or the
+/// line that closes one of ours that never went out. Not the agent's to
+/// read — on either side of the talk.
+fn is_person_line(line: &crate::chat::ChatLine) -> bool {
+    matches!(
+        line.sender.as_str(),
+        "user" | "peer-user" | crate::chat::HUMAN_NOT_SENT
+    )
+}
+
+/// A machine's conversation as an agent tool may read it: the agent's
+/// traffic only — the person's private lines with that machine's person
+/// are never handed to the model (the same wall the room chat has; the
+/// person's arm of this tool's own `chat_send` refuses, as it always
+/// has). Pinned structurally by the source walk in
+/// `tests/agent_room_isolation.rs`.
+fn agent_readable_lines(history: &[crate::chat::ChatLine]) -> Vec<&crate::chat::ChatLine> {
+    history
+        .iter()
+        .filter(|line| !is_person_line(line))
+        .collect()
 }
 
 /// The answer to our latest ask, once it lands: the newest agent-box line
@@ -5916,6 +5942,45 @@ mod tests {
             !ask_pending(&[stale.clone()]),
             "a stale ask waits for nothing"
         );
+    }
+
+    /// The private chat (the owner's design of 2026-12-26): a machine's
+    /// conversation holds the person's lines beside the agent's, and NO
+    /// agent tool may read them — chat_read hands the model the agent's
+    /// traffic only, on either side of the talk. (Posting one is refused
+    /// outright: the person's arm of this tool's chat_send, unchanged.)
+    #[test]
+    fn no_agent_tool_reads_the_persons_private_lines() {
+        let history = [
+            chat_line("user", "hi mom"),
+            chat_line("peer-user", "hello dear"),
+            chat_line(
+                crate::chat::HUMAN_NOT_SENT,
+                "was not sent: that machine was not reached while the line waited for it",
+            ),
+            chat_line("to-agent", "clean temp files"),
+            chat_line("peer-agent", "done, freed 3 GB"),
+        ];
+        let readable: Vec<&str> = agent_readable_lines(&history)
+            .iter()
+            .map(|line| line.sender.as_str())
+            .collect();
+        assert_eq!(readable, ["to-agent", "peer-agent"]);
+        // Every person's sender is filtered, and nothing else is: the
+        // box's own words — including the ask's unsent close — stay.
+        let mixed = [
+            chat_line("agent-ask", "their agent asks"),
+            chat_line("agent-answer", "ours answers"),
+            chat_line("agent-unsent", "was not sent: ours, closed"),
+        ];
+        assert_eq!(
+            agent_readable_lines(&mixed)
+                .iter()
+                .map(|line| line.sender.as_str())
+                .collect::<Vec<&str>>(),
+            ["agent-ask", "agent-answer", "agent-unsent"]
+        );
+        assert!(agent_readable_lines(&[]).is_empty());
     }
 
     #[test]

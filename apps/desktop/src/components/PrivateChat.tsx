@@ -1,0 +1,202 @@
+/** The private chat with the person at one machine (the owner's design of
+ * 2026-12-26): the center pane of a machine's view, under its head.
+ * Text and emoji only — the file path is the room chat's (chatShare is
+ * group-chat-built); an emoji is text, so it needs nothing more. Delivery
+ * is live: the line goes once both machines' chats are up, and one that
+ * cannot land is closed in the conversation by the honest "was not sent"
+ * line — nothing is queued for later, and no badge counts what arrived
+ * while the pane was away.
+ *
+ * The conversation is the machine's existing one (useChat): the person's
+ * lines live beside the agent's in one history, and each pane shows its
+ * own — this one the persons' ("user", "peer-user"), the machine's Arzak
+ * pane the agents'. An agent tool reads or posts none of it (the wall
+ * the room chat has, pinned on the Rust side).
+ *
+ * Like the room pane (HumanRoomConversation), the pane keeps its shape
+ * while the chat cannot carry a line: the history stays, the composer
+ * closes, and one line says what it waits for. */
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ChatBinding } from "../hooks/useChat";
+import { Icon } from "./Icon";
+import { EmojiPicker } from "./EmojiPicker";
+import { rememberRecent } from "./chatEmoji";
+
+/** Lines that belong to the private chat: yours ("user"), theirs
+ *  ("peer-user"), and the line that closes one of yours that never went
+ *  out ("human-unsent"). The agent's traffic has its own pane. */
+const PERSON_SENDERS = new Set(["user", "peer-user", "human-unsent"]);
+
+/** Who a line of the pane is from: you, the person at that machine, or —
+ *  on the line that closes one of yours — nobody, it never went. */
+export function privateLineWho(sender: string, name: string | null): string {
+  switch (sender) {
+    case "user":
+      return "you";
+    case "human-unsent":
+      return "not sent";
+    default:
+      return name ?? "them";
+  }
+}
+
+export function PrivateChat({
+  name,
+  chat,
+  roomChatUp,
+}: {
+  /** The machine's name — the person at it is who the lines are with. */
+  name: string | null;
+  chat: ChatBinding;
+  /** This machine's room chat is up: only then can a line go (live
+   *  delivery — the pane says so while it cannot). */
+  roomChatUp: boolean;
+}) {
+  const [draft, setDraft] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const logRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const emojiRef = useRef<HTMLButtonElement | null>(null);
+  // The emoji panel and the glyphs picked last — this session only,
+  // nothing on disk (as Only Humans keeps them).
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  const [recents, setRecents] = useState<string[]>([]);
+
+  const lines = chat.lines.filter((line) => PERSON_SENDERS.has(line.sender));
+
+  useEffect(() => {
+    logRef.current?.scrollTo?.({ top: logRef.current.scrollHeight });
+  }, [chat.lines.length]);
+
+  // The emoji panel has no business open on a chat that cannot send: it
+  // goes with the composer when the room chat drops.
+  useEffect(() => {
+    if (!roomChatUp) setEmojiOpen(false);
+  }, [roomChatUp]);
+
+  const submit = async () => {
+    const text = draft.trim();
+    if (!text || !roomChatUp || chat.sending) return;
+    setDraft("");
+    setError(null);
+    try {
+      await chat.send(text, false);
+    } catch (err) {
+      // Not sent (this machine's chat is not up, that machine's person is
+      // not in the room's chat…): said here, and the words come back. The
+      // honest "was not sent" line, when Rust keeps one for a line that
+      // waited and never went, arrives on its own.
+      setError(err instanceof Error ? err.message : String(err));
+      setDraft((current) => current || text);
+    }
+  };
+
+  /** A glyph where the caret is — Only Humans' own way, on the field
+   *  itself, so it lands right whether or not the field has the focus. */
+  const insertEmoji = (glyph: string) => {
+    if (!roomChatUp) return;
+    const input = inputRef.current;
+    if (!input) return;
+    const at = input.selectionStart ?? input.value.length;
+    input.setRangeText(glyph, at, input.selectionEnd ?? at, "end");
+    setDraft(input.value);
+    setRecents((prev) => rememberRecent(prev, glyph));
+  };
+  const closeEmoji = useCallback(() => setEmojiOpen(false), []);
+
+  return (
+    <div
+      className="conversation private-conversation"
+      aria-label={`Private chat with ${name ?? "that machine"}`}
+    >
+      <header className="agent-box-head">
+        <span className="agent-box-title" title="Person to person, end to end — it wakes no agent">
+          <Icon name="users" />
+          {name ? `the person at ${name}` : "the person at that machine"}
+        </span>
+      </header>
+      <div className="conversation-log" ref={logRef}>
+        {/* While this machine's room chat cannot carry the line, the one
+            who waits for it is said in the PERSON's words (the agent's
+            own waiting line stays in its pane) — the history stays under
+            it, and the say-hello line waits for a chat that can carry
+            one. */}
+        {!roomChatUp ? (
+          <p className="muted" role="status">
+            {`${
+              name ? `The person at ${name}` : "That machine"
+            } is reachable once this room's chat is up — it starts by itself.`}
+          </p>
+        ) : null}
+        {lines.length === 0 && roomChatUp ? (
+          <p className="muted">
+            {name
+              ? `Nothing yet — say hello to the person at ${name}.`
+              : "Nothing yet — say hello."}
+          </p>
+        ) : (
+          lines.map((line) => (
+            <div
+              key={line.id}
+              className={`chat-msg ${
+                line.sender.startsWith("peer") ? "incoming" : "outgoing"
+              }${line.sender === "human-unsent" ? " unsent" : ""}`}
+            >
+              <span className="chat-who">{privateLineWho(line.sender, name)}</span>
+              {line.body}
+            </div>
+          ))
+        )}
+      </div>
+      <div className="conversation-compose">
+        <input
+          ref={inputRef}
+          value={draft}
+          placeholder={roomChatUp ? `message ${name ?? "them"}…` : "the chat is connecting…"}
+          disabled={!roomChatUp}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              void submit();
+            }
+          }}
+          aria-label="Private message"
+        />
+        {/* The press must not take the caret out of the message, and the
+            panel's own button is its toggle — not a press outside it. */}
+        <button
+          ref={emojiRef}
+          type="button"
+          className="ghost icon-btn"
+          aria-label="Emoji"
+          title="Emoji"
+          aria-expanded={emojiOpen}
+          disabled={!roomChatUp}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => setEmojiOpen((open) => !open)}
+        >
+          <Icon name="smile" />
+        </button>
+        <button
+          type="button"
+          className="primary"
+          disabled={!draft.trim() || !roomChatUp || chat.sending}
+          onClick={() => void submit()}
+        >
+          <Icon name="send" />
+          Send
+        </button>
+      </div>
+      {error ? (
+        <p className="hint form-error" role="alert">
+          {error}
+        </p>
+      ) : null}
+      {emojiOpen ? (
+        <EmojiPicker recents={recents} anchor={emojiRef} onPick={insertEmoji} onClose={closeEmoji} />
+      ) : null}
+    </div>
+  );
+}

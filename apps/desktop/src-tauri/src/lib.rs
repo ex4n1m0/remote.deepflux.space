@@ -17,6 +17,7 @@ pub mod dl;
 pub mod elevate;
 pub mod http;
 pub mod human_chat;
+pub mod human_dm;
 pub mod image;
 pub mod ipc;
 pub mod mcp;

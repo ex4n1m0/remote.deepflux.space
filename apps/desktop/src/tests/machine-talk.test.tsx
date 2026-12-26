@@ -1,13 +1,15 @@
-/** A talk with a machine's agent, on the machine's page (ADR-019 step 3,
- * jsdom + testing-library). A machine of the account answers its agent box
- * over this machine's room chat: the message travels as a direct message
- * between the two chat nodes. So the page of such a machine is its name and
- * state, then the agent box whenever the room chat is up, and one line
- * while it is not — and nothing else (ADR-020: the remote-control engine is
- * gone, so no Control, no "Show screen", no Agent dial, no code). A message
- * that could not be sent says so under the box and comes back. And the room
- * pane never shows a line of another room — a direct message is not the
- * room's.
+/** A talk with a machine's agent, on the machine's view (ADR-019 step 3;
+ * the owner's design of 2026-12-26, jsdom + testing-library). A machine of
+ * the account answers its agent box over this machine's room chat: the
+ * message travels as a direct message between the two chat nodes. So the
+ * view of such a machine is its name and state, the private chat with its
+ * person (private-chat.test holds that pane's own), and — the right pane —
+ * its Arzak box whenever the room chat is up, one line in the column's
+ * place while it is not; nothing else (ADR-020: the remote-control engine
+ * is gone, so no Control, no "Show screen", no Agent dial, no code). A
+ * message that could not be sent says so under the box and comes back.
+ * And the room pane never shows a line of another room — a direct message
+ * is not the room's.
  *
  * The doubles are the account-gate.test ones (see that file's note). */
 import { mockIPC } from "@tauri-apps/api/mocks";
@@ -277,13 +279,18 @@ describe("a machine's page in the app (ADR-019 step 3)", () => {
   };
   const roomApp = async (roomState: HumanRoomState = roomJoined) => accountApp(roomState);
 
-  it("a picked machine's page is its name and state, then its agent box — with no remote-control verb and no code (ADR-020)", async () => {
+  it("a picked machine's view is its name and state, the private chat with its person, and its Arzak on the right (the owner, 2026-12-26)", async () => {
     await roomApp();
     expect(screen.getByRole("heading", { name: "LAPTOP" })).toBeTruthy();
     // Online: the account's list saw it now.
     expect(screen.getByText("online")).toBeTruthy();
+    // The middle: the private chat with the person at it — the agent's
+    // traffic is not this pane's.
+    expect(screen.getByLabelText("Private chat with LAPTOP")).toBeTruthy();
+    expect(screen.getByText("the person at LAPTOP")).toBeTruthy();
+    // The right: that machine's Arzak (moved over from the page).
     expect(agentBox()).toBeTruthy();
-    expect(screen.getByText("LAPTOP's agent")).toBeTruthy();
+    expect(screen.getByText("Arzak on LAPTOP")).toBeTruthy();
     expect(screen.getByText("Tell LAPTOP's agent what to do.")).toBeTruthy();
     // The engine's verbs are gone from the page…
     expect(screen.queryByRole("button", { name: "Control" })).toBeNull();
@@ -346,18 +353,32 @@ describe("a machine's page in the app (ADR-019 step 3)", () => {
     );
   });
 
-  it("while this machine's room chat is not up, the page says so in one line and has no box", async () => {
+  it("while this machine's room chat is not up, each pane says so in one line — and no box anywhere", async () => {
     await roomApp({ ...roomJoined, room: null, status: "connecting" });
     expect(agentBox()).toBeNull();
-    const line = waitingLine();
-    expect(line).toHaveProperty("tagName", "P");
-    expect(line?.getAttribute("role")).toBe("status");
+    // Both panes of the machine's view wait on the same chat, each in its
+    // own words (a review finding of 2026-12-26: the agent's verb never
+    // speaks for the person's pane): the private chat's person's line…
+    const privateLine = screen.getByText(
+      "The person at LAPTOP is reachable once this room's chat is up — it starts by itself.",
+    );
+    expect(privateLine).toHaveProperty("tagName", "P");
+    expect(privateLine.getAttribute("role")).toBe("status");
+    // …and the column's, where the Arzak box would be.
+    const columnLine = screen.getByText(`LAPTOP ${TALK_WAITING}`);
+    expect(columnLine).toHaveProperty("tagName", "P");
+    expect(columnLine.getAttribute("role")).toBe("status");
   });
 
   it("when the room chat comes up, the box appears by itself", async () => {
     await roomApp({ ...roomJoined, room: null, status: "connecting" });
     expect(agentBox()).toBeNull();
-    expect(waitingLine()).toBeTruthy();
+    expect(screen.getByText(`LAPTOP ${TALK_WAITING}`)).toBeTruthy();
+    expect(
+      screen.getByText(
+        "The person at LAPTOP is reachable once this room's chat is up — it starts by itself.",
+      ),
+    ).toBeTruthy();
     act(() => emit("human-chat://state", roomJoined));
     expect(agentBox()).toBeTruthy();
     expect(waitingLine()).toBeNull();
@@ -409,7 +430,7 @@ describe("a machine of this account that the list names no code for (ADR-019 ste
     expect(within(rail()).queryByRole("button", { name: "Control STUDY-PC" })).toBeNull();
     expect(within(rail()).queryByRole("button", { name: /^Forget/ })).toBeNull();
     expect(agentBox()).toBeTruthy();
-    expect(screen.getByText("STUDY-PC's agent")).toBeTruthy();
+    expect(screen.getByText("Arzak on STUDY-PC")).toBeTruthy();
     // ADR-020: nothing on the page speaks of screens — no code chip, and
     // not the "no screen" chip that stood in its place either.
     expect(document.querySelector(".machine-head .code-chip")).toBeNull();

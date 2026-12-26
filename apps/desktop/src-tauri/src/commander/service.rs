@@ -19,6 +19,7 @@ use super::{Listing, Stat};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -51,6 +52,11 @@ pub type Notice = Arc<dyn Fn(&str, &str) + Send + Sync>;
 /// button on another computer's page.
 pub type Capture = Arc<dyn Fn() -> Result<(u32, u32, Vec<u8>), String> + Send + Sync>;
 
+/// This machine's direct-path candidates, as the direct endpoint lists
+/// them ([`super::direct::Direct::addresses`]) — the answer to another
+/// computer's proposal (ADR-027).
+pub type Addresses = Arc<dyn Fn() -> Vec<SocketAddr> + Send + Sync>;
+
 pub struct FileService {
     held: Mutex<HashMap<u64, Held>>,
     next: AtomicU64,
@@ -62,6 +68,11 @@ pub struct FileService {
     /// This machine's screen, as `(width, height, jpeg)` — the screenshot
     /// button on another computer's page. `None` in the tests.
     capture: Option<Capture>,
+    /// This machine's direct-path candidates, behind the direct proposal
+    /// (ADR-027). `None` in the tests, or where the service is built
+    /// without the direct endpoint: the proposal is answered with "the
+    /// direct path is not available here".
+    addresses: Option<Addresses>,
     /// The session's tally: files read, files received, changes made.
     read: AtomicU64,
     received: AtomicU64,
@@ -121,12 +132,25 @@ impl FileService {
         allowed: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
         capture: Option<Capture>,
     ) -> Arc<Self> {
+        Self::with_addresses(notice, allowed, capture, None)
+    }
+
+    /// The app's service with the direct path behind it: the switch, the
+    /// screen, and this machine's direct-path candidates for the direct
+    /// proposal's answer (ADR-027).
+    pub fn with_addresses(
+        notice: Notice,
+        allowed: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        capture: Option<Capture>,
+        addresses: Option<Addresses>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             held: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
             notice,
             allowed,
             capture,
+            addresses,
             read: AtomicU64::new(0),
             received: AtomicU64::new(0),
             changed: AtomicU64::new(0),
@@ -296,6 +320,33 @@ impl Handler for FileService {
                     ),
                 );
                 reply(outcome)
+            }
+            // The direct path's negotiation (ADR-027, Phase 1): another
+            // computer of this account offers its candidate addresses;
+            // this one answers its own, so the side that dials knows
+            // where to try. The caller's list is held to the same bound
+            // this machine offers at (eight), and every entry has to be
+            // an address. A service without the direct endpoint behind it
+            // answers an error — and so does an app from before this op,
+            // its unknown-op one — which the caller reads as "stay on the
+            // relay".
+            "direct_proposal" => {
+                let offered = super::wire::arg(args, "addrs")?
+                    .as_array()
+                    .filter(|list| list.len() <= super::direct::DIRECT_ADDR_CAP)
+                    .ok_or("The call's addrs are not a short list of addresses")?;
+                for one in offered {
+                    one.as_str()
+                        .and_then(|text| text.parse::<SocketAddr>().ok())
+                        .ok_or("The call's addrs hold something that is not an address")?;
+                }
+                let mine = self
+                    .addresses
+                    .as_ref()
+                    .ok_or("The direct path is not available here")?;
+                reply(
+                    json!({ "addrs": mine().iter().map(|at| at.to_string()).collect::<Vec<_>>() }),
+                )
             }
             // The screenshot button on another computer's page: this
             // machine's picture as it is now — the same one its own agent
@@ -580,6 +631,13 @@ impl Endpoint for RemoteEndpoint {
     fn ping(&self) -> Result<(), String> {
         self.rpc.call("ping", json!({})).map(|_| ())
     }
+
+    /// The path is the wrapping endpoint's to know (a direct one or the
+    /// relay's, ADR-027); over the one connection this holds it is simply
+    /// whatever made it.
+    fn via(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Whether an endpoint's refusal means the connection is gone.
@@ -636,12 +694,15 @@ mod tests {
     }
 
     /// A file service behind a sealed connection, and the caller's end of it.
-    /// `switch` puts the Settings switch in front of every call and `capture`
-    /// puts this machine's screen behind the screenshot call, as the app
-    /// does (None in the tests that do not care).
+    /// `switch` puts the Settings switch in front of every call, `capture`
+    /// puts this machine's screen behind the screenshot call, and
+    /// `addresses` puts the direct path's candidates behind the direct
+    /// proposal (ADR-027), as the app does (None in the tests that do not
+    /// care).
     fn served_with(
         switch: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
         capture: Option<Capture>,
+        addresses: Option<Addresses>,
     ) -> Served {
         let (caller_static, caller_expect) = keys(43);
         let (service_static, service_expect) = keys(44);
@@ -659,12 +720,13 @@ mod tests {
             .expect("the responder thread")
             .expect("the responder's handshake");
         let (tx, said) = mpsc::channel();
-        let service = FileService::with_camera(
+        let service = FileService::with_addresses(
             Arc::new(move |action: &str, outcome: &str| {
                 let _ = tx.send((action.to_owned(), outcome.to_owned()));
             }),
             switch,
             capture,
+            addresses,
         );
         // The stream both talk over after the handshake.
         let (caller_stream, service_stream) = pair();
@@ -692,7 +754,7 @@ mod tests {
     }
 
     fn served() -> Served {
-        served_with(None, None)
+        served_with(None, None, None)
     }
 
     fn wait_for(engine: &Engine, id: &str, ready: impl Fn(&Job) -> bool) -> Job {
@@ -1046,7 +1108,7 @@ mod tests {
             let allowed = Arc::clone(&allowed);
             Arc::new(move || allowed.load(Ordering::Relaxed)) as Arc<dyn Fn() -> bool + Send + Sync>
         };
-        let served = served_with(Some(switch), None);
+        let served = served_with(Some(switch), None, None);
         served
             .rpc
             .call("list", json!({ "path": format!("C:{SEP}") }))
@@ -1058,6 +1120,57 @@ mod tests {
             .call("list", json!({ "path": format!("C:{SEP}") }))
             .expect_err("off: refused");
         assert!(why.contains("switched off"), "{why}");
+    }
+
+    /// The direct path's negotiation op (ADR-027): a service with the
+    /// endpoint's candidates behind it answers this machine's list, and
+    /// the caller's list is held to the bound both ends carry. A service
+    /// without the endpoint answers an error in words — as an app from
+    /// before the op answers its unknown-op one — and the caller reads
+    /// any error as "stay on the relay".
+    #[test]
+    fn a_direct_proposal_is_answered_with_this_machine_s_candidates() {
+        let offered = served_with(
+            None,
+            None,
+            Some(Arc::new(|| {
+                vec![
+                    "[2600:1:2:3::4]:60001".parse().expect("an address"),
+                    "192.168.1.5:60002".parse().expect("an address"),
+                ]
+            })),
+        );
+        let answer = offered
+            .rpc
+            .call("direct_proposal", json!({ "addrs": ["192.168.1.9:7"] }))
+            .expect("this machine's candidates");
+        assert_eq!(
+            answer["addrs"],
+            json!(["[2600:1:2:3::4]:60001", "192.168.1.5:60002"])
+        );
+        // No endpoint behind the service (the tests' usual shape, or the
+        // app's before the endpoint could start): refused, in words.
+        let plain = served();
+        assert_eq!(
+            plain
+                .rpc
+                .call("direct_proposal", json!({ "addrs": [] }))
+                .expect_err("nothing behind it"),
+            "The direct path is not available here"
+        );
+        // The bounds both ends carry: more candidates than the protocol
+        // allows, or an entry that is not an address, is refused.
+        let nine: Vec<String> = (0..9).map(|n| format!("192.168.1.{n}:7")).collect();
+        let why = offered
+            .rpc
+            .call("direct_proposal", json!({ "addrs": nine }))
+            .expect_err("too many candidates");
+        assert!(why.contains("short list"), "{why}");
+        let why = offered
+            .rpc
+            .call("direct_proposal", json!({ "addrs": ["not an address"] }))
+            .expect_err("not an address");
+        assert!(why.contains("not an address"), "{why}");
     }
 
     /// A Recycle Bin call that is refused is audited as refused, like
@@ -1098,7 +1211,7 @@ mod tests {
             Arc::new(move || lock(&takes).pop().expect("the test's shots"))
                 as Arc<dyn Fn() -> Result<(u32, u32, Vec<u8>), String> + Send + Sync>
         };
-        let with_camera = served_with(None, Some(capture));
+        let with_camera = served_with(None, Some(capture), None);
         let (answer, data) = with_camera
             .rpc
             .call_with("screenshot", json!({}), Vec::new())

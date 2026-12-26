@@ -466,6 +466,31 @@ input:focus {
   background: color-mix(in srgb, var(--muted) 55%, transparent);
 }
 
+/* The owner's design of 2026-12-26: each column shows one pane and keeps
+ * the other mounted, hidden, so a switch of view resets nothing (the
+ * workspace-under-Commander precedent). A slot fills its column; the
+ * panes' own display would beat the UA's [hidden], so the hiding is said
+ * here. */
+.pane-slot {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.pane-slot[hidden],
+.agent-column > [hidden] {
+  display: none;
+}
+
+/* The right column's cell: whichever of the two right panes shows fills it,
+ * and the divider sizes it the same whatever pane it holds. */
+.agent-column {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .pane-divider:hover::after,
 .pane-divider.dragging::after,
 .pane-divider:focus-visible::after {
@@ -812,12 +837,14 @@ html.pane-dragging body * {
     grid-template-columns: 200px minmax(0, 1fr);
   }
 
-  .assistant {
+  /* Stacked, the right column (2026-12-26: whichever pane it holds — the
+   * local Arzak or a machine's) is a row of its own: there is no width
+   * to share. */
+  .agent-column {
     grid-column: 1 / -1;
     max-height: 40vh;
   }
 
-  /* Stacked, the agent is a row of its own: there is no width to share. */
   .pane-divider {
     display: none;
   }
@@ -1259,6 +1286,13 @@ button.link {
  * carries the title and the rotate/close verbs. It is also the frame the
  * emoji panel opens in. */
 .human-conversation {
+  flex: 1;
+  position: relative;
+}
+
+/* The private chat with a machine's person (2026-12-26): the room pane's
+ * own shape — it fills its column, and the emoji panel anchors to it. */
+.private-conversation {
   flex: 1;
   position: relative;
 }
@@ -1765,6 +1799,12 @@ button > .icon:only-child {
   font-family: Consolas, monospace;
   font-size: 12px;
   overflow-wrap: anywhere;
+}
+
+/* ADR-027: the row's word for the way a copy goes (direct / relay). */
+.transfer-via {
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .transfer-state {

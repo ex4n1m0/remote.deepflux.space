@@ -717,6 +717,9 @@ function TransferRow({
         <span className="transfer-ways">
           {from} → {to}
         </span>
+        {/* ADR-027: which way a copy goes — direct, or through the relay.
+         * Plain and lowercase; a local-side copy says nothing. */}
+        {job.via !== null ? <span className="transfer-via">{job.via}</span> : null}
         <span className={"transfer-state st-" + job.state}>{jobStateWord(job.state)}</span>
       </div>
       <div className="update-progress-line">

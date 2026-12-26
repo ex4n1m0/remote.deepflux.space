@@ -1,9 +1,10 @@
 # ADR-027 — The Commander's direct path: same network, hole punching and IPv6, with the relay kept as the fallback
 
-Status: **planned (2026-12-22), nothing built — Phase 0 (the trial) RUN
-2026-12-22/23, its record is below.** Extends ADR-025 (the
-Commander and its relay). No code, no service and no release exists for
-this record until the owner says so.
+Status: **Phase 0 (the trial) run 2026-12-22/23, its record below; the
+owner ruled "do the recommended" (route B) and Phase 1 is BUILT, twice
+reviewed and RELEASED as part of 0.19.0 (2026-12-26) — the release
+record is the last section.** Extends ADR-025 (the Commander and its
+relay).
 
 ## The owner's words (2026-12-22)
 
@@ -333,3 +334,34 @@ traversed Windows Firewall on both machines — outbound always, inbound
 on the private network to the LAN relay); and — as ADR-025 still records
 — the relay path itself between two real machines in different places
 was measured by nobody but the owner, in ordinary use.
+
+## Phase 1 — the release record (0.19.0, 2026-12-26)
+
+Built per the owner's "do the recommended" (route B, Phase 1 first), on
+`commander/direct.rs` and around it: a QUIC endpoint (quinn 0.11, one
+socket per family — Windows forces post-bind `IPV6_V6ONLY`) whose
+identity is the SAME Noise_XX handshake bound to the exact bytes of both
+machines' 144-byte tickets as the relay's connection (`relay::prologue`),
+negotiated by a `direct_proposal` op over the relay's sealed channel
+(asked again every 60 s while no direct line lives; the tie-break — the
+lexicographically lower installation id dials — means a copy started only
+from the higher side waits for the other's first call), per call
+relay→direct→relay, the window told per job (`via`), candidates offered =
+own global IPv6 first, then unique-local, then private IPv4, capped at 8
+and deduplicated; an offered list is trimmed by the same rule before any
+dial. Two independent reviews (correctness + security), their findings
+fixed: the door verifies the caller's ticket BEFORE ours crosses (the
+account server's signature names this account to whoever reads it), no
+ticket is cached (asked fresh per connection, so a machine that changed
+accounts is refused at once and sign-out cuts the path as it cuts the
+relay), the listener answers at most 8 unanswered connections, the relay
+never waits on the direct (a link that fails stops the direct and the
+asking starts both again), and a stopped endpoint's door refuses at
+once. Gates on the final tree: rust fmt/clippy clean, 674 tests 0
+failed; window typecheck/eslint clean, 385 tests 0 failed — all run by
+the integrator, logs in `gate-logs/`.
+
+Not verified, as ever: anything live between two of the owner's real
+machines — the owner's own two-computer test after the release. Phase 2
+(hole punching, the VM's address reply) waits for the owner's word, as do
+the ADR's open decisions 2–4.

@@ -138,6 +138,10 @@ export interface CommanderJob {
   doneBytes: number;
   rateBytesPerSec: number | null;
   current: string | null;
+  /** Which way a copy to or from another computer travels (ADR-027):
+   * "direct" or "relay", said per file — null while it is this computer
+   * only, and for a job list from a Rust before the field. */
+  via: "direct" | "relay" | null;
   /** Why a job failed or was cancelled. While `connecting`, why it waits. */
   error: string | null;
   createdMs: number;
@@ -149,9 +153,11 @@ export interface CommanderPeer {
   machine: string;
   /** Every state Rust reports, and only those: `old-app` is a computer
    * signed in to the account but not on the relay — a Deeparzak from before
-   * the Commander, most likely. (An earlier list here had `connecting` and
-   * `error` too: Rust reports neither.) */
-  state: "idle" | "ready" | "offline" | "old-app" | "refused";
+   * the Commander, most likely; `direct` is a live direct connection
+   * serving that machine's files (ADR-027) where the relay's did. (An
+   * earlier list here had `connecting` and `error` too: Rust reports
+   * neither.) */
+  state: "idle" | "ready" | "direct" | "offline" | "old-app" | "refused";
   detail: string | null;
 }
 

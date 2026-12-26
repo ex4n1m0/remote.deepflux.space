@@ -6,8 +6,9 @@
 //! A command's work is disks and the network, so it runs off the window's
 //! own thread; what crosses the IPC is names, sizes and progress.
 
+use super::direct::{Direct, DirectOptions};
 use super::engine::{self, CopyArgs, Endpoint, Engine, Job, JobAction, LocalEndpoint};
-use super::relay::{Link, LinkOptions, RelayedEndpoint};
+use super::relay::{Link, LinkOptions, PeerEndpoint};
 use super::service::FileService;
 use super::{Listing, Resolution, Root, TrashOutcome, TrashPlan, local, now_ms};
 use crate::agent::audit::{AuditEntry, AuditLog};
@@ -51,9 +52,13 @@ pub struct Host {
     engine: Arc<Engine>,
     /// The relay session, once a ticket could be had (it needs a sign-in).
     link: Mutex<Option<Arc<Link>>>,
-    /// The other computers' files: one sealed connection each, kept while
-    /// the link lives and used by every listing, verb and job to it.
-    endpoints: Mutex<HashMap<String, Arc<RelayedEndpoint>>>,
+    /// The direct endpoint (ADR-027), held beside the link and started
+    /// with it: same tickets, same switch, same file service — the relay
+    /// stays the always-works path; this is the fast one.
+    direct: Mutex<Option<Arc<Direct>>>,
+    /// The other computers' files: one endpoint each, kept while the link
+    /// lives and used by every listing, verb and job to it.
+    endpoints: Mutex<HashMap<String, Arc<PeerEndpoint>>>,
     /// What the link last said of a computer: a state and a line, by key.
     peers: Mutex<HashMap<String, (String, String)>>,
     /// The computers using this one's files right now (their keys).
@@ -127,10 +132,11 @@ fn file_service_on(app: &AppHandle) -> bool {
     })
 }
 
-/// Another computer's files, over the relay: the one connection this app
-/// keeps to it. (A connection per call was what review found here: a
+/// Another computer's files: the one endpoint this app keeps to it, over
+/// a direct connection where one serves and the relay's otherwise
+/// (ADR-027). (A connection per call was what review found here once: a
 /// handshake each time, and a pair left open at the relay each time.)
-fn far(app: &AppHandle, machine: &str) -> Result<Arc<RelayedEndpoint>, String> {
+fn far(app: &AppHandle, machine: &str) -> Result<Arc<PeerEndpoint>, String> {
     let services = app
         .try_state::<AppServices>()
         .ok_or_else(|| "The app is not ready yet".to_owned())?;
@@ -139,16 +145,21 @@ fn far(app: &AppHandle, machine: &str) -> Result<Arc<RelayedEndpoint>, String> {
         .clone()
         .filter(|link| link.is_live())
         .ok_or_else(|| NOT_LINKED.to_owned())?;
+    let direct = lock(&services.commander.direct)
+        .clone()
+        .ok_or_else(|| NOT_LINKED.to_owned())?;
     let mut kept = lock(&services.commander.endpoints);
-    let stands = kept
-        .get(machine)
-        .filter(|kept| Arc::ptr_eq(&kept.link, &link) && kept.target == target);
+    let stands = kept.get(machine).filter(|kept| {
+        Arc::ptr_eq(&kept.link, &link)
+            && Arc::ptr_eq(&kept.direct, &direct)
+            && kept.target == target
+    });
     if let Some(kept) = stands {
         return Ok(Arc::clone(kept));
     }
     // A connection to what is no longer that computer (or over a link that
     // was replaced) is let go by the exchange itself.
-    let made = RelayedEndpoint::new(link, target);
+    let made = PeerEndpoint::new(link, direct, target);
     kept.insert(machine.to_owned(), Arc::clone(&made));
     Ok(made)
 }
@@ -173,6 +184,40 @@ fn endpoint_for(app: AppHandle) -> engine::EndpointFor {
             Ok(endpoint as Arc<dyn Endpoint>)
         }
     })
+}
+
+/// One round of asking for both paths (ADR-027): the direct endpoint
+/// first — its candidates into `direct_made` before the link is started,
+/// so the service the session's first connection builds finds them —
+/// then the relay link REGARDLESS, the always-works path: neither waits
+/// for the other. A direct endpoint that cannot be paired with a link is
+/// stopped again and the holder emptied (nothing of the fast path
+/// outlives its relay session, and no socket or thread of it leaks
+/// through an outage); a link that comes up without a direct endpoint
+/// leaves the asking to the next round. Answers what is up now.
+fn ask_for_both<T>(
+    direct_made: &Arc<Mutex<Option<Arc<Direct>>>>,
+    held: Option<Arc<Direct>>,
+    make_direct: impl FnOnce() -> Result<Arc<Direct>, String>,
+    make_link: impl FnOnce() -> Result<T, String>,
+) -> (Option<Arc<Direct>>, Result<T, String>) {
+    let mut held = held;
+    if held.is_none()
+        && let Ok(made) = make_direct()
+    {
+        *lock(direct_made) = Some(Arc::clone(&made));
+        held = Some(made);
+    }
+    match make_link() {
+        Ok(link) => (held, Ok(link)),
+        Err(why) => {
+            if let Some(direct) = held.take() {
+                direct.stop();
+            }
+            *lock(direct_made) = None;
+            (None, Err(why))
+        }
+    }
 }
 
 impl Host {
@@ -204,6 +249,7 @@ impl Host {
             app,
             engine,
             link: Mutex::new(None),
+            direct: Mutex::new(None),
             endpoints: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             active: Mutex::new(Vec::new()),
@@ -214,83 +260,155 @@ impl Host {
         Ok(host)
     }
 
-    /// Asks for the relay session until it is up; from there the link
-    /// keeps itself up. One thread asks at a time.
+    /// Asks for the relay session and the direct endpoint until both are
+    /// up (both need a ticket, so both need a sign-in). The two askings
+    /// are independent — the relay is the always-works path and never
+    /// waits for the fast one, which is asked for again on its own while
+    /// the relay's asking goes on. From there the link keeps itself up,
+    /// and the direct endpoint listens for as long as the app runs — the
+    /// account session guards its door, exactly as it guards the relay's.
+    /// One thread asks at a time.
     fn keep_linked(self: Arc<Self>) {
         if self.linking.swap(true, Ordering::SeqCst) {
             return;
         }
+        // The file service the handler builds answers the direct path's
+        // candidates, and the endpoint that lists them is made only after
+        // the options are: this holder joins them — filled the moment an
+        // endpoint starts, emptied when its round ends without a link.
+        let direct_made = Arc::new(Mutex::new(None::<Arc<Direct>>));
+        let mut direct: Option<Arc<Direct>> = None;
         loop {
-            match self.options().and_then(Link::start) {
-                Ok(link) => {
-                    *lock(&self.link) = Some(link);
-                    break;
-                }
-                Err(_) => std::thread::sleep(Duration::from_secs(10)),
+            // Both up: the host holds them, and the asking ends (the link
+            // keeps itself up from here).
+            let link_live = || lock(&self.link).as_ref().is_some_and(|link| link.is_live());
+            if let Some(direct) = direct.as_ref()
+                && link_live()
+            {
+                *lock(&self.direct) = Some(Arc::clone(direct));
+                break;
             }
+            let Ok((link_options, direct_options)) = self.options(&direct_made) else {
+                std::thread::sleep(Duration::from_secs(10));
+                continue;
+            };
+            let live = lock(&self.link).clone().filter(|link| link.is_live());
+            let (made, link) = ask_for_both(
+                &direct_made,
+                direct.take(),
+                || Direct::start(direct_options),
+                || match live {
+                    // A live session is the link's answer for this round:
+                    // asking again would start a second one.
+                    Some(link) => Ok(link),
+                    None => Link::start(link_options),
+                },
+            );
+            direct = made;
+            if let Ok(link) = link {
+                *lock(&self.link) = Some(Arc::clone(&link));
+                if direct.is_some() {
+                    // Both came up: the loop's next look breaks.
+                    continue;
+                }
+            }
+            std::thread::sleep(Duration::from_secs(10));
         }
         self.linking.store(false, Ordering::SeqCst);
     }
 
-    fn options(&self) -> Result<Arc<LinkOptions>, String> {
+    /// The options of both paths, from the same sources (ADR-027): the
+    /// relay's link and the direct endpoint answer the same tickets, the
+    /// same Settings switch and the same file service. `direct_made` is
+    /// where the handler finds the direct endpoint once it exists, for
+    /// the candidates its proposals answer with.
+    fn options(
+        &self,
+        direct_made: &Arc<Mutex<Option<Arc<Direct>>>>,
+    ) -> Result<(Arc<LinkOptions>, DirectOptions), String> {
         let (app, audited) = (self.app.clone(), self.app.clone());
-        Ok(Arc::new(LinkOptions {
-            keys: super::relay::TICKET_KEYS.to_vec(),
-            identity: crate::swarm::commander_identity()?,
-            ticket: Arc::new(crate::swarm::relay_ticket),
-            resolve: Arc::new(move |id: &str| resolve(&app, id)),
-            accepts: Arc::new({
-                let app = self.app.clone();
-                move |_| file_service_on(&app)
-            }),
-            // What this computer does for another is audited as it happens,
-            // under that computer: the operation's name and how it went,
-            // nothing more.
-            handler: Arc::new({
-                let audited = audited.clone();
-                let switch = self.app.clone();
-                move |peer: &super::relay::Peer| {
-                    let who = peer.machine.clone().unwrap_or_else(|| "unknown".to_owned());
-                    let audited = audited.clone();
-                    let switch = switch.clone();
-                    FileService::with_camera(
-                        Arc::new(move |action: &str, outcome: &str| {
-                            AuditLog::shared(&audited).record(AuditEntry::new(
-                                &format!("peer-commander:{who}"),
-                                "commander",
-                                action,
-                                outcome,
-                            ));
-                        }),
-                        // Asked at every call, not only when a connection
-                        // is offered: one that was open when the switch
-                        // went off stops serving at that moment.
-                        Some(Arc::new(move || file_service_on(&switch))),
-                        // The picture the screenshot button asks for: the
-                        // same one this machine's own agent takes.
-                        Some(Arc::new(|| {
-                            crate::agent::localdesktop::screenshot()
-                                .map(|shot| (shot.space.width, shot.space.height, shot.jpeg))
-                        })),
-                    )
-                }
-            }),
-            remote_active: Arc::new({
-                let app = self.app.clone();
-                move |peer| with_host(&app, |host| host.remote_active(peer))
-            }),
-            session_ended: Arc::new({
-                let app = self.app.clone();
-                move |peer, tally| {
-                    let who = peer.machine.as_deref().unwrap_or("unknown");
-                    AuditLog::shared(&app).record(AuditEntry::new(
-                        &format!("peer-commander:{who}"),
-                        "commander",
-                        "session-ended",
-                        tally,
-                    ));
-                }
-            }),
+        let identity = crate::swarm::commander_identity()?;
+        let keys = super::relay::TICKET_KEYS.to_vec();
+        let ticket: Arc<dyn Fn() -> Result<(String, super::relay::Ticket), String> + Send + Sync> =
+            Arc::new(crate::swarm::relay_ticket);
+        let resolve: super::relay::Resolve = Arc::new(move |id: &str| resolve(&app, id));
+        let accepts: Arc<dyn Fn(&super::relay::Peer) -> bool + Send + Sync> = {
+            let app = self.app.clone();
+            Arc::new(move |_| file_service_on(&app))
+        };
+        // What this computer does for another is audited as it happens,
+        // under that computer: the operation's name and how it went,
+        // nothing more.
+        let handler: super::relay::ServiceFor = {
+            let (audited, switch, direct_made) =
+                (audited.clone(), self.app.clone(), Arc::clone(direct_made));
+            Arc::new(move |peer: &super::relay::Peer| {
+                let who = peer.machine.clone().unwrap_or_else(|| "unknown".to_owned());
+                let (audited, switch, direct_made) =
+                    (audited.clone(), switch.clone(), Arc::clone(&direct_made));
+                FileService::with_addresses(
+                    Arc::new(move |action: &str, outcome: &str| {
+                        AuditLog::shared(&audited).record(AuditEntry::new(
+                            &format!("peer-commander:{who}"),
+                            "commander",
+                            action,
+                            outcome,
+                        ));
+                    }),
+                    // Asked at every call, not only when a connection
+                    // is offered: one that was open when the switch
+                    // went off stops serving at that moment — and so
+                    // does one that was open when the account session
+                    // ended (the direct path is cut with the relay's,
+                    // ADR-027).
+                    Some(Arc::new(move || {
+                        file_service_on(&switch) && crate::swarm::commander_signed_in()
+                    })),
+                    // The picture the screenshot button asks for: the
+                    // same one this machine's own agent takes.
+                    Some(Arc::new(|| {
+                        crate::agent::localdesktop::screenshot()
+                            .map(|shot| (shot.space.width, shot.space.height, shot.jpeg))
+                    })),
+                    // The direct path's candidates (ADR-027), once the
+                    // endpoint that lists them exists.
+                    lock(&direct_made).clone().map(|direct| {
+                        Arc::new(move || direct.addresses())
+                            as Arc<dyn Fn() -> Vec<std::net::SocketAddr> + Send + Sync>
+                    }),
+                )
+            })
+        };
+        let signed_in: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(crate::swarm::commander_signed_in);
+        // The same sign and the same audit line on both paths (ADR-025,
+        // ADR-027): a direct session shows and is said exactly as a
+        // relayed one is.
+        let remote_active: super::relay::RemoteActive = {
+            let app = self.app.clone();
+            Arc::new(move |peer| with_host(&app, |host| host.remote_active(peer)))
+        };
+        let session_ended: super::relay::SessionEnded = {
+            let app = self.app.clone();
+            Arc::new(move |peer, tally| {
+                let who = peer.machine.as_deref().unwrap_or("unknown");
+                AuditLog::shared(&app).record(AuditEntry::new(
+                    &format!("peer-commander:{who}"),
+                    "commander",
+                    "session-ended",
+                    tally,
+                ));
+            })
+        };
+        let link = Arc::new(LinkOptions {
+            keys: keys.clone(),
+            identity: identity.clone(),
+            ticket: Arc::clone(&ticket),
+            resolve: Arc::clone(&resolve),
+            accepts: Arc::clone(&accepts),
+            handler: Arc::clone(&handler),
+            remote_active: Arc::clone(&remote_active),
+            session_ended: Arc::clone(&session_ended),
             peer_state: Arc::new({
                 let app = self.app.clone();
                 move |machine, state, detail| {
@@ -299,9 +417,23 @@ impl Host {
             }),
             // The relay session follows the account session: signed out,
             // it ends, with every connection through it.
-            signed_in: Arc::new(crate::swarm::commander_signed_in),
+            signed_in: Arc::clone(&signed_in),
             patience: super::relay::Patience::default(),
-        }))
+        });
+        let direct = DirectOptions {
+            keys,
+            identity,
+            ticket,
+            resolve,
+            accepts,
+            handler,
+            remote_active,
+            session_ended,
+            // And the direct endpoint follows the account session the same
+            // way: signed out, no ticket can be had, so no caller is taken.
+            signed_in,
+        };
+        Ok((link, direct))
     }
 
     /// Another computer started (or stopped) using this one's files.
@@ -611,6 +743,140 @@ pub async fn commander_peers(app: AppHandle) -> Result<Vec<PeerView>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commander::relay::Ticket;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    /// The account server's signing key for the tests, and the list the
+    /// apps trust.
+    fn keys() -> (SigningKey, Vec<(u8, [u8; 32])>) {
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let mut public = [0u8; 32];
+        public.copy_from_slice(&signing.verifying_key().to_bytes());
+        (signing, vec![(1, public)])
+    }
+
+    /// A ticket the way the account server makes it, for the tests' one
+    /// account.
+    fn ticket_of(signing: &SigningKey, public_key: [u8; 32]) -> Ticket {
+        let mut head = [0u8; 80];
+        head[..4].copy_from_slice(b"DZT1");
+        head[4] = 1;
+        head[8..24].copy_from_slice(&[5u8; 16]);
+        head[24..56].copy_from_slice(&public_key);
+        head[56..64].copy_from_slice(&(now_ms() + 600_000).to_le_bytes());
+        head[64..80].copy_from_slice(&[3u8; 16]);
+        let mut bytes = head.to_vec();
+        bytes.extend_from_slice(&signing.sign(&head).to_bytes());
+        Ticket::from_bytes(&bytes).expect("a ticket")
+    }
+
+    /// One computer's direct endpoint for the wiring's tests.
+    fn direct_of(
+        seed: u8,
+        signing: &Arc<SigningKey>,
+        keys: Vec<(u8, [u8; 32])>,
+    ) -> Result<Arc<Direct>, String> {
+        let identity = super::super::relay::Identity::from_seed(&[seed; 32]);
+        let (signing, public_key) = (Arc::clone(signing), identity.public_key);
+        Direct::start(DirectOptions {
+            keys,
+            identity,
+            ticket: Arc::new(move || {
+                Ok((
+                    "the origin is the relay's business".to_owned(),
+                    ticket_of(&signing, public_key),
+                ))
+            }),
+            resolve: Arc::new(|_: &str| None),
+            handler: Arc::new(|_| FileService::new(Arc::new(|_, _| {}))),
+            accepts: Arc::new(|_| true),
+            remote_active: Arc::new(|_| {}),
+            session_ended: Arc::new(|_, _| {}),
+            signed_in: Arc::new(|| true),
+        })
+    }
+
+    /// A candidate a computer on this same machine can dial at one
+    /// endpoint: its IPv4 port on the loopback address.
+    fn loopback_of(direct: &Direct) -> Option<std::net::SocketAddr> {
+        let port = direct
+            .addresses()
+            .into_iter()
+            .find(|at| at.is_ipv4())?
+            .port();
+        Some(std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+        ))
+    }
+
+    /// The wiring's partial failure (ADR-027): a relay origin that
+    /// refuses must not leave the direct endpoint running — the link is
+    /// the always-works path, and nothing of the fast path outlives its
+    /// relay session — while the next round, with the relay answering,
+    /// brings both up. And the direct endpoint's own failure blocks
+    /// nothing: the link comes up regardless.
+    #[test]
+    fn a_direct_endpoint_without_its_link_is_stopped_and_asked_for_again() {
+        let (signing, keys) = keys();
+        let signing = Arc::new(signing);
+        // One direct endpoint, up and answering at its port.
+        let direct = direct_of(81, &signing, keys.clone()).expect("the direct endpoint");
+        let Some(at) = loopback_of(&direct) else {
+            eprintln!("SKIPPED: this machine offered no IPv4 candidate to dial");
+            return;
+        };
+        let theirs = ticket_of(
+            &signing,
+            super::super::relay::Identity::from_seed(&[81; 32]).public_key,
+        );
+        let probe = direct_of(82, &signing, keys.clone()).expect("the probe");
+        probe
+            .connect(&theirs, &[at])
+            .expect("the endpoint answers while it runs");
+        // One round whose link cannot be had: the direct endpoint is
+        // stopped — its port no longer answers — and the holder is
+        // emptied.
+        let made = Arc::new(Mutex::new(None::<Arc<Direct>>));
+        let (held, link) = ask_for_both(
+            &made,
+            Some(Arc::clone(&direct)),
+            || panic!("a held endpoint is not asked for again"),
+            || Err::<Arc<Direct>, _>("the relay origin refused the session".to_owned()),
+        );
+        assert!(held.is_none(), "the direct endpoint was stopped, not kept");
+        assert!(link.is_err());
+        assert!(lock(&made).is_none(), "the holder was emptied");
+        let why = match probe.connect(&theirs, &[at]) {
+            Err(why) => why,
+            Ok(_) => panic!("the stopped endpoint's port no longer answers"),
+        };
+        assert!(why.contains("No direct connection"), "{why}");
+        // The next round, with the relay answering: both are up and the
+        // holder is filled.
+        let (held, link) = ask_for_both(
+            &made,
+            None,
+            || direct_of(83, &signing, keys.clone()),
+            || Ok("the relay session"),
+        );
+        assert!(held.is_some(), "the direct endpoint came up");
+        assert_eq!(link.expect("the link came up"), "the relay session");
+        assert!(lock(&made).is_some());
+        // And a round whose direct endpoint fails blocks nothing: the
+        // link is the always-works path, whatever the fast one does.
+        let (held, link) = ask_for_both(
+            &Arc::new(Mutex::new(None)),
+            None,
+            || Err("no socket could be bound".to_owned()),
+            || Ok("the relay session"),
+        );
+        assert!(held.is_none());
+        assert_eq!(
+            link.expect("the link came up regardless"),
+            "the relay session"
+        );
+    }
 
     #[test]
     fn the_commander_s_settings_patch_and_request_are_camel_case_on_the_wire() {

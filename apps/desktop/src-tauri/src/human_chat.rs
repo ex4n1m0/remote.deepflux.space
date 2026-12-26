@@ -211,19 +211,81 @@ pub(crate) enum Ctrl {
         ask: Option<(String, String)>,
         wait: Duration,
     },
+    /// 2026-12-26 (the owner): a PERSON's direct line to the person at the
+    /// machine `peer`'s chat identity — the private chat. `body` is what
+    /// [`crate::human_dm`] packs; `line` is the machine's key and the line's
+    /// id, for the honest "was not sent" line in its conversation when it
+    /// never goes out. `wait` is how long it may wait for its conversation
+    /// to open — never more than [`DM_PENDING_MAX`].
+    HumanDm {
+        peer: String,
+        body: String,
+        line: (String, String),
+        wait: Duration,
+    },
+}
+
+/// ADR-019 step 3 (2026-12-26, the private chat): what a direct message
+/// that never goes out is — an agent's ask or a person's line — so its
+/// conversation is closed by the side that sent it, in its own words. Both
+/// hold the machine's key and the line's id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DueClose {
+    /// An ask of the machine `key`'s agent, under its call id — closed by
+    /// [`crate::agent_dm::not_sent`].
+    AgentAsk { key: String, call: String },
+    /// A person's private line to the machine `key`, under its id — closed
+    /// by [`crate::human_dm::not_sent`], in the private chat's words.
+    PersonLine { key: String, call: String },
+}
+
+/// Why a direct message that never went out did not. The machinery is the
+/// one channel's; the WORDS are the sending side's own, per kind
+/// ([`never_sent_words`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NeverWhy {
+    /// The direct conversation never opened while the message was good to
+    /// wait.
+    NoConversation,
+    /// This machine's chat node was not running.
+    NoChat,
+    /// The room chat restarted while the conversation was opening.
+    ChatRestarted,
+    /// This machine left the room's chat.
+    Left,
+}
+
+/// The words that close a direct message which never went out — the
+/// sender's own, per kind.
+fn never_sent_words(what: &DueClose, why: NeverWhy) -> &'static str {
+    match what {
+        DueClose::AgentAsk { .. } => match why {
+            NeverWhy::NoConversation => crate::agent_dm::NOT_SENT_NO_CONVERSATION,
+            NeverWhy::NoChat => crate::agent_dm::NOT_SENT_NO_CHAT,
+            NeverWhy::ChatRestarted => crate::agent_dm::NOT_SENT_CHAT_RESTARTED,
+            NeverWhy::Left => crate::agent_dm::NOT_SENT_LEFT,
+        },
+        DueClose::PersonLine { .. } => match why {
+            NeverWhy::NoConversation => crate::human_dm::NOT_SENT_NO_CONVERSATION,
+            NeverWhy::NoChat => crate::human_dm::NOT_SENT_NO_CHAT,
+            NeverWhy::ChatRestarted => crate::human_dm::NOT_SENT_CHAT_RESTARTED,
+            NeverWhy::Left => crate::human_dm::NOT_SENT_LEFT,
+        },
+    }
 }
 
 /// ADR-019 step 3: what waits for a direct conversation to open — and until
-/// when. An ask that could not go out while it was good for is closed in its
-/// conversation ([`close_never_sent`]): never sent an hour late, when the far
-/// side refuses an ask that old anyway (nothing bounded this list before —
-/// found by review).
+/// when. What could not go out while it was good for is closed in its
+/// conversation ([`close_one`]): never sent an hour late, when the far
+/// side refuses a message that old anyway (nothing bounded this list
+/// before — found by review).
 struct PendingDm {
     peer: String,
     body: String,
-    /// An ask: the machine's key and the ask's call id. An answer carries
-    /// None — one that never goes out is simply dropped.
-    ask: Option<(String, String)>,
+    /// What this message closes in its conversation when it never goes out
+    /// — the ask's or the person's, by who sent it. An answer carries None
+    /// — one that never goes out is simply dropped.
+    close: Option<DueClose>,
     until: Instant,
 }
 
@@ -312,30 +374,31 @@ impl DmChannels {
     }
 }
 
-/// ADR-019 step 3: what never goes out is closed in the conversation of the
-/// machine it was for — nobody waits for ever for it. An answer that never
-/// goes out is simply dropped (a limit of the ADR).
-fn close_never_sent(
-    app: &AppHandle,
-    gone: impl IntoIterator<Item = PendingDm>,
-    reason: &'static str,
-) {
+/// ADR-019 step 3: what never goes out is closed in the conversation of
+/// the machine it was for — nobody waits for ever for it — by the side that
+/// sent it, in its own words. What carries nothing to close (an answer) is
+/// simply dropped (a limit of the ADR).
+fn close_one(app: &AppHandle, close: Option<DueClose>, why: NeverWhy) {
+    let Some(what) = close else { return };
+    let reason = never_sent_words(&what, why);
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || match &what {
+        DueClose::AgentAsk { key, call } => crate::agent_dm::not_sent(&app, key, call, reason),
+        DueClose::PersonLine { key, call } => crate::human_dm::not_sent(&app, key, call, reason),
+    });
+}
+
+/// Every one of what never went out, each in its own conversation's words.
+fn close_never_sent(app: &AppHandle, gone: impl IntoIterator<Item = PendingDm>, why: NeverWhy) {
     for gone in gone {
-        close_ask(app, gone.ask, reason);
+        close_one(app, gone.close, why);
     }
 }
 
-fn close_ask(app: &AppHandle, ask: Option<(String, String)>, reason: &'static str) {
-    if let Some((code, call)) = ask {
-        let app = app.clone();
-        tokio::task::spawn_blocking(move || crate::agent_dm::not_sent(&app, &code, &call, reason));
-    }
-}
-
-/// What waited for its conversation longer than [`DM_PENDING_MAX`] is closed:
+/// What waited for its conversation longer than it was good to is closed:
 /// it never goes out that late.
 fn close_expired(app: &AppHandle, dm: &mut DmChannels) {
-    close_never_sent(app, dm.expired(), crate::agent_dm::NOT_SENT_NO_CONVERSATION);
+    close_never_sent(app, dm.expired(), NeverWhy::NoConversation);
 }
 
 /// Managed state: the control channel to the node thread (None until
@@ -638,11 +701,7 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                         // What waited for the old node never goes out: said
                         // so at once, where it was typed — not at the next
                         // event of the new one.
-                        close_never_sent(
-                            &app,
-                            dm.sync(generation),
-                            crate::agent_dm::NOT_SENT_CHAT_RESTARTED,
-                        );
+                        close_never_sent(&app, dm.sync(generation), NeverWhy::ChatRestarted);
                         // ADR-019 (2026-11-30): the room is the account's — the
                         // word is stretched with the account key of the saved
                         // session. Without one (the account ended) there is no
@@ -795,33 +854,68 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                         // holds the key before the frame arrives.
                         let Some(handle) = &node else {
                             eprintln!("[agent-dm] no chat node is running — not sent");
-                            close_ask(&app, ask, crate::agent_dm::NOT_SENT_NO_CHAT);
+                            close_one(
+                                &app,
+                                ask.map(|(key, call)| DueClose::AgentAsk { key, call }),
+                                NeverWhy::NoChat,
+                            );
                             continue 'run;
                         };
-                        close_never_sent(
+                        dm_out(
                             &app,
-                            dm.sync(generation),
-                            crate::agent_dm::NOT_SENT_CHAT_RESTARTED,
-                        );
-                        close_expired(&app, &mut dm);
-                        let _ = handle
-                            .cmd_tx
-                            .send(Command::OpenDm { peer: peer.clone() })
-                            .await;
-                        match dm.rooms.get(&peer).cloned() {
-                            Some(room) => {
-                                let _ = handle
-                                    .cmd_tx
-                                    .send(Command::SendMessage { room, text: body })
-                                    .await;
-                            }
-                            None => dm.pending.push(PendingDm {
+                            handle,
+                            &mut dm,
+                            generation,
+                            OutDm {
                                 peer,
                                 body,
-                                ask,
-                                until: until_from(wait),
-                            }),
-                        }
+                                close: ask
+                                    .map(|(key, call)| DueClose::AgentAsk { key, call }),
+                                wait,
+                            },
+                        )
+                        .await;
+                    }
+                    Ctrl::HumanDm {
+                        peer,
+                        body,
+                        line,
+                        wait,
+                    } => {
+                        // 2026-12-26 (the owner): a person's direct line —
+                        // the private chat, out the same way an ask goes:
+                        // the invite, the frame when the conversation is
+                        // open, and the honest close in the conversation,
+                        // the private chat's own words, when neither
+                        // happened while the line was good to wait.
+                        let Some(handle) = &node else {
+                            eprintln!("[human-dm] no chat node is running — not sent");
+                            close_one(
+                                &app,
+                                Some(DueClose::PersonLine {
+                                    key: line.0,
+                                    call: line.1,
+                                }),
+                                NeverWhy::NoChat,
+                            );
+                            continue 'run;
+                        };
+                        dm_out(
+                            &app,
+                            handle,
+                            &mut dm,
+                            generation,
+                            OutDm {
+                                peer,
+                                body,
+                                close: Some(DueClose::PersonLine {
+                                    key: line.0,
+                                    call: line.1,
+                                }),
+                                wait,
+                            },
+                        )
+                        .await;
                     }
                     Ctrl::Send { text } => {
                         if let Some(handle) = &node {
@@ -850,11 +944,7 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                         // a conversation never goes out — said so at once, in
                         // its own words (a review note of step 4: it was said
                         // ten minutes later, as "not reached").
-                        close_never_sent(
-                            &app,
-                            dm.sync(generation),
-                            crate::agent_dm::NOT_SENT_LEFT,
-                        );
+                        close_never_sent(&app, dm.sync(generation), NeverWhy::Left);
                         // ADR-019 step 3: this machine's chat node is gone until a new one is up.
                         crate::agent_dm::node_gone(&app);
                         hub_recheck_at = None;
@@ -904,6 +994,55 @@ async fn teardown(node: &mut Option<NodeHandle>, forward: &mut Option<JoinHandle
     }
     if let Some(fwd) = forward.take() {
         fwd.abort();
+    }
+}
+
+/// One direct message on its way out, either kind: to which chat identity,
+/// what body, what closes in its conversation when it never goes out, and
+/// how long it may wait for that conversation to open.
+struct OutDm {
+    peer: String,
+    body: String,
+    close: Option<DueClose>,
+    wait: Duration,
+}
+
+/// The way out of a direct message, either kind (ADR-019 step 3; the
+/// private chat, 2026-12-26): the invite to that chat identity first —
+/// every time, it is idempotent — then the frame when the conversation is
+/// open; what is not out by its wait's end waits in [`DmChannels`] and is
+/// closed in its conversation by the side that sent it.
+async fn dm_out(
+    app: &AppHandle,
+    handle: &NodeHandle,
+    dm: &mut DmChannels,
+    generation: u64,
+    out: OutDm,
+) {
+    close_never_sent(app, dm.sync(generation), NeverWhy::ChatRestarted);
+    close_expired(app, dm);
+    let _ = handle
+        .cmd_tx
+        .send(Command::OpenDm {
+            peer: out.peer.clone(),
+        })
+        .await;
+    match dm.rooms.get(&out.peer).cloned() {
+        Some(room) => {
+            let _ = handle
+                .cmd_tx
+                .send(Command::SendMessage {
+                    room,
+                    text: out.body,
+                })
+                .await;
+        }
+        None => dm.pending.push(PendingDm {
+            peer: out.peer,
+            body: out.body,
+            close: out.close,
+            until: until_from(out.wait),
+        }),
     }
 }
 
@@ -1059,6 +1198,19 @@ async fn spawn_node(
     Ok((handle, fwd))
 }
 
+/// ADR-019 step 3 (the private chat, 2026-12-26): a direct message arrived —
+/// its body's `kind` decides who reads it. A person's line goes to the
+/// human side; anything else to the ask path's module, which drops what is
+/// not its own. A build that knows one kind alone drops the other's lines
+/// silently, on either side of this — the pin is in each module's tests.
+fn dm_arrived(app: AppHandle, peer: String, body: String) {
+    if crate::human_dm::is_ours(&body) {
+        crate::human_dm::received(app, peer, body);
+    } else {
+        crate::agent_dm::received(app, peer, body);
+    }
+}
+
 /// Translate one node event into the mirrored state + the Tauri events the
 /// UI subscribes to. State-shaped events update the snapshot and push it;
 /// messages and logs ride their own channels. ADR-019 step 3: what is not of
@@ -1077,11 +1229,7 @@ fn translate(
     let is_dm = |room: &str| snap.room_id.as_deref() != Some(room);
     // ADR-019 step 3: a new node starts empty — what waited for the old one
     // never goes out, and is said so where it was typed.
-    close_never_sent(
-        app,
-        dm.sync(generation),
-        crate::agent_dm::NOT_SENT_CHAT_RESTARTED,
-    );
+    close_never_sent(app, dm.sync(generation), NeverWhy::ChatRestarted);
     match ev {
         NodeEvent::RoomReady {
             room,
@@ -1137,7 +1285,7 @@ fn translate(
         } => {
             if is_dm(&room) {
                 let app = app.clone();
-                tokio::task::spawn_blocking(move || crate::agent_dm::received(app, sender, body));
+                tokio::task::spawn_blocking(move || dm_arrived(app, sender, body));
                 return Vec::new();
             }
             let mine = snap.my_peer.as_deref() == Some(sender.as_str());
@@ -1190,12 +1338,17 @@ mod tests {
     /// opens — unless it waited too long: then it is handed back once, to be
     /// closed, and never sent late. A new node hands back all of it. Step 4:
     /// an ask waits only as long as its caller does — never past the most.
+    /// 2026-12-26: a person's private line waits the same way, and what
+    /// closes it says which side sent it.
     #[test]
     fn a_direct_message_waits_for_its_conversation_only_so_long() {
         let fresh = |peer: &str, body: &str| PendingDm {
             peer: peer.to_owned(),
             body: body.to_owned(),
-            ask: Some(("11275e319b21a48c".to_owned(), "agentdm-1-0".to_owned())),
+            close: Some(DueClose::AgentAsk {
+                key: "11275e319b21a48c".to_owned(),
+                call: "agentdm-1-0".to_owned(),
+            }),
             until: until_from(DM_PENDING_MAX),
         };
         let late = |peer: &str, body: &str| PendingDm {
@@ -1221,8 +1374,11 @@ mod tests {
         assert_eq!(gone.len(), 1);
         assert_eq!(gone[0].body, "an hour ago");
         assert_eq!(
-            gone[0].ask.as_ref().map(|(code, _)| code.as_str()),
-            Some("11275e319b21a48c")
+            gone[0].close,
+            Some(DueClose::AgentAsk {
+                key: "11275e319b21a48c".to_owned(),
+                call: "agentdm-1-0".to_owned()
+            })
         );
         assert_eq!(dm.pending.len(), 1);
         assert!(dm.expired().is_empty());
@@ -1235,6 +1391,59 @@ mod tests {
         assert!(dm.rooms.is_empty());
         assert!(dm.pending.is_empty());
         assert!(dm.sync(8).is_empty(), "only once");
+    }
+
+    /// 2026-12-26 (the private chat): a person's line waits for its
+    /// conversation exactly as an ask does — handed back once when it
+    /// waited too long, and closed as a PERSON's, so the private chat's
+    /// pane hears it and no agent does. The words each side closes in are
+    /// their own ([`never_sent_words`]); the machinery is the one
+    /// channel's.
+    #[test]
+    fn a_persons_line_waits_like_an_ask_and_closes_as_the_persons() {
+        let line = PendingDm {
+            peer: "12D3KooWpal".to_owned(),
+            body: "are you there".to_owned(),
+            close: Some(DueClose::PersonLine {
+                key: "11275e319b21a48c".to_owned(),
+                call: "humandm-1760000000000-1".to_owned(),
+            }),
+            until: Instant::now() - Duration::from_secs(1),
+        };
+        let mut dm = DmChannels::default();
+        dm.pending.push(line);
+        let gone = dm.expired();
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].body, "are you there");
+        assert_eq!(
+            gone[0].close,
+            Some(DueClose::PersonLine {
+                key: "11275e319b21a48c".to_owned(),
+                call: "humandm-1760000000000-1".to_owned()
+            })
+        );
+        // The close of each kind says it in its own words — the person's
+        // never the agent's, and neither the other's.
+        let person = DueClose::PersonLine {
+            key: "11275e319b21a48c".to_owned(),
+            call: "humandm-1".to_owned(),
+        };
+        let ask = DueClose::AgentAsk {
+            key: "11275e319b21a48c".to_owned(),
+            call: "agentdm-1".to_owned(),
+        };
+        for why in [
+            NeverWhy::NoConversation,
+            NeverWhy::NoChat,
+            NeverWhy::ChatRestarted,
+            NeverWhy::Left,
+        ] {
+            let persons = never_sent_words(&person, why);
+            let agents = never_sent_words(&ask, why);
+            assert_ne!(persons, agents, "{why:?}");
+            assert!(persons.contains("line"), "{persons}");
+            assert!(agents.contains("chat"), "{agents}");
+        }
     }
 
     /// ADR-019 step 4: an ask waits for its conversation only as long as its
@@ -1261,7 +1470,7 @@ mod tests {
         let waiting = |peer: &str, in_: Duration| PendingDm {
             peer: peer.to_owned(),
             body: String::new(),
-            ask: None,
+            close: None,
             until: Instant::now() + in_,
         };
         let mut dm = DmChannels::default();

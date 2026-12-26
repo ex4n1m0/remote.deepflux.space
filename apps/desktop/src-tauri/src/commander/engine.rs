@@ -64,6 +64,11 @@ pub trait Endpoint: Send + Sync {
     fn discard(&self, path: &str, job: &str) -> Result<(), String>;
     /// Whether the machine answers now (a refusal starts with [`LINK`]).
     fn ping(&self) -> Result<(), String>;
+    /// Which path a connection freshly made to this machine would use
+    /// (ADR-027): `None` for this computer, `"relay"` or `"direct"` for
+    /// another. A job says the word of the endpoint it opens a file
+    /// through, so the row can say which way a copy goes.
+    fn via(&self) -> Option<&'static str>;
 }
 
 /// This computer.
@@ -112,6 +117,10 @@ impl Endpoint for LocalEndpoint {
 
     fn ping(&self) -> Result<(), String> {
         Ok(())
+    }
+
+    fn via(&self) -> Option<&'static str> {
+        None
     }
 }
 
@@ -208,6 +217,13 @@ pub struct Job {
     pub rate_bytes_per_sec: u64,
     /// The file being copied, relative to what the job was given.
     pub current: Option<String>,
+    /// Which way a copy to or from another computer travels (ADR-027):
+    /// `direct` or `relay`, said per file — a file in flight finishes on
+    /// the path it began on. `None` for this computer, for a record made
+    /// before the field was, and for a word a record of another time
+    /// carries ([`path_word`]).
+    #[serde(default, deserialize_with = "path_word")]
+    pub via: Option<Via>,
     pub error: Option<String>,
     pub created_ms: u64,
     pub conflicts: Vec<Conflict>,
@@ -222,6 +238,29 @@ pub struct CopyArgs {
     pub src_paths: Vec<String>,
     pub dst_machine: Option<String>,
     pub dst_dir: String,
+}
+
+/// Which way a copy to another computer travels (ADR-027): one of the two
+/// words, held as the literal it is. The wire and the record carry it as
+/// plain text; a word this app does not know — a record from another
+/// time — reads back as none at all. (A bare `&'static str` field cannot
+/// be derived back, so the word is its own small type.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Via(pub &'static str);
+
+/// The job's path word as the record carries it (plain text) back into
+/// the job: the words this app knows read as themselves, and anything
+/// else — null, a missing field, a word from a record of another time —
+/// reads as no word at all, as the field's doc promises.
+fn path_word<'de, D>(asked: D) -> Result<Option<Via>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Option::<String>::deserialize(asked)?.as_deref() {
+        Some("direct") => Some(Via("direct")),
+        Some("relay") => Some(Via("relay")),
+        _ => None,
+    })
 }
 
 /// A job as it is kept on disk between runs.
@@ -596,6 +635,7 @@ impl Engine {
                     done_bytes: 0,
                     rate_bytes_per_sec: 0,
                     current: None,
+                    via: None,
                     error: None,
                     created_ms: now_ms(),
                     conflicts: Vec::new(),
@@ -1320,7 +1360,12 @@ impl Engine {
             Ok(opened) => opened,
             Err(why) => return Err(self.link_or_failure(slot, target, why)),
         };
+        // Which way this file travels (ADR-027): the source's word first,
+        // else the destination's — a copy touching another computer is
+        // worded by that computer's path; a local one says nothing.
+        let via = src.via().or(dst.via()).map(Via);
         slot.with(|s| {
+            s.info.via = via;
             if !s.partials.iter().any(|at| at == target) {
                 s.partials.push(target.to_owned());
             }
@@ -1606,6 +1651,7 @@ fn pump(
 mod tests {
     use super::*;
     use crate::commander::testkit::{Scratch, first_difference, pattern};
+    use serde_json::{Value, json};
     use std::fs::File;
     use std::time::UNIX_EPOCH;
 
@@ -1652,6 +1698,44 @@ mod tests {
             job.state,
             JobState::Done | JobState::Failed | JobState::Paused | JobState::Cancelled
         )
+    }
+
+    /// The record's path word (ADR-027): the words this app knows read
+    /// back as themselves, a record from before the field reads as none,
+    /// and a word from a record of another time — "tunnel" — reads as
+    /// none too, as the field's doc promises.
+    #[test]
+    fn a_record_s_path_word_reads_back_leniently() {
+        let record = |via: Option<Value>| {
+            let mut job = json!({
+                "id": "j1", "kind": "copy", "srcMachine": null, "dstMachine": "m",
+                "state": "done", "items": [], "dstDir": "C:\\to",
+                "totalFiles": 0, "doneFiles": 0, "totalBytes": 0, "doneBytes": 0,
+                "rateBytesPerSec": 0, "current": null, "error": null,
+                "createdMs": 1, "conflicts": []
+            });
+            if let Some(via) = via {
+                job["via"] = via;
+            }
+            serde_json::from_value::<Job>(job).expect("the record")
+        };
+        assert_eq!(record(Some(json!("direct"))).via, Some(Via("direct")));
+        assert_eq!(record(Some(json!("relay"))).via, Some(Via("relay")));
+        assert_eq!(
+            record(Some(json!("tunnel"))).via,
+            None,
+            "a word this app does not know reads as no word at all"
+        );
+        assert_eq!(
+            record(Some(json!(null))).via,
+            None,
+            "an explicit null reads as no word"
+        );
+        assert_eq!(
+            record(None).via,
+            None,
+            "a record from before the field reads as no word"
+        );
     }
 
     fn tree(scratch: &Scratch, top: &str, big: usize, salt: u8) {
@@ -1854,6 +1938,10 @@ mod tests {
 
         fn ping(&self) -> Result<(), String> {
             self.guard()
+        }
+
+        fn via(&self) -> Option<&'static str> {
+            None
         }
     }
 
@@ -2215,6 +2303,9 @@ mod tests {
             }
             fn ping(&self) -> Result<(), String> {
                 Ok(())
+            }
+            fn via(&self) -> Option<&'static str> {
+                None
             }
         }
         let near = Scratch::new("far-same-name-near");
