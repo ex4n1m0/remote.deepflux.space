@@ -765,24 +765,50 @@ html.pane-dragging body * {
 
 .msg.tool-msg {
   align-self: flex-start;
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
   background: transparent;
   border: 1px dashed var(--line);
   color: var(--muted);
   font-size: 12px;
 }
 
+/* ADR-030: a tool call is one card that fills in — the plain-English
+ * line, then the model's real input, then the real output. */
+.tool-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.tool-detail {
+  margin: 4px 0 0;
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+
+.tool-pending {
+  display: inline-block;
+  margin-top: 4px;
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+}
+
+/* ADR-030: the model's own chain of thought, posted as it thinks. */
+.msg.thinking-msg {
+  align-self: flex-start;
+  background: transparent;
+  border: 1px dashed var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  font-style: italic;
+}
+
 .tool-name {
   color: var(--accent);
   font-family: ui-monospace, monospace;
-}
-
-.tool-summary {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .msg.error-msg {
@@ -1483,10 +1509,9 @@ button > .icon:only-child {
   gap: 8px;
 }
 
-/* A tool call reads as one short line; its result is on the tooltip. */
+/* A tool call card stays compact in a narrow window; its details take
+ * the room the pane has (ADR-030). */
 .msg.tool-msg {
-  align-items: center;
-  gap: 8px;
   padding: 6px 10px;
 }
 

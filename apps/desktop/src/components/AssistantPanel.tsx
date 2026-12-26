@@ -4,7 +4,10 @@
  * status chip, and it went by "Agent"; since the same evening it is
  * "Arzak" — the owner's word). ADR-020: no provider setup here or
  * anywhere — the one model key and the model are the account server's; the
- * agent is ready once this machine is signed in. */
+ * agent is ready once this machine is signed in. ADR-030: a turn posts
+ * everything — the model's thinking, its words while working, and each
+ * tool's real input and output — as it happens (the owner's ruling of
+ * 2026-12-26: no generic titles). */
 import { useEffect, useRef, useState, type Ref } from "react";
 import type { AssistantBinding } from "../hooks/useAssistant";
 import { Icon } from "./Icon";
@@ -12,9 +15,10 @@ import type { IconName } from "./Icon";
 
 const THIS_SCREEN = "this screen";
 
-/** What a tool call reads as in the log: a line icon and a plain-English
- * verb. The raw tool name and its result stay on the row's tooltip. An
- * unknown tool shows its own name, so nothing is ever hidden. */
+/** What a tool call reads as at the head of its card: a line icon and a
+ * plain-English verb. The raw tool name is the card's tooltip; its real
+ * input and output are the card's body (ADR-030). An unknown tool shows
+ * its own name, so nothing is ever hidden. */
 export function toolLine(name: string): { icon: IconName; label: string } {
   switch (name) {
     case "local_screenshot":
@@ -233,17 +237,39 @@ export function AssistantPanel({ assistant, ref }: { assistant: AssistantBinding
               </div>
             );
           }
+          if (m.kind === "thinking") {
+            // ADR-030: the model's own chain of thought, posted as it
+            // thinks. Muted and italic — Arzak's inner voice, not its
+            // answer.
+            return (
+              <div key={m.id} className="msg thinking-msg">
+                {m.text}
+              </div>
+            );
+          }
           if (m.kind === "tool") {
             const line = toolLine(m.name);
             return (
               <div
                 key={m.id}
                 className="msg tool-msg"
-                title={`${m.name}: ${m.summary}`}
+                title={m.name}
                 data-tool={m.name}
               >
-                <Icon name={line.icon} />
-                <span className="tool-name">{line.label}</span>
+                <div className="tool-head">
+                  <Icon name={line.icon} />
+                  <span className="tool-name">{line.label}</span>
+                </div>
+                {m.args ? <pre className="tool-detail">{m.args}</pre> : null}
+                {m.done ? (
+                  m.summary ? (
+                    <pre className="tool-detail">{m.summary}</pre>
+                  ) : m.abandoned ? (
+                    <span className="tool-pending">no result — the turn ended</span>
+                  ) : null
+                ) : (
+                  <span className="tool-pending">running…</span>
+                )}
               </div>
             );
           }
@@ -261,7 +287,7 @@ export function AssistantPanel({ assistant, ref }: { assistant: AssistantBinding
         })}
         {assistant.busy ? (
           <div className="msg assistant-msg pending" aria-live="polite">
-            working…
+            thinking…
           </div>
         ) : null}
       </div>

@@ -24,9 +24,13 @@ export const EVENT = {
   info: "engine://info",
 } as const;
 
-/** Assistant worker events (ADR-005): text + metadata only. */
+/** Assistant worker events (ADR-005): text + metadata only. ADR-030:
+ * `thinking` carries the model's own chain of thought; the tool channel
+ * carries a call's two moments (`tool_start`, `tool_call`) that share a
+ * call number. */
 export const ASSISTANT_EVENT = {
   message: "assistant://message",
+  thinking: "assistant://thinking",
   tool: "assistant://tool",
   busy: "assistant://busy",
   done: "assistant://done",

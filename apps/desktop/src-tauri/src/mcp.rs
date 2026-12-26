@@ -138,7 +138,7 @@ impl AgentBridge {
 
     /// What the in-app assistant did and said most recently.
     #[tool(
-        description = "The in-app assistant's recent events — messages, tool calls with a short result summary, errors, done — as JSON: {busy, next_seq, events:[{seq, event}]}, oldest first; an event is {seq, event:{kind, ...}} and kind \"done\" ends a turn. from_seq returns the events from that sequence number on (pass the last seq you have plus one); left out, all kept events. limit caps them (default 50, max 200)."
+        description = "The in-app assistant's recent events — messages, its thinking, tool calls with their real input and result, errors, done — as JSON: {busy, next_seq, events:[{seq, event}]}, oldest first; an event is {seq, event:{kind, ...}} and kind \"done\" ends a turn; a tool call is two events, \"tool_start\" (its input) and \"tool_call\" (its result) sharing a \"call\" number. from_seq returns the events from that sequence number on (pass the last seq you have plus one); left out, all kept events. limit caps them (default 50, max 200)."
     )]
     fn deepflux_assistant(
         &self,

@@ -23,10 +23,11 @@ use tauri::{AppHandle, Manager};
 /// file stays bounded; the oldest rows are evicted first).
 const AUDIT_CAP: usize = 2000;
 /// Field bounds in chars. Actor ids and tool names are short by shape;
-/// the outcome message carries at most the ToolCall-summary clip length
-/// (160, `agent/mod.rs`). Everything caller-supplied is clipped — audit
-/// rows are metadata, and a rogue model-emitted "tool name" must not
-/// bloat the file.
+/// the outcome message carries at most its own `OUTCOME_MSG_MAX` — a
+/// bound of THIS rail, independent of what the pane shows of a tool's
+/// output (ADR-030 raised that display; this stays 160). Everything
+/// caller-supplied is clipped — audit rows are metadata, and a rogue
+/// model-emitted "tool name" must not bloat the file.
 const ACTOR_MAX: usize = 64;
 const ACTION_MAX: usize = 64;
 const OUTCOME_MSG_MAX: usize = 160;

@@ -83,6 +83,7 @@ vi.mock("../ipc", () => ({
   EVENT: { info: "engine://info" },
   ASSISTANT_EVENT: {
     message: "assistant://message",
+    thinking: "assistant://thinking",
     tool: "assistant://tool",
     busy: "assistant://busy",
     done: "assistant://done",

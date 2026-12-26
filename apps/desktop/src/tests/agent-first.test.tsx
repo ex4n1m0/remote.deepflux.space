@@ -338,7 +338,7 @@ describe("AssistantPanel", () => {
         assistant={makeAssistant({
           messages: [
             { kind: "user", content: "list my machines", id: 1 },
-            { kind: "tool", name: "machines_list", summary: "1 trusted machine", id: 2 },
+            { kind: "tool", name: "machines_list", summary: "1 trusted machine", args: "", call: 1, done: true, id: 2 },
             { kind: "assistant", content: "One: Mom's PC.", id: 3 },
             { kind: "error", message: "provider down", id: 4 },
           ],
@@ -346,25 +346,23 @@ describe("AssistantPanel", () => {
       />,
     );
     expect(screen.getByText("list my machines")).toBeTruthy();
-    // A tool call reads as a plain-English line; the raw name and the
-    // result stay on the row's tooltip (2026-11-27 simplicity pass).
+    // A tool call reads as a plain-English head line; the raw name is the
+    // card's tooltip (ADR-030: the real input and output are in the card).
     const tool = screen.getByText("Lists the account's machines");
-    expect(tool.closest(".tool-msg")?.getAttribute("title")).toBe(
-      "machines_list: 1 trusted machine",
-    );
+    expect(tool.closest(".tool-msg")?.getAttribute("title")).toBe("machines_list");
     expect(screen.getByText("One: Mom's PC.")).toBeTruthy();
     expect(screen.getByText("provider down")).toBeTruthy();
   });
 
-  it("tool lines say what the agent did, in plain words", () => {
+  it("tool cards say what the agent did, and show what it really did (ADR-030)", () => {
     render(
       <AssistantPanel
         assistant={makeAssistant({
           messages: [
-            { kind: "tool", name: "local_screenshot", summary: "1600x900 px", id: 1 },
-            { kind: "tool", name: "run_shell", summary: "exit code 0", id: 3 },
-            { kind: "tool", name: "chat_wait", summary: "answer…", id: 4 },
-            { kind: "tool", name: "fleet_run", summary: "3 machines", id: 5 },
+            { kind: "tool", name: "local_screenshot", summary: "1600x900 px", args: "", call: 1, done: true, id: 1 },
+            { kind: "tool", name: "run_shell", summary: "exit code 0", args: '{\n  "command": "dir"\n}', call: 2, done: true, id: 3 },
+            { kind: "tool", name: "chat_wait", summary: "answer…", args: "", call: 3, done: true, id: 4 },
+            { kind: "tool", name: "fleet_run", summary: "3 machines", args: "", call: 4, done: true, id: 5 },
           ],
         })}
       />,
@@ -373,8 +371,33 @@ describe("AssistantPanel", () => {
     expect(screen.getByText("Runs a command")).toBeTruthy();
     expect(screen.getByText("Waits for the other agent's answer")).toBeTruthy();
     expect(screen.getByText("Sends a task to several machines")).toBeTruthy();
-    // The raw result text is not printed as a second line.
-    expect(screen.queryByText("exit code 0")).toBeNull();
+    // The owner's ruling of 2026-12-26: everything is posted — the model's
+    // real input and the tool's real output are printed in the card, not
+    // held on a tooltip. (The input rides a <pre>: assert on the card's
+    // text, not getByText, which collapses its newlines.)
+    const shellCard = screen.getByText("exit code 0").closest(".tool-msg");
+    expect(shellCard?.textContent).toContain('"command": "dir"');
+  });
+
+  it("a running tool shows it is running; the model's thinking is posted muted", () => {
+    render(
+      <AssistantPanel
+        assistant={makeAssistant({
+          messages: [
+            { kind: "thinking", text: "the user wants the machines — I will list them", id: 1 },
+            { kind: "tool", name: "run_shell", summary: "", args: '{\n  "command": "dir"\n}', call: 1, done: false, id: 2 },
+            { kind: "tool", name: "fs_read", summary: "", args: "{}", call: 2, done: true, abandoned: true, id: 3 },
+          ],
+        })}
+      />,
+    );
+    const thought = screen.getByText(/the user wants the machines/);
+    expect(thought.closest(".thinking-msg")).toBeTruthy();
+    const card = screen.getByText("Runs a command").closest(".tool-msg");
+    expect(card?.querySelector(".tool-pending")?.textContent).toBe("running…");
+    // A tool whose turn died says so — it never reads "running…" forever.
+    const abandoned = screen.getByText("Reads a file").closest(".tool-msg");
+    expect(abandoned?.querySelector(".tool-pending")?.textContent).toBe("no result — the turn ended");
   });
 
   it("error cards are loud: alert role, heading, and the message", () => {

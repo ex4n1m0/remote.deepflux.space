@@ -5812,6 +5812,17 @@ mod tests {
                 // replied — not which of the two it chose.
                 let message = &reply["choices"][0]["message"];
                 eprintln!("the model answered: {}", message["content"]);
+                // ADR-030: whether THIS model sends its thinking back
+                // (`reasoning_content`), which the pane then posts. Said, not
+                // asserted — a model that does not think is no failure.
+                let fields = message
+                    .as_object()
+                    .map(|object| object.keys().collect::<Vec<_>>());
+                let thinking = message["reasoning_content"].as_str().unwrap_or("");
+                eprintln!(
+                    "the message's fields: {fields:?}; its thinking: {} characters",
+                    thinking.chars().count()
+                );
                 let text = message["content"].as_str().unwrap_or("");
                 let answered = !text.trim().is_empty() || message["tool_calls"].is_array();
                 assert!(answered, "{reply}");

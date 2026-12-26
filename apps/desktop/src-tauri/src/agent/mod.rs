@@ -5,7 +5,9 @@
 //! account server's proxy, which holds the model key) → execute any
 //! requested tools (bounded) → repeat until a final answer. Non-streaming
 //! v1: each model message lands whole, emitted to the UI as a Tauri event
-//! (`assistant://message`, `assistant://tool`, …). The API key never
+//! (`assistant://message`, `assistant://tool`, …). ADR-030: a turn posts
+//! EVERYTHING — the model's thinking, its words while working, each
+//! tool's real input and output — as it happens. The API key never
 //! appears in events, logs, or settings JSON — it lives in the Windows
 //! Credential Manager (`agent-api-key`).
 
@@ -56,6 +58,40 @@ const STEP_BUDGET_NOTE: &str = "[SYSTEM: the step budget for this task is used u
 /// The turn ended without a report (the model kept calling tools on the
 /// wrap-up request).
 const STEP_BUDGET_ERROR: &str = "step budget spent without a report";
+/// ADR-030 display bounds — what one event may carry to the pane. The
+/// MODEL always gets the full text; only the pane (and the bridge's
+/// bounded transcript) sees these slices, each with an honest count of
+/// what was cut. A reasoning block, a tool's input, a tool's output:
+/// generous, because the owner asked for everything — bounded, because a
+/// `ui_tree` dump or an `fs_read` of a big file is not made readable by
+/// posting it whole.
+const THINKING_DISPLAY_CAP: usize = 8_000;
+const ARGS_DISPLAY_CAP: usize = 600;
+const TOOL_OUTPUT_DISPLAY_CAP: usize = 2_000;
+
+/// `text` whole under `cap` characters; past it, the first `cap`
+/// characters and an honest line about what was cut. Bounded by
+/// CHARACTERS, not bytes, so the cut never lands mid-scalar-value.
+fn bounded(text: &str, cap: usize) -> String {
+    let total = text.chars().count();
+    if total <= cap {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().take(cap).collect();
+    format!("{kept}\n[… cut here — first {cap} of {total} characters]")
+}
+
+/// The model's own chain of thought for one response, when the upstream
+/// returns one (Venice/DeepSeek: `reasoning_content` on the message).
+/// Absent, null or non-string reads as empty — a model that does not
+/// think posts no thinking blocks.
+fn reasoning_of(message: &Value) -> String {
+    message
+        .get("reasoning_content")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_owned()
+}
 /// Sent instead of an empty final answer when another machine is waiting
 /// for one.
 const NO_ANSWER_TEXT: &str = "(the assistant ended without an answer)";
@@ -242,6 +278,12 @@ pub(crate) fn refuse_session_instruction(app: &AppHandle, peer: &str) {
 }
 
 /// Events → UI (`assistant://…`). Text + metadata only — never secrets.
+/// ADR-030: a turn posts EVERYTHING as it happens — the model's own
+/// thinking (`Thinking`), its words written while working (a `Message`
+/// like any answer), and each tool's real input and output (a row that
+/// starts with `ToolStart` and fills in with `ToolCall`). What is sent
+/// BACK to the model is unchanged: `Thinking` is display-only and never
+/// enters the history.
 #[derive(Clone, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AssistantEvent {
@@ -249,8 +291,25 @@ pub enum AssistantEvent {
         role: String,
         content: String,
     },
-    ToolCall {
+    /// The model's own chain of thought for one step, when the upstream
+    /// returns it (Venice/DeepSeek: `reasoning_content` on the message).
+    Thinking {
+        text: String,
+    },
+    /// A tool call begins: its number, its name and the model's real
+    /// input, posted before execution so a long tool (a shell run, a wait
+    /// for another machine's answer) shows what it is doing while it
+    /// runs. The matching `ToolCall` (same `call` number) fills the same
+    /// pane row in with the output.
+    ToolStart {
+        call: u64,
         name: String,
+        args: String,
+    },
+    ToolCall {
+        call: u64,
+        name: String,
+        args: String,
         summary: String,
     },
     Busy {
@@ -308,8 +367,10 @@ const PEER_AGENT_WAKE_LIMIT: usize = 20;
 const PEER_AGENT_WAKE_WINDOW_MS: u64 = 10 * 60 * 1000;
 
 /// How many recent assistant events are kept for the `--mcp` bridge to
-/// read back (ADR-016). Bounded: the oldest go first.
-const TRANSCRIPT_CAP: usize = 200;
+/// read back (ADR-016). Bounded: the oldest go first. ADR-030: a turn now
+/// posts thinking, narration and two events per tool call, so a long
+/// desktop task spends more of them — 400 keeps a whole maximum turn.
+const TRANSCRIPT_CAP: usize = 400;
 
 /// The most recent assistant events, for an external agent that drives the
 /// assistant through the `--mcp` bridge (ADR-016): it hands in a prompt
@@ -761,7 +822,8 @@ impl AssistantState {
 fn emit(app: &AppHandle, event: AssistantEvent) {
     let name = match event {
         AssistantEvent::Message { .. } => "assistant://message",
-        AssistantEvent::ToolCall { .. } => "assistant://tool",
+        AssistantEvent::Thinking { .. } => "assistant://thinking",
+        AssistantEvent::ToolStart { .. } | AssistantEvent::ToolCall { .. } => "assistant://tool",
         AssistantEvent::Busy { .. } => "assistant://busy",
         AssistantEvent::Done { .. } => "assistant://done",
         AssistantEvent::Error { .. } => "assistant://error",
@@ -1606,6 +1668,9 @@ fn run_turn(
     // that was not is withheld the moment they turn the machine off.
     let mut withheld =
         tools::withheld_this_step(false, origin, person, tools::this_machine_takes_part(app));
+    // ADR-030: numbers the tool calls of THIS turn, so the pane can fill
+    // one row in place — the start event and the end event share it.
+    let mut call_seq: u64 = 0;
     for step in 0..=MAX_STEPS {
         // ADR-021: the person's brake is asked before every request — a
         // stop waits for no more than the request or the tool already
@@ -1669,6 +1734,21 @@ fn run_turn(
             .unwrap_or("")
             .to_owned();
 
+        // ADR-030: the model's own chain of thought, when the upstream
+        // returns one (`reasoning_content`), is POSTED — display-only.
+        // It never enters the history: the message shape this upstream
+        // verifiably accepts (content + tool_calls) is sent back exactly
+        // as before.
+        let reasoning = reasoning_of(&message);
+        if !reasoning.trim().is_empty() {
+            emit(
+                app,
+                AssistantEvent::Thinking {
+                    text: bounded(&reasoning, THINKING_DISPLAY_CAP),
+                },
+            );
+        }
+
         if tool_calls.is_empty() {
             return Ok(content);
         }
@@ -1683,6 +1763,19 @@ fn run_turn(
             };
         }
 
+        // ADR-030: words the model writes while working are not held back
+        // — they are its own narration of the turn ("I'll look at the
+        // screen first") and the owner asked for everything. Emitted as a
+        // normal assistant message; the history push below is unchanged.
+        if !content.trim().is_empty() {
+            emit(
+                app,
+                AssistantEvent::Message {
+                    role: "assistant".into(),
+                    content: content.clone(),
+                },
+            );
+        }
         // Record the assistant's tool-requesting turn, then each tool
         // result, and surface every call to the UI (observability).
         log.push(ChatTurn {
@@ -1713,6 +1806,22 @@ fn run_turn(
                 .and_then(|v| v.as_str())
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or(json!({}));
+            // ADR-030: the model's real input, posted BEFORE the tool
+            // runs — a long one (a shell command, a wait for another
+            // machine's answer) shows what is happening while it happens.
+            call_seq += 1;
+            let args_shown = bounded(
+                &serde_json::to_string_pretty(&args).unwrap_or_else(|_| args.to_string()),
+                ARGS_DISPLAY_CAP,
+            );
+            emit(
+                app,
+                AssistantEvent::ToolStart {
+                    call: call_seq,
+                    name: name.clone(),
+                    args: args_shown.clone(),
+                },
+            );
             let output = tools::execute(app, &name, &args, shots, origin, person, withheld);
             // ADR-013 P3 audit rail: every executed tool leaves a local
             // who/what/when/result record. Tool NAME only — input
@@ -1730,8 +1839,12 @@ fn run_turn(
             emit(
                 app,
                 AssistantEvent::ToolCall {
+                    call: call_seq,
                     name: name.clone(),
-                    summary: output.text.chars().take(160).collect(),
+                    args: args_shown,
+                    // ADR-030: the tool's real output, bounded for the
+                    // pane — the model below still gets the full text.
+                    summary: bounded(&output.text, TOOL_OUTPUT_DISPLAY_CAP),
                 },
             );
             // Outside content reaches the model below a line that says what
@@ -1908,7 +2021,9 @@ mod tests {
         let call = TranscriptEntry {
             seq: 8,
             event: AssistantEvent::ToolCall {
+                call: 2,
                 name: "run_shell".to_owned(),
+                args: "{\n  \"command\": \"dir\"\n}".to_owned(),
                 summary: "exit code 0".to_owned(),
             },
         };
@@ -1916,8 +2031,92 @@ mod tests {
             serde_json::to_value(&call).expect("serializes"),
             json!({
                 "seq": 8,
-                "event": { "kind": "tool_call", "name": "run_shell", "summary": "exit code 0" }
+                "event": {
+                    "kind": "tool_call",
+                    "call": 2,
+                    "name": "run_shell",
+                    "args": "{\n  \"command\": \"dir\"\n}",
+                    "summary": "exit code 0"
+                }
             })
+        );
+        // ADR-030: the two new kinds ride the same wire shape — a tag and
+        // their own fields, additive for every old reader.
+        let thinking = TranscriptEntry {
+            seq: 9,
+            event: AssistantEvent::Thinking {
+                text: "the user wants the time".to_owned(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&thinking).expect("serializes"),
+            json!({ "seq": 9, "event": { "kind": "thinking", "text": "the user wants the time" } })
+        );
+        let start = TranscriptEntry {
+            seq: 10,
+            event: AssistantEvent::ToolStart {
+                call: 2,
+                name: "run_shell".to_owned(),
+                args: "{\n  \"command\": \"dir\"\n}".to_owned(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&start).expect("serializes"),
+            json!({
+                "seq": 10,
+                "event": {
+                    "kind": "tool_start",
+                    "call": 2,
+                    "name": "run_shell",
+                    "args": "{\n  \"command\": \"dir\"\n}"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn bounded_shows_the_cut_honestly() {
+        // Short text passes whole — no marker.
+        assert_eq!(bounded("short", 10), "short");
+        // Exactly at the cap passes whole.
+        assert_eq!(bounded("0123456789", 10), "0123456789");
+        // Past it: the first `cap` characters and the true counts.
+        let cut = bounded("0123456789abcdef", 10);
+        assert!(cut.starts_with("0123456789\n"));
+        assert!(cut.contains("first 10 of 16 characters"));
+        // By characters, not bytes: a cut never lands inside one.
+        let emoji = "😀".repeat(12);
+        let cut = bounded(&emoji, 10);
+        assert!(cut.starts_with(&"😀".repeat(10)));
+        assert!(cut.contains("first 10 of 12 characters"));
+    }
+
+    #[test]
+    fn reasoning_is_read_when_the_upstream_sends_it() {
+        // A reasoning model's message carries the thought next to the
+        // answer; the pane posts it (ADR-030).
+        assert_eq!(
+            reasoning_of(&json!({
+                "role": "assistant",
+                "content": "It is 3 pm.",
+                "reasoning_content": "the clock is in the tray"
+            })),
+            "the clock is in the tray"
+        );
+        // Every shape a non-thinking step can take reads as empty.
+        assert_eq!(
+            reasoning_of(&json!({ "role": "assistant", "content": "hi" })),
+            ""
+        );
+        assert_eq!(
+            reasoning_of(
+                &json!({ "role": "assistant", "content": "hi", "reasoning_content": null })
+            ),
+            ""
+        );
+        assert_eq!(
+            reasoning_of(&json!({ "role": "assistant", "content": "hi", "reasoning_content": 7 })),
+            ""
         );
     }
 
