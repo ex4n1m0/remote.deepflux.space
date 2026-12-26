@@ -104,9 +104,9 @@ const gridWidth = () => (document.querySelector(".workspace") as HTMLElement).st
 const dragging = () => document.documentElement.classList.contains("pane-dragging");
 
 describe("the width this machine keeps", () => {
-  it("nothing kept: the width the window always had", () => {
-    expect(AGENT_WIDTH_DEFAULT).toBe(340);
-    expect(readAgentWidth()).toBe(340);
+  it("nothing kept: the default — 460 since 2026-12-26 (the owner: the pane was too small by default)", () => {
+    expect(AGENT_WIDTH_DEFAULT).toBe(460);
+    expect(readAgentWidth()).toBe(460);
   });
 
   it("what was dragged is kept, in whole pixels, and is where the next start is", () => {

@@ -422,13 +422,14 @@ input:focus {
 }
 
 /* The two panes' widths are the person's (2026-12-20, PaneDivider.tsx): the
- * agent's is kept in `--agent-w` — 340 px, the fixed width the window had,
- * until the divider is dragged — and the chat takes what is left. The agent
+ * agent's is kept in `--agent-w` — 460 px since 2026-12-26 (the owner's
+ * first look at 0.19.0: the pane was too small by default; a dragged width
+ * on a machine still wins) — and the chat takes what is left. The agent
  * is drawn at `--agent-w-now`: the kept width, or less where the window is
  * too narrow to leave the chat its least width beside it (240: the rail;
  * 24: the two gaps; 320: the chat's least, CHAT_WIDTH_MIN in the divider). */
 .workspace {
-  --agent-w: 340px;
+  --agent-w: 460px;
   --agent-w-now: min(var(--agent-w), calc(100% - 240px - 24px - 320px));
   flex: 1;
   min-height: 0;
@@ -1547,8 +1548,11 @@ button > .icon:only-child {
   display: none;
 }
 
-/* The Commander surface takes the room between the strip and the bottom. */
+/* The Commander surface takes the room between the strip and the bottom.
+ * Its top breathes exactly as the Arzak page's does (the owner's eye,
+ * 2026-12-26: the two views must sit at one height under the strip). */
 .commander {
+  margin-top: 12px;
   flex: 1;
   min-height: 0;
   display: flex;

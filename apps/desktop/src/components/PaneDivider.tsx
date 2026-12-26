@@ -29,8 +29,13 @@ import {
 } from "react";
 import { machineStore } from "../state/machineStore";
 
-/** The agent pane's width as the window had it before there was a divider. */
-export const AGENT_WIDTH_DEFAULT = 340;
+/** The agent pane's width until the divider is dragged. It was the fixed
+ *  340 px the window had before there was a divider; raised to 460 on
+ *  2026-12-26 (the owner, on 0.19.0's first look: "the arzak text window
+ *  on the local arzak is smaller by default") — the right column now
+ *  carries whole Arzak conversations, and 340 asked the person to drag
+ *  before it was usable. A machine that HAS a dragged width keeps it. */
+export const AGENT_WIDTH_DEFAULT = 460;
 /** The least width of each pane: the agent below this is not a panel, and
  *  the chat below this is not a conversation. */
 export const AGENT_WIDTH_MIN = 280;
