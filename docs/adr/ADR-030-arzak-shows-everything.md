@@ -173,4 +173,34 @@ its own live test.
 
 ## The release record (0.20.0)
 
-*(to be filled at release time)*
+Released 2026-12-26, 23:18 (+08:00), on the owner's word "release".
+
+* **App repo, `feat/deepclaw`:** `64bea2b` (the feature, 16 files) and
+  `b5c8094` (`release 0.20.0`), the tag `v0.20.0` on it.
+* **Installer `Deeparzak-0.20.0-x64-setup.exe`: 7,484,862 bytes, sha256
+  `bea0a589d868f369fc51afb818eb1104c195c5ec56d561fd7e0cd704269d2344`**
+  — built locally with `deeparzak-installer-build.sh`; the release binary
+  and the window bundle were checked to carry the new strings before
+  anything was published.
+* **Tracker:** the manifest is `1c1f09c` on the release line, deployed
+  from the linked worktree. **Production
+  `tracker-f5eltw3ct-timedivision.vercel.app`**, aliased to
+  `remote.deepflux.space` and `modelswarm.deepflux.space`. **Rollback
+  point: `tracker-ersovvps6-timedivision.vercel.app`** (0.19.1) — `npx
+  vercel rollback tracker-ersovvps6-timedivision.vercel.app --scope
+  timedivision`; a 0.20.0 app works on it, since nothing server-side
+  changed. The deploy's own log: 17 migrations, every one skipped as
+  already applied.
+* **Verified from production:** `latest.json` byte-identical to the
+  committed file; one whole download of the installer at the manifest's
+  own address, hash and size equal to the manifest's; the landing names
+  0.20.0 and links its installer; the 0.19.0 installer a 404 on both of
+  its paths, the 0.19.1 one still served.
+* **Gates on the released tree:** window type check and lint clean,
+  vitest 394/394; Rust format and lint clean, `cargo test --workspace`
+  676/0, the Commander group 94/94 with the relay service, the app's own
+  558/0 after the live test's new lines; tracker type check clean,
+  vitest 514 passed (18 Postgres ones skipped without the database).
+* **Not verified:** the owner's own screen after the in-app update. And
+  the thinking blocks will not appear with the model as configured — the
+  live measurement above — which is the follow-up this record ends on.
