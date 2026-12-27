@@ -479,10 +479,13 @@ pub async fn spawn(
     let mut hub_registered = false;
     // Mailbox drain rides its own, faster cadence: a mailbox-only peer
     // (the web portal) can only answer through the site, so app↔web
-    // visibility is bounded by how often we drain — 30 s, independent of
+    // visibility is bounded by how often we drain — 60 s, independent of
     // the 120 s registration cycle. Drains are signed GETs of an usually
-    // empty inbox; the hub rate-limits pushes, not drains.
-    let mut mail_interval = tokio::time::interval(Duration::from_secs(30));
+    // empty inbox; the hub rate-limits pushes, not drains, and the store
+    // behind the hub bills per command — at 30 s an always-on app burned
+    // half the hub's free monthly quota on empty drains alone, so the
+    // visibility trade stays at a full minute.
+    let mut mail_interval = tokio::time::interval(Duration::from_secs(60));
     mail_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut room_tick = tokio::time::interval(Duration::from_secs(5));
     // Presence beacon token from the config (shell-owned so exit cleanup
