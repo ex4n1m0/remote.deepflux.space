@@ -95,14 +95,107 @@ fn reasoning_of(message: &Value) -> String {
 /// Sent instead of an empty final answer when another machine is waiting
 /// for one.
 const NO_ANSWER_TEXT: &str = "(the assistant ended without an answer)";
-/// ADR-021: why a braked turn ended — the person pressed the stop key at
-/// THIS machine, so a local turn says "you" and everything else (a reply to
-/// another machine, a scheduled task's history) reports it.
-fn stopped_error(origin: tools::TurnOrigin) -> &'static str {
-    match origin {
-        tools::TurnOrigin::Local => "stopped — you pressed Esc 3 times",
-        _ => "stopped: a person pressed Esc 3 times at the machine running it",
+/// ADR-021: why a braked turn ended — by the stop's own reason (the owner,
+/// 2026-12-26: the key, the Stop button, Clear, or a machine of the
+/// account), so that no two stops read the same. A person at THIS machine,
+/// whose own turn it was, reads "you"; everything else (a reply to another
+/// machine, a scheduled task's history, a turn another machine asked for)
+/// reports it. A machine's name is its label as the account server has it,
+/// short and on one line — or its key with none.
+fn stopped_error(reason: &stop::StopReason, origin: tools::TurnOrigin) -> String {
+    let there = match reason {
+        stop::StopReason::Key => "a person pressed Esc 3 times at the machine running it",
+        stop::StopReason::Button => "a person pressed Stop at the machine running it",
+        stop::StopReason::Clear => "a person pressed Clear at the machine running it",
+        stop::StopReason::Account => "this computer left its account",
+        stop::StopReason::Remote(name) => {
+            return format!("stopped: {name} stopped it from another computer");
+        }
+    };
+    if origin == tools::TurnOrigin::Local {
+        format!("stopped — {}", reason.words())
+    } else {
+        format!("stopped: {there}")
     }
+}
+
+/// What the machine that ASKED reads when the turn it asked for was stopped
+/// from there (0.21.0, a review finding): "you" — it is the one who stopped
+/// it, and must never read its own name as "another computer", which the
+/// words of the machine that ran it would make it do.
+pub(crate) const STOPPED_BY_THE_ASKER: &str = "stopped — you stopped it from another computer";
+/// What it reads when its stop came before the ask's turn did
+/// ([`AssistantState::stopped_before_start`]).
+pub(crate) const STOPPED_BEFORE_START: &str = "stopped — you stopped it before it started";
+
+/// What the machine that asked is told of a turn that did not end well
+/// ([`send_failure_reply`]): the failure itself, as the machine that ran it
+/// reads it too — unless the turn was stopped FROM there, and then that it
+/// stopped it ([`STOPPED_BY_THE_ASKER`]). `reason` is the stop that is on,
+/// if one is.
+fn said_to_the_asker(reason: Option<&stop::StopReason>, failure: &str) -> String {
+    match reason {
+        Some(stop::StopReason::Remote(_)) => STOPPED_BY_THE_ASKER.to_owned(),
+        _ => failure.chars().take(300).collect(),
+    }
+}
+
+/// [`AssistantState::stopped_from`]'s rule (0.21.0): a stop that came from
+/// another computer brakes only the turn of the ask it NAMES — the machine's
+/// key, whole, and the ask's call id, whole (`running` is the turn that runs
+/// now, as (who asked, which ask)). The person's own turn and a scheduled
+/// task's were asked by nobody, so no machine stops them; nor does one stop
+/// the turn ANOTHER machine asked for, or the same machine's NEXT turn — a
+/// stop that named only the computer did both (a review finding of 0.21.0).
+pub(crate) fn remote_stop_applies(running: Option<(&str, &str)>, sender: &str, call: &str) -> bool {
+    running == Some((sender, call))
+}
+
+/// 0.21.0: whether a stopped turn has its stop sent on to the machines it
+/// asked: every stop taken AT THIS computer does — the key, the Stop button,
+/// Clear: the person here stopped the turn, and what it started elsewhere is
+/// theirs to end. A stop that came FROM another computer does not (that turn
+/// was asked, and asks nobody), nor one the account ended (the chat that
+/// would carry it went with the account).
+pub(crate) fn sends_its_stop_on(reason: &stop::StopReason) -> bool {
+    stop::taken_here(reason)
+}
+
+/// Why a reset stops a running turn (0.21.0, pure core of
+/// [`AssistantState::clear_and_respawn`]): Clear's reason while this computer
+/// is signed in; the account's while it is not — the window's gate clears the
+/// assistant by the same road when the account ended for it.
+fn reset_reason(signed_in: bool) -> stop::StopReason {
+    if signed_in {
+        stop::StopReason::Clear
+    } else {
+        stop::StopReason::Account
+    }
+}
+
+/// [`emit`]'s rule (0.21.0): an event reaches the pane while the worker that
+/// made it is the current one. Every Clear retires the worker that was —
+/// nothing of the turn it was told to stop may land in the pane after the
+/// conversation was cleared. A thread that is no worker (`None`) emits as it
+/// always did.
+fn event_reaches_pane(worker: Option<u64>, current: u64) -> bool {
+    worker.is_none_or(|worker| worker == current)
+}
+
+/// 0.21.0: one local record of a `stop` that came over the room's chat from
+/// another machine — who sent it, and what it did here (never what anyone
+/// said, invariant 6).
+pub(crate) fn audit_room_stop(app: &AppHandle, key: &str, by: By, outcome: &str) {
+    audit::AuditLog::shared(app).record(audit::AuditEntry::new(
+        &format!("room-stop:{key}"),
+        "remote-stop",
+        if by == By::Assistant {
+            "room-direct-message-by-assistant"
+        } else {
+            "room-direct-message"
+        },
+        outcome,
+    ));
 }
 /// Sent to a machine whose instruction did not start a turn here.
 pub(crate) const NOT_TAKEN_REPLY: &str = "this machine's assistant is busy, or has taken more than 20 \
@@ -163,23 +256,16 @@ impl By {
     }
 }
 
-/// Why an ask over the room's chat is not taken while the machine's switch
-/// is off (ADR-019 step 4). Answered every time, so no ask is left waiting.
-pub(crate) const INSTRUCTIONS_OFF_REPLY: &str = "this machine does not take tasks from other \
- machines right now — its \"take tasks from this room's machines\" setting is off";
-
-/// ADR-019 step 4: does this machine's assistant take an instruction from
-/// another machine — an ask over the room's chat, or one over a live screen
-/// session? The setting `room_agent_instructions`, on by default (the
-/// owner's ruling of 2026-12-12: a machine takes them unless its switch is
-/// off). Read at the wake itself; a store that cannot be read is off.
-pub(crate) fn takes_remote_instructions(app: &AppHandle) -> bool {
-    reads_setting(app, |settings| settings.room_agent_instructions)
-}
+/// Why an instruction from the old inbox is not taken (ADR-019 step 4): the
+/// old opt-in is off. Answered every time, so nothing is left waiting.
+/// (0.21.0: it used to speak of the room's switch, which no code reads any
+/// more — every computer of an account takes the others' asks.)
+pub(crate) const INSTRUCTIONS_OFF_REPLY: &str = "this machine does not take tasks left in its \
+ old inbox — its old \"allow remote agent instructions\" setting is off";
 
 /// ADR-019 step 4: the old opt-in, `allow_remote_agent_instructions`, read
-/// now. An instruction from the old inbox needed it at its arrival as well as
-/// the room's switch, and needs both at its run ([`inbox_instruction_stands`]).
+/// now. An instruction from the old inbox needed it at its arrival, and
+/// needs it at its run too ([`inbox_instruction_stands`]).
 pub(crate) fn old_opt_in(app: &AppHandle) -> bool {
     reads_setting(app, |settings| settings.allow_remote_agent_instructions)
 }
@@ -194,14 +280,12 @@ fn reads_setting(app: &AppHandle, read: impl Fn(&crate::store::AppSettings) -> b
 }
 
 /// Whether an instruction that came over a live session, or from the old
-/// inbox, still stands at its run: the room's switch — and, for the old
-/// inbox, the old opt-in too. Pure core of `still_stands`'s last arm.
-pub(crate) fn inbox_instruction_stands(
-    room_switch: bool,
-    old_opt_in: bool,
-    from_inbox: bool,
-) -> bool {
-    room_switch && (!from_inbox || old_opt_in)
+/// inbox, still stands at its run: one over a session always does (0.21.0:
+/// the room's switch is gone — every computer of an account takes the
+/// others' tasks); one from the old inbox needs the old opt-in. Pure core of
+/// `still_stands`'s last arm.
+pub(crate) fn inbox_instruction_stands(old_opt_in: bool, from_inbox: bool) -> bool {
+    !from_inbox || old_opt_in
 }
 
 /// One local record of an ask that came over the room's chat (ADR-019 step
@@ -219,30 +303,10 @@ pub(crate) fn audit_room_ask(app: &AppHandle, key: &str, by: By, outcome: &str) 
     ));
 }
 
-/// An instruction from another machine is not taken, for a reason the
-/// machine that sent it must hear — answered as a reply carrying the ask's
-/// id over the room's chat (step 4), or over the live session's own channel
-/// (`call` None) — and not at most once a minute: a refusal for the switch
-/// is owed to every ask (the rate of asks itself is bounded at twelve in
-/// ten minutes).
-/// `by` says who sent the instruction when it is known: the machine's
-/// assistant — then this machine's answer is kept as an answer to an
-/// assistant, beside the ask — or a person there.
-pub(crate) fn refuse_instruction(
-    app: &AppHandle,
-    key: &str,
-    call: Option<&str>,
-    reason: &str,
-    by: Option<By>,
-) {
-    if let Err(err) = send_agent_reply(app, key, reason, call, by) {
-        eprintln!("[assistant] the refusal of an instruction from {key} could not be sent: {err}");
-    }
-}
-
-/// ADR-019 step 4: an instruction that arrived over a live session's own
-/// chat, or from the old inbox, is not taken — this machine's switch is off
-/// (or, for the old inbox, the old opt-in). The sender is told at most once a
+/// ADR-019 step 4: an instruction that came from the old inbox is not taken
+/// at its run — the old opt-in is off (0.21.0: it used to be refused for the
+/// room's switch too, which no code reads any more; one over a live session
+/// always stands). The sender is told at most once a
 /// minute per peer, and each refusal that is SENT has its local record (as
 /// every remote wake has one); one within the minute of the last is answered
 /// by that one's row. (A security review of step 4: unthrottled, a flood of
@@ -261,10 +325,10 @@ pub(crate) fn refuse_session_instruction(app: &AppHandle, peer: &str) {
         false,
         &LAST_SWITCH_REFUSAL,
     ) {
-        Refusal::Sent => "denied: this machine takes no task from other machines",
+        Refusal::Sent => "denied: a task left in the old session inbox needed the old opt-in",
         // Refused all the same, and the machine was not told: the row says so.
         Refusal::Failed => {
-            "denied: this machine takes no task from other machines; the sender could not be told"
+            "denied: a task left in the old session inbox needed the old opt-in; the sender could not be told"
         }
         // One went to that machine within the minute: its row stands for this.
         Refusal::Throttled => return,
@@ -430,7 +494,7 @@ pub struct TranscriptEntry {
 /// Shared assistant state (UI status + worker coordination).
 pub struct AssistantState {
     pub busy: Mutex<bool>,
-    tx: Mutex<Option<SyncSender<AssistantInput>>>,
+    tx: Mutex<Option<SyncSender<Queued>>>,
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Held for the whole of a respawn (old worker out, new one in), so
     /// two `Clear` presses in a row can never end with two workers alive.
@@ -439,6 +503,126 @@ pub struct AssistantState {
     /// Rolling timestamps of recent peer-agent wakes (loop breaker).
     agent_wake_times: Mutex<VecDeque<u64>>,
     transcript: Mutex<Transcript>,
+    /// 0.21.0: which worker is current and whose turn runs, under ONE lock
+    /// — Clear and the start of a turn must not interleave ([`Live`]).
+    live: Mutex<Live>,
+}
+
+/// How long a stop that came before its ask's turn is remembered (0.21.0):
+/// as long as an ask may wait for its turn ([`crate::agent_dm`] keeps one
+/// ten minutes), so a stop is never forgotten while its ask can still come
+/// up. (A minute at first: an ask waiting behind a long turn outlived it.)
+const STOP_REMEMBERED_MS: u64 = crate::agent_dm::GOOD_FOR_ASK.as_millis() as u64;
+/// The most stops remembered at once. A machine may send ten a minute, and
+/// an account has a handful of machines; past this the oldest is forgotten.
+const STOP_MEMORY: usize = 64;
+/// How often the stop watcher of a turn looks at the brake (0.21.0): the
+/// stops a local stop sends on go at once — within this — and not when the
+/// turn ends, which a model call in flight holds up for as long as a minute.
+const STOP_WATCH_POLL: Duration = Duration::from_millis(50);
+
+/// How a stop from another computer landed against the turn that runs at
+/// this moment (0.21.0; `agent_dm` reads the message and its authorization).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopLanding {
+    /// The running turn is the ask it names: it is braked.
+    Braked,
+    /// No turn of that ask runs now: the stop is remembered, and the ask
+    /// does not run when it comes up for its turn.
+    BeforeStart,
+    /// The same stop for the same ask: it was handled once.
+    Silent,
+}
+
+/// [`AssistantState::stopped_from`]'s pure core, in the order it is decided:
+/// the same stop again is nothing ([`StopLanding::Silent`]); the turn that
+/// runs now is the ask's ([`remote_stop_applies`]) and it is braked; else
+/// the ask has not come up, and the stop waits for it.
+fn stop_landing(
+    running: Option<(&str, &str)>,
+    sender: &str,
+    call: &str,
+    already: bool,
+) -> StopLanding {
+    if already {
+        StopLanding::Silent
+    } else if remote_stop_applies(running, sender, call) {
+        StopLanding::Braked
+    } else {
+        StopLanding::BeforeStart
+    }
+}
+
+/// What came of a turn's start (0.21.0): its number, or why none began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnStart {
+    Begun(u64),
+    /// Clear retired this worker in between.
+    Retired,
+    /// A stop taken here came after the input was sent: it is not run.
+    Stopped,
+    /// Another machine stopped this ask before its turn came up: it is not
+    /// run, and the asker is answered so.
+    RefusedBeforeStart,
+}
+
+/// What waits on the worker's channel: an input, and when it was sent. The
+/// moment is what a stop taken here is read against (0.21.0): what waited in
+/// the queue before the stop is not run after it, what was sent later is.
+struct Queued {
+    input: AssistantInput,
+    sent_at: std::time::Instant,
+}
+
+/// What is true between one turn and the next (0.21.0), under one lock.
+#[derive(Default)]
+struct Live {
+    /// Which worker's events may reach the pane. Every Clear adds one: a
+    /// worker of an older generation is retired — what it still emits is
+    /// dropped, and it starts no further turn.
+    generation: u64,
+    /// The turn that runs now, and who asked it: a machine of this
+    /// account's key when one did ([`AssistantInput::RoomAsk`]); `None` for
+    /// the person's own turn, a scheduled task's — and for no turn at all.
+    running: Option<RunningTurn>,
+    /// Numbers the turns, so the watcher of one knows when it is over.
+    next_turn: u64,
+    /// The asks the RUNNING turn sent to other machines — a machine's key
+    /// and the ask's call id, in order — so a stop taken here is sent on for
+    /// each of them, and once. The running turn's alone: it begins empty
+    /// and ends with the turn.
+    turn_asks: Vec<(String, String)>,
+    /// Inputs sent to a worker that none has begun a turn for or refused
+    /// yet. A remote ask claims the assistant before it is queued, and a
+    /// Stop pressed in that gap must reach it.
+    queued: usize,
+    /// When the Stop button was last pressed while it stopped something
+    /// (0.21.0). The brake keeps the FIRST stop's reason — one from another
+    /// computer may still be on when the person presses Stop for an input
+    /// that waits — so the press has a moment of its own, read where a turn
+    /// would begin exactly as the brake's is.
+    pressed_at: Option<std::time::Instant>,
+    /// The stops that came from other computers for asks that have not come
+    /// up for their turn — (the sender's key, the ask's call id, when) — for
+    /// [`STOP_REMEMBERED_MS`] each; and those already handled, so the same
+    /// stop twice is nothing.
+    stopped: Vec<(String, String, u64)>,
+}
+
+/// The turn that runs now.
+struct RunningTurn {
+    asked_by: Option<String>,
+    /// The call id of the ask it is, over a direct message; `None` for the
+    /// person's own turn and a scheduled task's.
+    call: Option<String>,
+    /// Its number ([`Live::next_turn`]).
+    id: u64,
+}
+
+thread_local! {
+    /// The worker this thread is — its generation ([`Live::generation`]),
+    /// set once by [`run_worker`]. On any other thread it is `None`.
+    static WORKER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// One worker input: a human turn, or an agent-to-agent instruction from a
@@ -514,7 +698,280 @@ impl AssistantState {
             confirm: Mutex::new(None),
             agent_wake_times: Mutex::new(VecDeque::new()),
             transcript: Mutex::new(Transcript::default()),
+            live: Mutex::new(Live::default()),
         }
+    }
+
+    /// The worker generation that is current ([`Live::generation`]).
+    fn generation(&self) -> u64 {
+        self.live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .generation
+    }
+
+    /// [`event_reaches_pane`]: whether an event of the worker `worker` —
+    /// `None` off a worker thread — is shown now.
+    fn event_may_reach_the_pane(&self, worker: Option<u64>) -> bool {
+        event_reaches_pane(worker, self.generation())
+    }
+
+    /// Whether Clear retired the worker `worker` (0.21.0): it starts no
+    /// further turn, and what it still emits reaches no pane.
+    fn retired(&self, worker: u64) -> bool {
+        worker != self.generation()
+    }
+
+    /// A turn begins (0.21.0): it is the running turn — asked by `asked_by`,
+    /// the ask `call` when one did — with the asks it sends listed from
+    /// empty, and the brake of the turn before is cleared; all under the lock
+    /// Clear takes and the Stop button brakes by, so none of them interleave.
+    /// Nothing begins when Clear retired this worker in between
+    /// ([`TurnStart::Retired`]: the brake is left as it is); nor when a stop
+    /// taken HERE came after the input was sent ([`TurnStart::Stopped`]):
+    /// what waited in the queue before a stop is not run after it; nor for
+    /// an ask another machine stopped before its turn came up
+    /// ([`TurnStart::RefusedBeforeStart`]). [`stop::begin_turn`] is called
+    /// here, with the record: one without the other is a turn nobody can
+    /// stop, or a brake with no turn.
+    fn turn_begins(
+        &self,
+        worker: u64,
+        asked_by: Option<String>,
+        call: Option<String>,
+        sent_at: std::time::Instant,
+    ) -> TurnStart {
+        let mut live = self
+            .live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if live.generation != worker {
+            return TurnStart::Retired;
+        }
+        // A press that lands before this line stops the turn; one after it
+        // is the next stop's.
+        if stop::local_stop_at()
+            .or(live.pressed_at)
+            .is_some_and(|at| sent_at <= at)
+        {
+            return TurnStart::Stopped;
+        }
+        if let Some((who, call)) = asked_by.as_deref().zip(call.as_deref())
+            && live
+                .stopped
+                .iter()
+                .any(|(sender, id, _)| sender == who && id == call)
+        {
+            live.stopped
+                .retain(|(sender, id, _)| !(sender == who && id == call));
+            return TurnStart::RefusedBeforeStart;
+        }
+        live.next_turn += 1;
+        live.running = Some(RunningTurn {
+            asked_by,
+            call,
+            id: live.next_turn,
+        });
+        live.turn_asks.clear();
+        live.pressed_at = None;
+        stop::begin_turn();
+        TurnStart::Begun(live.next_turn)
+    }
+
+    /// Whether the turn number `turn` is the one that runs now.
+    fn turn_is(&self, turn: u64) -> bool {
+        self.live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .running
+            .as_ref()
+            .is_some_and(|turn_running| turn_running.id == turn)
+    }
+
+    /// The running turn ended: no stop that arrives now is anyone's. The
+    /// asks it sent come back to have their stops sent when a stop taken HERE
+    /// is on — under the same lock, so a press is either before this (the
+    /// stops go out) or after it (nothing runs, and nothing is stopped). With
+    /// no such stop they are dropped: the turn is over, and nobody's stop.
+    pub fn turn_ended(&self) -> Vec<(String, String)> {
+        let mut live = self
+            .live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        live.running = None;
+        let asks = std::mem::take(&mut live.turn_asks);
+        if stop::reason().is_some_and(|reason| sends_its_stop_on(&reason)) {
+            asks
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// 0.21.0: the running turn sent the ask `call` to the machine `key`
+    /// ([`crate::agent_dm::ask`]): a stop taken here while the turn runs is
+    /// sent on for it.
+    pub fn ask_sent(&self, key: &str, call: &str) {
+        let mut live = self
+            .live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if live.running.is_some() {
+            live.turn_asks.push((key.to_owned(), call.to_owned()));
+        }
+    }
+
+    /// The asks the running turn sent, taken out so that they are stopped
+    /// once, whoever comes for them first. `Some(turn)`: only while that
+    /// turn still runs (its watcher); `None`: whatever turn runs (the worker
+    /// as its turn ends, a Clear).
+    fn take_turn_asks(&self, turn: Option<u64>) -> Vec<(String, String)> {
+        let mut live = self
+            .live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let running = live.running.as_ref();
+        match (turn, running) {
+            (Some(turn), Some(running)) if running.id == turn => {}
+            (None, Some(_)) => {}
+            _ => return Vec::new(),
+        }
+        std::mem::take(&mut live.turn_asks)
+    }
+
+    /// One input sent to a worker is settled — a turn began for it, or it
+    /// was refused ([`Live::queued`]).
+    fn input_settled(&self) {
+        let mut live = self
+            .live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        live.queued = live.queued.saturating_sub(1);
+    }
+
+    /// The Stop button (0.21.0, the owner: "the 3x ESC key didn't work to
+    /// make the agent stop"): the same brake as the key, with a reason of
+    /// its own — so the turn's error says "you pressed Stop". Taken while a
+    /// turn runs — and while an input given to the assistant still waits to
+    /// begin one (a remote ask claims the assistant before its turn starts,
+    /// and the window lights the button for it): the brake's moment is what
+    /// refuses that input when the worker takes it, so that turn never
+    /// starts. A press that lands on nothing stops nothing and shows no
+    /// stopped light. Whether anything was stopped.
+    pub fn press_stop(&self) -> bool {
+        let mut live = self
+            .live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if live.running.is_none() && live.queued == 0 {
+            return false;
+        }
+        live.pressed_at = Some(std::time::Instant::now());
+        stop::brake(stop::StopReason::Button);
+        true
+    }
+
+    /// A machine of this account stopped, from another computer, the ask
+    /// `call` it names (0.21.0; `agent_dm` reads the message and its
+    /// authorization). Judged against the turn that runs at this moment,
+    /// under the lock it begins by, and the brake in the same step — so a
+    /// stop is never judged against a turn that ended, nor a turn started
+    /// after the look. The turn of that ask runs: it is braked, and `name` is
+    /// what the person here reads. No turn of it runs: the stop is
+    /// remembered, and the ask is refused when it comes up for its turn
+    /// ([`Self::turn_begins`]). The same stop again is nothing.
+    pub(crate) fn stopped_from(&self, sender: &str, call: &str, name: &str) -> StopLanding {
+        let mut live = self
+            .live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = crate::chat::now_ms();
+        live.stopped
+            .retain(|(_, _, at)| now.saturating_sub(*at) <= STOP_REMEMBERED_MS);
+        let already = live
+            .stopped
+            .iter()
+            .any(|(who, id, _)| who == sender && id == call);
+        let running = live
+            .running
+            .as_ref()
+            .and_then(|turn| Some((turn.asked_by.as_deref()?, turn.call.as_deref()?)));
+        let landing = stop_landing(running, sender, call, already);
+        if landing != StopLanding::Silent {
+            live.stopped.push((sender.to_owned(), call.to_owned(), now));
+            if live.stopped.len() > STOP_MEMORY {
+                // The oldest of THIS sender's goes, so one machine's stops
+                // never push another's out (a second security review).
+                let at = live
+                    .stopped
+                    .iter()
+                    .position(|(who, _, _)| who == sender)
+                    .unwrap_or(0);
+                live.stopped.remove(at);
+            }
+        }
+        if landing == StopLanding::Braked {
+            stop::brake(stop::StopReason::Remote(name.to_owned()));
+        }
+        landing
+    }
+
+    /// Clear (0.21.0): a turn that runs is stopped first — its stop is sent
+    /// on to the machines it asked, at once — the pane's yes/no card is
+    /// closed and its turn said to be over, then the conversation is
+    /// forgotten and the worker respawned, and nothing of the stopped turn
+    /// reaches the pane after this. Returns at once — the old worker is
+    /// waited out by the reaper, as ever.
+    ///
+    /// The window's gate clears the assistant by the same road when the
+    /// account ended for this computer, and the heartbeat has forgotten the
+    /// session by then: a reset with no account is not a Clear the person
+    /// pressed, and the turn that ran says so ([`stop::StopReason::Account`]).
+    pub fn clear_and_respawn(&self, app: AppHandle) {
+        let reason = reset_reason(crate::swarm::saved_account_key().is_some());
+        let stopped = self.cleared(reason);
+        self.end_the_panes_wait(&app);
+        self.clear_transcript();
+        if stopped {
+            send_stops_for_the_turn(&app, None);
+        }
+        self.spawn(app);
+    }
+
+    /// 0.21.0: what a reset owes the pane, whoever's worker it was — a
+    /// yes/no card is closed, for the question is the stopped turn's, and
+    /// the turn is said to be over. Sent past the generation filter
+    /// ([`emit`]), which drops both from a retired worker: they then stayed
+    /// on screen through a Clear and a sign-out, Yes and No did nothing, and
+    /// the next person found the last one's question. Kept for no bridge:
+    /// the transcript is cleared with the pane.
+    fn end_the_panes_wait(&self, app: &AppHandle) {
+        let asked = self
+            .confirm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|pending| pending.id);
+        if let Some(id) = asked {
+            post(app, AssistantEvent::ConfirmDone { id });
+        }
+        post(app, AssistantEvent::Busy { on: false });
+    }
+
+    /// Clear's first step, under the lock a turn begins by: the worker is
+    /// retired BEFORE the brake is taken — from that line on whatever it
+    /// still emits is dropped ([`emit`]) — and a turn that runs is stopped
+    /// with the reason it was asked for. Whether a turn was stopped.
+    fn cleared(&self, reason: stop::StopReason) -> bool {
+        let mut live = self
+            .live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        live.generation += 1;
+        let running = live.running.is_some();
+        if running {
+            stop::brake(reason);
+        }
+        running
     }
 
     /// Keep one event for the bridge to read back (`emit` calls this for
@@ -664,8 +1121,9 @@ impl AssistantState {
     /// sent it (step 4: a person at that machine, or its assistant).
     /// `window` is the ask's own time: whether it is still good for is
     /// asked again when its turn comes.
-    /// Returns whether a turn was started. The switch
-    /// (`room_agent_instructions`) is NOT asked here: the caller does.
+    /// Returns whether the turn was queued. No switch is asked, here or at
+    /// the wake (0.21.0): every computer of an account takes the others'
+    /// asks.
     pub fn deliver_room_ask(
         &self,
         peer: &str,
@@ -762,22 +1220,42 @@ impl AssistantState {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
     }
 
+    /// Queue one input ([`Queued`]: stamped as sent here) on the bounded
+    /// queue; errors surface to the caller. It counts as waiting until a
+    /// worker begins a turn for it or refuses it ([`Live::queued`]) — and is
+    /// counted BEFORE it is queued, so that a Stop pressed in between finds
+    /// it waiting.
     fn deliver(&self, input: AssistantInput) -> Result<(), String> {
+        let sent_at = std::time::Instant::now();
+        self.live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .queued += 1;
         let guard = self.tx.lock().expect("assistant tx");
-        guard
-            .as_ref()
-            .ok_or_else(|| "agent not running".to_owned())?
-            .try_send(input)
-            .map_err(|err| match err {
-                TrySendError::Full(_) => "agent is busy".to_owned(),
-                TrySendError::Disconnected(_) => "agent stopped".to_owned(),
-            })
+        let sent = match guard.as_ref() {
+            Some(tx) => tx
+                .try_send(Queued { input, sent_at })
+                .map_err(|err| match err {
+                    TrySendError::Full(_) => "agent is busy".to_owned(),
+                    TrySendError::Disconnected(_) => "agent stopped".to_owned(),
+                }),
+            None => Err("agent not running".to_owned()),
+        };
+        drop(guard);
+        if sent.is_err() {
+            let mut live = self
+                .live
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            live.queued = live.queued.saturating_sub(1);
+        }
+        sent
     }
 
     /// (Re)spawn the worker thread. Called at app start and after provider
     /// configuration changes.
     pub fn spawn(&self, app: AppHandle) {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<AssistantInput>(4);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(4);
         *self.tx.lock().expect("assistant tx") = Some(tx);
         // Replace any prior worker — but never two at once, and never by
         // blocking the caller: a turn in flight can hold a blocking tool
@@ -805,11 +1283,17 @@ impl AssistantState {
                     // channel died with it — its claim must not outlive it
                     // (ADR-019 step 4, see `take_remote_wake`).
                     assistant.release();
+                    // 0.21.0: the new worker takes the generation that is
+                    // current NOW — read here, not when `spawn` was asked:
+                    // a second Clear in between retires this one at once
+                    // (a generation from before it would have every event of
+                    // the worker dropped as a retired worker's).
+                    let generation = assistant.generation();
                     let worker = std::thread::Builder::new()
                         .name("assistant".into())
                         .spawn({
                             let app = app.clone();
-                            move || run_worker(app, rx)
+                            move || run_worker(app, rx, generation)
                         })
                         .expect("spawn assistant worker");
                     *assistant.join.lock().expect("assistant join") = Some(worker);
@@ -820,6 +1304,24 @@ impl AssistantState {
 }
 
 fn emit(app: &AppHandle, event: AssistantEvent) {
+    let services = app.state::<crate::commands::AppServices>();
+    // 0.21.0: a worker that Clear retired reaches no pane — nothing of the
+    // turn it was told to stop lands after the conversation was cleared,
+    // and none of it is kept for the bridge to read back either.
+    if !services
+        .assistant
+        .event_may_reach_the_pane(WORKER.with(std::cell::Cell::get))
+    {
+        return;
+    }
+    services.assistant.note(&event);
+    post(app, event);
+}
+
+/// One event to the pane, kept for no bridge: `emit`'s last step, and what a
+/// reset owes the pane whoever's worker it was
+/// ([`AssistantState::end_the_panes_wait`]).
+fn post(app: &AppHandle, event: AssistantEvent) {
     let name = match event {
         AssistantEvent::Message { .. } => "assistant://message",
         AssistantEvent::Thinking { .. } => "assistant://thinking",
@@ -830,10 +1332,90 @@ fn emit(app: &AppHandle, event: AssistantEvent) {
         AssistantEvent::Confirm { .. } => "assistant://confirm",
         AssistantEvent::ConfirmDone { .. } => "assistant://confirm-done",
     };
-    app.state::<crate::commands::AppServices>()
-        .assistant
-        .note(&event);
     let _ = app.emit(name, event);
+}
+
+/// 0.21.0 (the owner: the Stop button, and the stop key that did not take):
+/// a turn stopped at THIS computer also ends the work it asked of other
+/// computers — every ask the RUNNING turn sent, each by its call id and once
+/// ([`AssistantState::take_turn_asks`]). A machine that is running the turn
+/// an ask of this one started ends it with its own stopped error, which the
+/// failure reply carries back here; one that has not come to it yet does not
+/// run it. Nothing is waited for. `turn`: whose asks ([`take_turn_asks`]).
+fn send_stops_for_the_turn(app: &AppHandle, turn: Option<u64>) {
+    if !stop::reason().is_some_and(|reason| sends_its_stop_on(&reason)) {
+        return;
+    }
+    send_stops(
+        app,
+        app.state::<crate::commands::AppServices>()
+            .assistant
+            .take_turn_asks(turn),
+    );
+}
+
+/// The stops for `asks` — (the machine's key, the ask's call id) — go out,
+/// each on its own; one that cannot go is said on the console and the rest
+/// go all the same.
+fn send_stops(app: &AppHandle, asks: Vec<(String, String)>) {
+    for (key, call) in asks {
+        if let Err(why) = crate::agent_dm::send_stop(app, &key, &call, By::Assistant) {
+            eprintln!("[assistant] the stop of {call} could not be sent to {key}: {why}");
+        }
+    }
+}
+
+/// 0.21.0: while the turn `turn` runs, watch for a stop taken AT THIS
+/// computer — and the moment one is on, send its stops on
+/// ([`send_stops_for_the_turn`]) from this thread: the worker itself may be
+/// held in a model call for the better part of a minute, and the machines
+/// the turn asked worked on for all of it. It leaves when the turn is over,
+/// when a stop came from another computer or the account ended (neither is
+/// sent on), or when the stops went out. The worker sends what is left as
+/// its turn ends ([`AssistantState::turn_ended`]): whichever comes first,
+/// and once.
+fn watch_for_stop(app: AppHandle, turn: u64) {
+    let _ = std::thread::Builder::new()
+        .name("agent-stop-watch".into())
+        .spawn(move || {
+            loop {
+                if let Some(reason) = stop::reason() {
+                    if sends_its_stop_on(&reason) {
+                        send_stops_for_the_turn(&app, Some(turn));
+                    }
+                    return;
+                }
+                if !app
+                    .state::<crate::commands::AppServices>()
+                    .assistant
+                    .turn_is(turn)
+                {
+                    return;
+                }
+                std::thread::sleep(STOP_WATCH_POLL);
+            }
+        });
+}
+
+/// What is owed for an input that will not run — it waited in the queue
+/// when Clear came, or when a stop was taken here (0.21.0) — and the
+/// conversation it was part of is behind it. `why` says which, for a
+/// scheduled task's history. A person's own message is simply gone with it.
+/// A machine that asked is not left waiting out its window: its instruction
+/// started no turn here, and it is answered so at once.
+fn not_run(
+    app: &AppHandle,
+    reply_to: Option<&str>,
+    fleet_call_id: Option<&str>,
+    asked_by: Option<By>,
+    scheduled: Option<&str>,
+    why: &str,
+) {
+    if let Some(peer) = reply_to {
+        send_not_taken_reply(app, peer, fleet_call_id, asked_by, true);
+    } else if let Some(name) = scheduled {
+        schedule::mark_fired(app, name, Some(format!("not run: {why}")));
+    }
 }
 
 /// One chat-completions message (OpenAI shape). History is rebuilt each
@@ -1020,7 +1602,9 @@ fn origin_for(app: &AppHandle, input: &AssistantInput) -> tools::TurnOrigin {
     }
 }
 
-fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
+fn run_worker(app: AppHandle, rx: Receiver<Queued>, generation: u64) {
+    WORKER.with(|worker| worker.set(Some(generation)));
+    let services = app.state::<crate::commands::AppServices>();
     // ADR-019 step 4 (a security review finding): a remote wake CLAIMS the
     // assistant (`take_remote_wake`) and its turn gives the claim back when
     // it is done. A worker that leaves in between — a panic in a turn — must
@@ -1038,15 +1622,38 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
     // request under a FRESH system prompt (live context per turn).
     let mut log: Vec<ChatTurn> = Vec::new();
     let mut shots = tools::ShotSpaces::default();
-    while let Ok(input) = rx.recv() {
+    while let Ok(Queued { input, sent_at }) = rx.recv() {
+        // 0.21.0: this input is settled when the iteration ends, however it
+        // ends — a turn began for it, or it was refused.
+        let _settled = Settled(&services.assistant);
+        // 0.21.0: Clear retired this worker while the input waited on its
+        // channel. It is not run — the conversation it belonged to is
+        // forgotten — and whoever is owed an answer gets it; then this
+        // worker leaves, and the one Clear asked for takes over.
+        if services.assistant.retired(generation) {
+            let (reply_to, call, by, task) = match &input {
+                AssistantInput::RoomAsk { peer, call, by, .. } => {
+                    (Some(peer.as_str()), Some(call.as_str()), Some(*by), None)
+                }
+                AssistantInput::PeerAgent {
+                    peer,
+                    fleet_call_id,
+                    ..
+                } => (Some(peer.as_str()), fleet_call_id.as_deref(), None, None),
+                AssistantInput::Scheduled { name, .. } => (None, None, None, Some(name.as_str())),
+                AssistantInput::User(_) => (None, None, None, None),
+            };
+            not_run(&app, reply_to, call, by, task, NOT_RUN_CLEARED);
+            // Not `break`: more than one input may wait on the old channel
+            // behind this one, and each is owed its answer — a second
+            // machine's ask would otherwise wait out its window with no
+            // word. The loop ends by itself once they are done: `spawn`
+            // closed that channel.
+            continue;
+        }
         // FIX 1: derived BEFORE the input is consumed below; rides into
         // run_turn → the advertised tool surface and execute()'s boundary.
         let origin = origin_for(&app, &input);
-        // The person's own turn — not a scheduled task of theirs, not a
-        // turn another machine started: the only turn THIS machine's own
-        // switch in the machine list narrows (the owner's request of
-        // 2026-12-19).
-        let person = matches!(input, AssistantInput::User(_));
         // ADR-019 step 4 (a security review finding): an ask from another
         // machine is admitted when it arrives and runs when its turn comes —
         // the switch, the ask's window and the room are asked again here.
@@ -1200,21 +1807,85 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
             continue;
         }
         assistant_busy(&app, true);
+        // 0.21.0: the turn begins under the locks Clear and the Stop button
+        // take. A Clear that came between the loop's top and here is seen
+        // here — by the generation — and starts no turn; nor does an input
+        // that waited in the queue when a stop was taken here; nor an ask
+        // another machine stopped before its turn came up. What is owed for
+        // it is said, each in its own words.
+        let turn = match services.assistant.turn_begins(
+            generation,
+            reply_to.clone(),
+            fleet_call_id.clone(),
+            sent_at,
+        ) {
+            TurnStart::Begun(turn) => turn,
+            TurnStart::Retired => {
+                not_run(
+                    &app,
+                    reply_to.as_deref(),
+                    fleet_call_id.as_deref(),
+                    asked_by,
+                    scheduled.as_deref(),
+                    NOT_RUN_CLEARED,
+                );
+                // The same as at the top of the loop: the rest of the old
+                // channel is answered, and the loop ends when it is closed.
+                continue;
+            }
+            TurnStart::Stopped => {
+                not_run(
+                    &app,
+                    reply_to.as_deref(),
+                    fleet_call_id.as_deref(),
+                    asked_by,
+                    scheduled.as_deref(),
+                    NOT_RUN_STOPPED,
+                );
+                assistant_busy(&app, false);
+                continue;
+            }
+            TurnStart::RefusedBeforeStart => {
+                // The one row a stop leaves besides the turn it braked: its
+                // ask was refused before it started. The asker reads that it
+                // stopped it — the failure path every turn it asked for
+                // takes.
+                if let Some(peer) = reply_to.as_deref() {
+                    audit_room_ask(
+                        &app,
+                        peer,
+                        asked_by.unwrap_or_default(),
+                        "not taken at the run: stopped from there before it started",
+                    );
+                    send_failure_reply(
+                        &app,
+                        peer,
+                        STOPPED_BEFORE_START,
+                        fleet_call_id.as_deref(),
+                        asked_by,
+                    );
+                }
+                assistant_busy(&app, false);
+                continue;
+            }
+        };
         emit(&app, AssistantEvent::Busy { on: true });
         log.push(ChatTurn::user(&user_text));
         let turn_mark = log.len();
         // ADR-019 step 4: a turn begins — nothing of it has been asked yet
         // (what it asks is what `chat_wait` waits for).
         tools::turn_started();
-        // ADR-021: the light is on for as long as the turn runs, and the
-        // stop key is armed for this turn alone.
-        stop::begin_turn();
+        // ADR-021: the light is on for as long as the turn runs; the brake
+        // was armed for this turn alone as the turn began.
         stop::working_light(true);
+        // 0.21.0: and from here a stop taken at this computer is sent on for
+        // the asks of this turn at once, whoever holds the worker.
+        watch_for_stop(app.clone(), turn);
         // A panicking tool must cost ONE turn, not the whole assistant
         // (the worker thread is the only consumer of this channel —
         // review blocking finding 1's blast radius, closed generally).
         let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_turn(&app, &mut log, &mut shots, origin, person)
+            run_turn(&app, &mut log, &mut shots, origin)
         }))
         .unwrap_or_else(|panic| {
             let reason = panic
@@ -1224,9 +1895,15 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
                 .unwrap_or_else(|| "unknown panic".to_owned());
             Err(format!("internal error: agent turn panicked ({reason})"))
         });
+        // 0.21.0: the turn is over, for every stop that arrives from here on
+        // — none is anyone's now. The asks it sent come back to have their
+        // stops sent when a stop taken here is on: the turn's watcher
+        // normally sent them already, the moment it was taken.
+        let left = services.assistant.turn_ended();
         // After a brake the red "stopped" light stays up a moment on its
         // own (see `stop::working_light`).
         stop::working_light(false);
+        send_stops(&app, left);
         // ADR-021: the brake also takes back a restart or shutdown the
         // agent scheduled in THIS turn — and the person is told what became
         // of it however the turn ended (a final review finding, 2026-12-20:
@@ -1234,7 +1911,10 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
         // error; a final request that was answered, a provider error, the
         // step budget or a panic dropped it — and a take-back that failed
         // was never heard of).
-        let note = stop::stopped().then(tools::take_back_armed_power).flatten();
+        let note = stop::reason()
+            .is_some()
+            .then(tools::take_back_armed_power)
+            .flatten();
         let reply = match (reply, note.as_deref()) {
             (Err(reason), Some(note)) => Err(format!("{reason}; {note}")),
             (reply, _) => reply,
@@ -1311,7 +1991,7 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
                 // silence would leave the asking machine's chat_wait running
                 // until it times out with no idea why.
                 if let Some(peer) = reply_to {
-                    let reason: String = err.chars().take(300).collect();
+                    let reason = said_to_the_asker(stop::reason().as_ref(), &err);
                     send_failure_reply(&app, &peer, &reason, fleet_call_id.as_deref(), asked_by);
                 }
                 // A failed scheduled run still leaves its trail (review
@@ -1330,14 +2010,34 @@ fn run_worker(app: AppHandle, rx: Receiver<AssistantInput>) {
 }
 
 /// [`run_worker`]'s hold on the assistant's busy flag: gives it back when
-/// the worker goes out of scope (ADR-019 step 4, see there).
+/// the worker goes out of scope (ADR-019 step 4, see there) — and 0.21.0:
+/// the running turn with it, so a worker that dies mid-turn leaves no turn
+/// a stop from another computer could be told it is running.
 struct BusyGuard(AppHandle);
 
 impl Drop for BusyGuard {
     fn drop(&mut self) {
+        let services = self.0.state::<crate::commands::AppServices>();
         assistant_busy(&self.0, false);
+        drop(services.assistant.turn_ended());
     }
 }
+
+/// The input a worker took is settled when its iteration ends, however it
+/// ends ([`AssistantState::input_settled`]).
+struct Settled<'a>(&'a AssistantState);
+
+impl Drop for Settled<'_> {
+    fn drop(&mut self) {
+        self.0.input_settled();
+    }
+}
+
+/// What a scheduled task's history says of a run that did not happen
+/// (0.21.0): its input waited in the queue when Clear came, or when a stop
+/// was taken here.
+const NOT_RUN_CLEARED: &str = "the person cleared the conversation before this task's turn came";
+const NOT_RUN_STOPPED: &str = "the person stopped the turn before this task's turn came";
 
 /// The assistant's busy flag, either way. Poison-tolerant: a stuck flag
 /// would stop the scheduler and every remote wake for good.
@@ -1352,9 +2052,12 @@ fn assistant_busy(app: &AppHandle, on: bool) {
 /// ADR-019 step 4 (a security review finding): an ask from another machine
 /// is ADMITTED when it arrives and RUNS when its turn comes — which may be
 /// minutes later, behind a turn of the person's here. Between the two the
-/// person may turn the switch off, the machine that asked may have stopped
-/// waiting, or it may have left the room. So all three are asked again here,
-/// at the run. False: the ask was answered instead, and no turn runs.
+/// machine that asked may have stopped waiting, or it may have left the
+/// room. So both are asked again here, at the run. False: the ask was
+/// answered instead, and no turn runs. (0.21.0: the room's switch is not
+/// read any more — every computer of an account takes the others' asks; and
+/// an ask another machine stopped before its turn is refused where the turn
+/// would begin, [`AssistantState::turn_begins`], under the same lock.)
 fn still_stands(app: &AppHandle, input: &AssistantInput) -> bool {
     match input {
         AssistantInput::RoomAsk {
@@ -1364,16 +2067,6 @@ fn still_stands(app: &AppHandle, input: &AssistantInput) -> bool {
             window,
             ..
         } => {
-            if !takes_remote_instructions(app) {
-                audit_room_ask(
-                    app,
-                    peer,
-                    *by,
-                    "denied at the run: this machine takes no task from other machines",
-                );
-                refuse_instruction(app, peer, Some(call), INSTRUCTIONS_OFF_REPLY, Some(*by));
-                return false;
-            }
             if !crate::agent_dm::still_fresh(
                 window.sent_at_ms,
                 window.good_ms,
@@ -1402,19 +2095,15 @@ fn still_stands(app: &AppHandle, input: &AssistantInput) -> bool {
             }
             true
         }
-        // A session or inbox instruction has no window of its own; the
-        // switches are asked again all the same — for one from the old inbox
-        // BOTH, as at its arrival (a security review of step 4: the old
-        // opt-in AND the room's switch let it in, and the old one turned off
-        // meanwhile must stop it here too).
+        // A session or inbox instruction has no window of its own; for one
+        // from the old inbox the old opt-in is asked again all the same, as
+        // at its arrival (a security review of step 4: the old opt-in let it
+        // in, and one turned off meanwhile must stop it here too). One over
+        // a session always stands: the room's switch is gone (0.21.0).
         AssistantInput::PeerAgent {
             peer, from_inbox, ..
         } => {
-            if inbox_instruction_stands(
-                takes_remote_instructions(app),
-                old_opt_in(app),
-                *from_inbox,
-            ) {
+            if inbox_instruction_stands(old_opt_in(app), *from_inbox) {
                 true
             } else {
                 refuse_session_instruction(app, peer);
@@ -1649,25 +2338,15 @@ pub(crate) fn send_failure_reply(
 /// One full agent turn: fresh system prompt + history → model → tools →
 /// final answer. Returns the final assistant text. `origin` (FIX 1) bounds
 /// the tool surface: a Remote turn is neither advertised nor allowed to
-/// execute fleet_run / schedule. `person` is the person's own turn: on a
-/// machine whose own switch they turned off, it is advertised — and
-/// refused — everything that acts on this machine. Past the step budget one
-/// more request asks for a report instead of ending the turn with nothing
-/// to say.
+/// execute fleet_run / schedule. Past the step budget one more request asks
+/// for a report instead of ending the turn with nothing to say. A stop ends
+/// the turn at its next step, saying what stopped it ([`stopped_error`]).
 fn run_turn(
     app: &AppHandle,
     log: &mut Vec<ChatTurn>,
     shots: &mut tools::ShotSpaces,
     origin: tools::TurnOrigin,
-    person: bool,
 ) -> Result<String, String> {
-    // THIS machine's own switch for the person's turn, read before the first
-    // request and again at every step and every tool call: once withheld, a
-    // turn stays so (the person switching the machine back on mid-instruction
-    // does not pull it into one they meant to leave it out of), and a turn
-    // that was not is withheld the moment they turn the machine off.
-    let mut withheld =
-        tools::withheld_this_step(false, origin, person, tools::this_machine_takes_part(app));
     // ADR-030: numbers the tool calls of THIS turn, so the pane can fill
     // one row in place — the start event and the end event share it.
     let mut call_seq: u64 = 0;
@@ -1675,22 +2354,15 @@ fn run_turn(
         // ADR-021: the person's brake is asked before every request — a
         // stop waits for no more than the request or the tool already
         // running when it was pressed.
-        if stop::stopped() {
-            return Err(stopped_error(origin).to_owned());
+        if let Some(reason) = stop::reason() {
+            return Err(stopped_error(&reason, origin));
         }
-        withheld = tools::withheld_this_step(
-            withheld,
-            origin,
-            person,
-            tools::this_machine_takes_part(app),
-        );
         // Past the budget exactly ONE more request runs, with no room for
         // further tool calls: it asks the model to report what it did
         // instead of ending the turn — and the machine that asked — with
         // nothing to say.
         let wrap_up = step == MAX_STEPS;
-        let mut messages =
-            vec![ChatTurn::system(&tools::system_prompt(app, origin, withheld)).to_json()];
+        let mut messages = vec![ChatTurn::system(&tools::system_prompt(app, origin)).to_json()];
         messages.extend(replay(log));
         if wrap_up {
             messages.push(ChatTurn::user(STEP_BUDGET_NOTE).to_json());
@@ -1701,7 +2373,7 @@ fn run_turn(
         // the request signature's digest is over exactly these bytes.
         let body = json!({
             "messages": messages,
-            "tools": tools::tool_specs_for_turn(origin, person, !withheld),
+            "tools": tools::tool_specs_for(origin),
             "max_tokens": 4096,
         });
         let body_json = serde_json::to_string(&body).map_err(|e| format!("agent body: {e}"))?;
@@ -1787,8 +2459,8 @@ fn run_turn(
         });
         for call in &tool_calls {
             // ADR-021: and between the calls of one step.
-            if stop::stopped() {
-                return Err(stopped_error(origin).to_owned());
+            if let Some(reason) = stop::reason() {
+                return Err(stopped_error(&reason, origin));
             }
             let id = call
                 .get("id")
@@ -1822,7 +2494,7 @@ fn run_turn(
                     args: args_shown.clone(),
                 },
             );
-            let output = tools::execute(app, &name, &args, shots, origin, person, withheld);
+            let output = tools::execute(app, &name, &args, shots, origin);
             // ADR-013 P3 audit rail: every executed tool leaves a local
             // who/what/when/result record. Tool NAME only — input
             // arguments never enter the log (invariant 6); a write
@@ -1928,16 +2600,31 @@ pub fn agent_confirm(app: AppHandle, id: u64, allow: bool) -> Result<(), String>
     Ok(())
 }
 
+/// 0.21.0 (the owner, 2026-12-26: every chat window gets a Stop button —
+/// "the 3x ESC key didn't work to make the agent stop"): the same brake as
+/// the key, with a reason of its own, so the turn's error reads "stopped —
+/// you pressed Stop". Returns at once and never blocks the window: the turn
+/// ends at its next step, as after the key, and the machines it handed work
+/// to are told to stop as well. The button works whether or not the stop
+/// key's hook could be made. A press while no turn runs stops nothing.
+#[tauri::command]
+pub fn agent_stop(app: AppHandle) -> Result<(), String> {
+    app.state::<crate::commands::AppServices>()
+        .assistant
+        .press_stop();
+    Ok(())
+}
+
+/// Clear (0.21.0): a turn that runs is stopped first, then the conversation
+/// is forgotten — the worker is respawned (the log lives on its thread) and
+/// what the bridge can read back is emptied with it. Nothing of the stopped
+/// turn reaches the pane after the press. Returns at once: the old worker is
+/// waited out by the reaper, off the window's thread.
 #[tauri::command]
 pub fn agent_reset(app: AppHandle) -> Result<(), String> {
-    // Clearing = respawning the worker (the log lives on the thread), and
-    // emptying what the bridge can read back with it.
     app.state::<crate::commands::AppServices>()
         .assistant
-        .clear_transcript();
-    app.state::<crate::commands::AppServices>()
-        .assistant
-        .spawn(app.clone());
+        .clear_and_respawn(app.clone());
     Ok(())
 }
 
@@ -2456,25 +3143,782 @@ mod tests {
         assert!(!not_taken_every_time(false, false));
     }
 
-    /// ADR-019 step 4 (a security review finding): an instruction from the
-    /// old inbox needs BOTH switches at its run, as at its arrival; one that
-    /// came over a live session needs the room's alone.
+    /// ADR-019 step 4 (a security review finding), as it stands since 0.21.0:
+    /// an instruction from the old inbox needs the old opt-in at its run; one
+    /// that came over a live session always stands — the room's switch is
+    /// read no more.
     #[test]
-    fn an_old_inbox_instruction_needs_both_switches_at_its_run() {
+    fn an_old_inbox_instruction_needs_the_old_opt_in_at_its_run_and_a_session_one_always_stands() {
         assert!(
-            inbox_instruction_stands(true, false, false),
-            "a session's: the room's switch"
+            inbox_instruction_stands(false, false),
+            "over a session: no switch is read any more"
         );
-        assert!(!inbox_instruction_stands(false, true, false));
-        assert!(inbox_instruction_stands(true, true, true));
+        assert!(inbox_instruction_stands(true, true));
         assert!(
-            !inbox_instruction_stands(true, false, true),
+            !inbox_instruction_stands(false, true),
             "from the old inbox, and the old opt-in is off"
         );
-        assert!(
-            !inbox_instruction_stands(false, true, true),
-            "from the old inbox, and the room's switch is off"
+    }
+
+    /// 0.21.0 (the owner: the Stop button, the stop key that did not take,
+    /// Clear, a machine of the account — and the account ending): a stopped
+    /// turn says what stopped it — "you" for the person's own turn, a report
+    /// for any other.
+    #[test]
+    fn a_stopped_turn_says_what_stopped_it() {
+        use stop::StopReason;
+        let local = tools::TurnOrigin::Local;
+        assert_eq!(
+            stopped_error(&StopReason::Key, local),
+            "stopped — you pressed Esc 3 times"
         );
+        assert_eq!(
+            stopped_error(&StopReason::Button, local),
+            "stopped — you pressed Stop"
+        );
+        assert_eq!(
+            stopped_error(&StopReason::Clear, local),
+            "stopped — you pressed Clear"
+        );
+        assert_eq!(
+            stopped_error(&StopReason::Account, local),
+            "stopped — this computer left its account"
+        );
+        for origin in [tools::TurnOrigin::Remote, tools::TurnOrigin::RoomAsk] {
+            assert_eq!(
+                stopped_error(&StopReason::Key, origin),
+                "stopped: a person pressed Esc 3 times at the machine running it"
+            );
+            assert_eq!(
+                stopped_error(&StopReason::Button, origin),
+                "stopped: a person pressed Stop at the machine running it"
+            );
+            assert_eq!(
+                stopped_error(&StopReason::Clear, origin),
+                "stopped: a person pressed Clear at the machine running it"
+            );
+            assert_eq!(
+                stopped_error(&StopReason::Account, origin),
+                "stopped: this computer left its account"
+            );
+        }
+        let remote = StopReason::Remote("Laptop".to_owned());
+        for origin in [local, tools::TurnOrigin::Remote, tools::TurnOrigin::RoomAsk] {
+            assert_eq!(
+                stopped_error(&remote, origin),
+                "stopped: Laptop stopped it from another computer"
+            );
+        }
+        // The strip and the tools carry the same clause.
+        assert_eq!(remote.words(), "Laptop stopped it from another computer");
+        assert_eq!(
+            StopReason::Account.words(),
+            "this computer left its account"
+        );
+    }
+
+    /// 0.21.0: every stop taken at THIS computer is sent on for the asks of
+    /// the turn; one that came from another computer is not, nor one the
+    /// account ended.
+    #[test]
+    fn only_a_stop_taken_here_is_sent_on() {
+        use stop::StopReason;
+        assert!(sends_its_stop_on(&StopReason::Key));
+        assert!(sends_its_stop_on(&StopReason::Button));
+        assert!(sends_its_stop_on(&StopReason::Clear));
+        assert!(!sends_its_stop_on(&StopReason::Remote("Laptop".to_owned())));
+        assert!(!sends_its_stop_on(&StopReason::Account));
+    }
+
+    /// 0.21.0 (a review finding): the machine that asked reads that IT
+    /// stopped its turn when the stop came from there — never its own name as
+    /// "another computer", which is how the machine that ran it tells it.
+    #[test]
+    fn the_machine_that_asked_never_reads_its_own_name_as_the_one_that_stopped_it() {
+        use stop::StopReason;
+        assert_eq!(
+            STOPPED_BY_THE_ASKER,
+            "stopped — you stopped it from another computer"
+        );
+        assert_eq!(
+            STOPPED_BEFORE_START,
+            "stopped — you stopped it before it started"
+        );
+        let from_there = StopReason::Remote("Laptop".to_owned());
+        assert_eq!(
+            said_to_the_asker(
+                Some(&from_there),
+                "stopped: Laptop stopped it from another computer"
+            ),
+            STOPPED_BY_THE_ASKER
+        );
+        // Any other end of the turn is the machine's own words, as bounded as
+        // ever.
+        assert_eq!(
+            said_to_the_asker(Some(&StopReason::Button), "FAILED — disk full"),
+            "FAILED — disk full"
+        );
+        assert_eq!(
+            said_to_the_asker(None, &"x".repeat(400)).chars().count(),
+            300
+        );
+        // Neither sentence can carry the asker's name: it is "you".
+        for sentence in [STOPPED_BY_THE_ASKER, STOPPED_BEFORE_START] {
+            assert!(!sentence.contains("Laptop"));
+            assert!(sentence.starts_with("stopped — you stopped it"));
+        }
+    }
+
+    /// 0.21.0: why a reset stops a running turn — Clear while this computer
+    /// is signed in; the account ending while it is not (the window's gate
+    /// clears the assistant then, by the same command). (The brake is
+    /// process-wide: the tests that set it run one at a time.)
+    #[test]
+    fn a_reset_with_no_account_stops_the_turn_as_the_account_leaving() {
+        use stop::StopReason;
+        let _one_at_a_time = stop::BRAKE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        stop::begin_turn();
+        let state = AssistantState::new();
+        let worker = state.generation();
+        assert_eq!(reset_reason(true), StopReason::Clear);
+        assert_eq!(reset_reason(false), StopReason::Account);
+        assert_eq!(
+            state.turn_begins(worker, None, None, std::time::Instant::now()),
+            TurnStart::Begun(1)
+        );
+        assert!(
+            state.cleared(reset_reason(false)),
+            "a turn was running: it is stopped"
+        );
+        assert_eq!(stop::reason(), Some(StopReason::Account));
+        assert_eq!(
+            stopped_error(&stop::reason().expect("stopped"), tools::TurnOrigin::Local),
+            "stopped — this computer left its account",
+            "not \"you pressed Clear\": nobody pressed anything"
+        );
+        state.turn_ended();
+        stop::begin_turn();
+    }
+
+    /// 0.21.0: an event reaches the pane while its worker is the current
+    /// one; a thread that is no worker emits as it always did.
+    #[test]
+    fn only_the_current_worker_s_events_reach_the_pane() {
+        assert!(event_reaches_pane(Some(3), 3));
+        assert!(
+            !event_reaches_pane(Some(3), 4),
+            "retired by a Clear: nothing more of it is shown"
+        );
+        assert!(!event_reaches_pane(Some(4), 3));
+        assert!(event_reaches_pane(None, 0));
+        assert!(event_reaches_pane(None, 7));
+    }
+
+    /// 0.21.0: the Stop button is the same brake as the key, with a reason
+    /// of its own — while a turn runs. With none running and nothing waiting
+    /// it stops nothing. The first stop of a turn is the one told of. (The
+    /// brake is process-wide: the tests that set it run one at a time.)
+    #[test]
+    fn the_stop_button_brakes_a_running_turn_and_only_a_running_one() {
+        use stop::StopReason;
+        let _one_at_a_time = stop::BRAKE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        stop::begin_turn();
+        let state = AssistantState::new();
+        let worker = state.generation();
+        // No turn runs: nothing is stopped, and no stopped light is asked for.
+        assert!(!state.press_stop());
+        assert!(!stop::stopped());
+        // A turn runs: stopped, and the error says it was the button.
+        assert_eq!(
+            state.turn_begins(worker, None, None, std::time::Instant::now()),
+            TurnStart::Begun(1)
+        );
+        assert!(state.press_stop());
+        assert_eq!(stop::reason(), Some(StopReason::Button));
+        assert_eq!(
+            stopped_error(&stop::reason().expect("stopped"), tools::TurnOrigin::Local),
+            "stopped — you pressed Stop"
+        );
+        state.turn_ended();
+        assert!(
+            !state.press_stop(),
+            "the turn is over and nothing waits: a press lands on nothing"
+        );
+        // The key first, then the button, in one turn: the first is told of.
+        assert_eq!(
+            state.turn_begins(worker, None, None, std::time::Instant::now()),
+            TurnStart::Begun(2)
+        );
+        stop::brake(StopReason::Key);
+        assert!(
+            state.press_stop(),
+            "a turn runs: the brake is on all the same"
+        );
+        assert_eq!(stop::reason(), Some(StopReason::Key));
+        state.turn_ended();
+        stop::begin_turn();
+    }
+
+    /// 0.21.0 (a review finding): a stop taken here — key, button, Clear —
+    /// cancels every input that was ALREADY QUEUED at that moment; what was
+    /// sent later runs. The brake's own moment is what each queued input is
+    /// read against where a turn would begin.
+    #[test]
+    fn an_input_queued_before_a_stop_is_not_run_after_it() {
+        let _one_at_a_time = stop::BRAKE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        stop::begin_turn();
+        let state = AssistantState::new();
+        let worker = state.generation();
+        let before = std::time::Instant::now();
+        assert_eq!(
+            state.turn_begins(worker, None, None, before),
+            TurnStart::Begun(1)
+        );
+        assert!(state.press_stop());
+        let at = stop::local_stop_at().expect("a stop was taken here");
+        assert!(at > before, "the stop came after the input was sent");
+        state.turn_ended();
+        // A remote ask and a task that waited behind the turn are not run …
+        assert_eq!(
+            state.turn_begins(
+                worker,
+                Some("abcdef0123456789".to_owned()),
+                Some("agentdm-1760000000000-1".to_owned()),
+                before
+            ),
+            TurnStart::Stopped
+        );
+        assert_eq!(
+            state.turn_begins(worker, None, None, before),
+            TurnStart::Stopped
+        );
+        assert!(
+            stop::stopped(),
+            "and nothing cleared the brake on the way past"
+        );
+        // … and one sent after the stop runs, beginning with a clean brake.
+        assert_eq!(
+            state.turn_begins(worker, None, None, at + std::time::Duration::from_millis(1)),
+            TurnStart::Begun(2)
+        );
+        assert!(!stop::stopped());
+        state.turn_ended();
+        // A stop that came from ANOTHER computer cancels nothing here.
+        assert_eq!(
+            state.turn_begins(worker, Some("abcdef0123456789".to_owned()), None, before),
+            TurnStart::Begun(3)
+        );
+        assert_eq!(
+            state.stopped_from("abcdef0123456789", "agentdm-1760000000000-2", "Laptop"),
+            StopLanding::BeforeStart
+        );
+        assert!(stop::local_stop_at().is_none());
+        state.turn_ended();
+        stop::begin_turn();
+        assert!(stop::local_stop_at().is_none(), "no stop, no moment");
+    }
+
+    /// 0.21.0 (a review finding): a remote ask claims the assistant before
+    /// its turn starts, and the Stop button is lit for that claim. A press
+    /// there stops that ask: it is not run when the worker takes it — the
+    /// turn never starts.
+    #[test]
+    fn the_stop_button_stops_an_ask_waiting_to_begin_its_turn() {
+        use stop::StopReason;
+        let _one_at_a_time = stop::BRAKE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        stop::begin_turn();
+        let state = AssistantState::new();
+        let worker = state.generation();
+        // The worker's channel, with no worker on it yet — as after a respawn.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(4);
+        *state.tx.lock().expect("assistant tx") = Some(tx);
+        assert!(!state.press_stop(), "nothing runs and nothing waits");
+        let ask = AssistantInput::RoomAsk {
+            peer: "abcdef0123456789".to_owned(),
+            name: None,
+            body: "run this".to_owned(),
+            call: "agentdm-1760000000000-3".to_owned(),
+            by: By::Person,
+            window: AskWindow {
+                sent_at_ms: 1_760_000_000_000,
+                good_ms: None,
+                arrived_ms: 1_760_000_000_000,
+            },
+        };
+        assert!(state.deliver(ask.clone()).is_ok());
+        assert_eq!(
+            state.live.lock().unwrap_or_else(|p| p.into_inner()).queued,
+            1,
+            "it waits, and is counted"
+        );
+        assert!(
+            state.press_stop(),
+            "no turn runs, and the waiting ask is stopped"
+        );
+        assert_eq!(stop::reason(), Some(StopReason::Button));
+        // The worker takes it: not run — it was queued before the stop.
+        let Queued { input, sent_at } = rx.try_recv().expect("the ask waited");
+        let AssistantInput::RoomAsk { peer, call, .. } = input else {
+            panic!("the ask that was queued");
+        };
+        assert_eq!(
+            state.turn_begins(worker, Some(peer), Some(call), sent_at),
+            TurnStart::Stopped
+        );
+        state.input_settled();
+        assert_eq!(
+            state.live.lock().unwrap_or_else(|p| p.into_inner()).queued,
+            0
+        );
+        // What the person types afterwards runs.
+        assert!(
+            state
+                .deliver(AssistantInput::User("again".to_owned()))
+                .is_ok()
+        );
+        let Queued { sent_at, .. } = rx.try_recv().expect("it waited");
+        assert_eq!(
+            state.turn_begins(worker, None, None, sent_at),
+            TurnStart::Begun(1)
+        );
+        state.input_settled();
+        state.turn_ended();
+        stop::begin_turn();
+    }
+
+    /// 0.21.0: the brake keeps the FIRST stop's reason. So when one from
+    /// another computer is still on as the person presses Stop for an input
+    /// that waits, the press has a moment of its own — and that input is not
+    /// run all the same.
+    #[test]
+    fn a_stop_press_cancels_what_waits_even_while_another_computer_s_stop_is_on() {
+        use stop::StopReason;
+        let _one_at_a_time = stop::BRAKE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        stop::begin_turn();
+        let state = AssistantState::new();
+        let worker = state.generation();
+        let ask = "agentdm-1760000000000-6";
+        assert_eq!(
+            state.turn_begins(
+                worker,
+                Some("abcdef0123456789".to_owned()),
+                Some(ask.to_owned()),
+                std::time::Instant::now()
+            ),
+            TurnStart::Begun(1)
+        );
+        assert_eq!(
+            state.stopped_from("abcdef0123456789", ask, "Laptop"),
+            StopLanding::Braked
+        );
+        state.turn_ended();
+        assert!(
+            stop::local_stop_at().is_none(),
+            "a stop from another computer is no moment of this one's"
+        );
+        // An input waits; the person presses Stop for it.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(4);
+        *state.tx.lock().expect("assistant tx") = Some(tx);
+        assert!(
+            state
+                .deliver(AssistantInput::User("queued".to_owned()))
+                .is_ok()
+        );
+        assert!(state.press_stop());
+        assert_eq!(
+            stop::reason(),
+            Some(StopReason::Remote("Laptop".to_owned())),
+            "the first stop is still the one told of"
+        );
+        let Queued { sent_at, .. } = rx.try_recv().expect("it waited");
+        assert_eq!(
+            state.turn_begins(worker, None, None, sent_at),
+            TurnStart::Stopped
+        );
+        // After it a turn begins with a clean brake.
+        assert_eq!(
+            state.turn_begins(worker, None, None, std::time::Instant::now()),
+            TurnStart::Begun(2)
+        );
+        assert!(!stop::stopped());
+        state.turn_ended();
+        stop::begin_turn();
+    }
+
+    /// 0.21.0: the running turn keeps the asks it sent — a machine's key and
+    /// the ask's call id — and gives them up once, to whoever comes first
+    /// (its stop watcher, the worker as the turn ends, a Clear). Without a
+    /// stop taken here a turn ends and its asks are nobody's to stop.
+    #[test]
+    fn a_running_turn_keeps_the_asks_it_sent_and_gives_them_up_once() {
+        use stop::StopReason;
+        let _one_at_a_time = stop::BRAKE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        stop::begin_turn();
+        let state = AssistantState::new();
+        let worker = state.generation();
+        // No turn runs: an ask sent now (a person's box) is no turn's.
+        state.ask_sent("machine-0", "agentdm-1-0");
+        assert!(state.take_turn_asks(None).is_empty());
+        assert_eq!(
+            state.turn_begins(worker, None, None, std::time::Instant::now()),
+            TurnStart::Begun(1)
+        );
+        for (key, call) in [
+            ("machine-1", "agentdm-1-0"),
+            ("machine-2", "agentdm-1-1"),
+            ("machine-1", "agentdm-1-2"),
+        ] {
+            state.ask_sent(key, call);
+        }
+        // The watcher of another turn takes nothing.
+        assert!(state.take_turn_asks(Some(7)).is_empty());
+        // Whoever comes first takes them all, in order — and once.
+        let asks = [
+            ("machine-1".to_owned(), "agentdm-1-0".to_owned()),
+            ("machine-2".to_owned(), "agentdm-1-1".to_owned()),
+            ("machine-1".to_owned(), "agentdm-1-2".to_owned()),
+        ];
+        assert_eq!(state.take_turn_asks(Some(1)), asks);
+        assert!(state.take_turn_asks(None).is_empty());
+        // With no stop taken here, the turn ends and what it asked is not stopped.
+        state.ask_sent("machine-3", "agentdm-1-3");
+        assert!(state.turn_ended().is_empty());
+        // With one, the asks come back as the turn ends — to have their stops
+        // sent — and once.
+        assert_eq!(
+            state.turn_begins(worker, None, None, std::time::Instant::now()),
+            TurnStart::Begun(2)
+        );
+        state.ask_sent("machine-3", "agentdm-1-4");
+        stop::brake(StopReason::Button);
+        assert_eq!(
+            state.turn_ended(),
+            vec![("machine-3".to_owned(), "agentdm-1-4".to_owned())]
+        );
+        stop::begin_turn();
+    }
+
+    /// 0.21.0: a stop from another computer brakes only the turn of the ASK
+    /// it names — not the person's own turn, not another machine's ask, not
+    /// the same machine's other ask, not nothing. One that comes before its
+    /// ask's turn is remembered, and that ask is refused when it comes up —
+    /// once: the same stop again is nothing.
+    #[test]
+    fn a_stop_from_another_computer_brakes_only_the_ask_it_names() {
+        use stop::StopReason;
+        let _one_at_a_time = stop::BRAKE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        stop::begin_turn();
+        let state = AssistantState::new();
+        let worker = state.generation();
+        let (asker, other) = ("abcdef0123456789", "11275e319b21a48c");
+        let (early, first, next) = (
+            "agentdm-1760000000000-1",
+            "agentdm-1760000000000-2",
+            "agentdm-1760000000000-3",
+        );
+        let now = std::time::Instant::now;
+        let ask_of = |who: &str, call: &str| (Some(who.to_owned()), Some(call.to_owned()));
+        // No turn runs: the stop is remembered for its ask, and brakes nothing.
+        assert_eq!(
+            state.stopped_from(asker, early, "Laptop"),
+            StopLanding::BeforeStart
+        );
+        assert!(!stop::stopped());
+        // The same stop again, before the ask comes up: handled once.
+        assert_eq!(
+            state.stopped_from(asker, early, "Laptop"),
+            StopLanding::Silent
+        );
+        // … and the ask does not run when it comes up.
+        let (who, call) = ask_of(asker, early);
+        assert_eq!(
+            state.turn_begins(worker, who, call, now()),
+            TurnStart::RefusedBeforeStart
+        );
+        assert!(!stop::stopped(), "nothing was braked: nothing ran");
+        // Once: the stop is spent.
+        let (who, call) = ask_of(asker, early);
+        assert_eq!(
+            state.turn_begins(worker, who, call, now()),
+            TurnStart::Begun(1)
+        );
+        state.turn_ended();
+        // The person's own turn is never stopped from another computer.
+        assert_eq!(
+            state.turn_begins(worker, None, None, now()),
+            TurnStart::Begun(2)
+        );
+        assert_eq!(
+            state.stopped_from(asker, first, "Laptop"),
+            StopLanding::BeforeStart,
+            "a person's own turn"
+        );
+        assert!(!stop::stopped());
+        // Another machine's ask is not this one's to stop …
+        let theirs = "agentdm-1760000000000-9";
+        assert_eq!(
+            state.turn_begins(
+                worker,
+                Some(other.to_owned()),
+                Some(theirs.to_owned()),
+                now()
+            ),
+            TurnStart::Begun(3)
+        );
+        assert_eq!(
+            state.stopped_from(asker, theirs, "Laptop"),
+            StopLanding::BeforeStart,
+            "another machine's ask"
+        );
+        assert!(!stop::stopped());
+        // … nor is the same machine's OTHER ask: a stop names its ask.
+        let (who, call) = ask_of(asker, next);
+        assert_eq!(
+            state.turn_begins(worker, who, call, now()),
+            TurnStart::Begun(4)
+        );
+        assert_eq!(
+            state.stopped_from(asker, "agentdm-1760000000000-8", "Laptop"),
+            StopLanding::BeforeStart,
+            "the running turn is another ask of that machine"
+        );
+        assert!(!stop::stopped());
+        // The asker's own ask, running: stopped, and the reason names it.
+        assert_eq!(
+            state.stopped_from(asker, next, "Laptop"),
+            StopLanding::Braked
+        );
+        assert_eq!(
+            stop::reason(),
+            Some(StopReason::Remote("Laptop".to_owned()))
+        );
+        assert_eq!(
+            stopped_error(
+                &stop::reason().expect("stopped"),
+                tools::TurnOrigin::RoomAsk
+            ),
+            "stopped: Laptop stopped it from another computer"
+        );
+        // The same stop again is nothing — so no second row is written for it.
+        assert_eq!(
+            state.stopped_from(asker, next, "Laptop, again"),
+            StopLanding::Silent
+        );
+        assert_eq!(
+            stop::reason(),
+            Some(StopReason::Remote("Laptop".to_owned()))
+        );
+        // The turn ended: that stop stays spent, and a later one brakes
+        // nothing — there is no turn of that machine's to stop, so the brake
+        // still says what it did.
+        state.turn_ended();
+        assert_eq!(
+            state.stopped_from(asker, next, "Laptop"),
+            StopLanding::Silent
+        );
+        assert_eq!(
+            state.stopped_from(asker, "agentdm-1760000000000-4", "Laptop"),
+            StopLanding::BeforeStart
+        );
+        assert_eq!(
+            stop::reason(),
+            Some(StopReason::Remote("Laptop".to_owned())),
+            "the later stop braked nothing"
+        );
+        stop::begin_turn();
+    }
+
+    /// 0.21.0: Clear during a turn. The worker is retired first, so nothing
+    /// it still emits reaches the pane; the turn is stopped with Clear's own
+    /// reason; and no turn starts on that worker again. A new worker is
+    /// current, and its events arrive.
+    #[test]
+    fn clear_retires_the_worker_stops_the_turn_and_starts_no_turn_on_it() {
+        use stop::StopReason;
+        let _one_at_a_time = stop::BRAKE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        stop::begin_turn();
+        let state = AssistantState::new();
+        let first = state.generation();
+        // A turn of the first worker runs, and its events are shown.
+        assert_eq!(
+            state.turn_begins(first, None, None, std::time::Instant::now()),
+            TurnStart::Begun(1)
+        );
+        assert!(!state.retired(first));
+        assert!(state.event_may_reach_the_pane(Some(first)));
+        // Clear: a turn was running, so it is stopped …
+        assert!(
+            state.cleared(StopReason::Clear),
+            "a turn was running: it is stopped"
+        );
+        assert_eq!(stop::reason(), Some(StopReason::Clear));
+        // … and the worker is retired: nothing more of it is shown, and it
+        // starts no turn — not the input it had already taken.
+        assert!(state.retired(first));
+        assert!(!state.event_may_reach_the_pane(Some(first)));
+        assert_eq!(
+            state.turn_begins(first, None, None, std::time::Instant::now()),
+            TurnStart::Retired
+        );
+        assert_eq!(
+            stop::reason(),
+            Some(StopReason::Clear),
+            "and nothing cleared the brake on its way past"
+        );
+        // A stop that arrives now for that turn brakes nothing: the worker gave
+        // the running turn back when it left.
+        state.turn_ended();
+        assert_eq!(
+            state.stopped_from("abcdef0123456789", "agentdm-1760000000000-5", "Laptop"),
+            StopLanding::BeforeStart
+        );
+        // The new worker is current: its events arrive, and its turns begin
+        // with a clean brake — while the old worker's still do not.
+        let second = state.generation();
+        assert_ne!(second, first);
+        assert!(state.event_may_reach_the_pane(Some(second)));
+        assert_eq!(
+            state.turn_begins(second, None, None, std::time::Instant::now()),
+            TurnStart::Begun(2)
+        );
+        assert!(!stop::stopped());
+        assert!(!state.event_may_reach_the_pane(Some(first)));
+        state.turn_ended();
+        stop::begin_turn();
+    }
+
+    /// 0.21.0: Clear with no turn running stops nothing and shows no
+    /// stopped light — it forgets the conversation and respawns, as before.
+    #[test]
+    fn clear_with_no_turn_running_stops_nothing() {
+        use stop::StopReason;
+        let _one_at_a_time = stop::BRAKE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        stop::begin_turn();
+        let state = AssistantState::new();
+        assert!(!state.cleared(StopReason::Clear));
+        assert!(!stop::stopped());
+        assert!(
+            state.retired(state.generation() - 1),
+            "the worker is respawned all the same"
+        );
+        stop::begin_turn();
+    }
+
+    /// The file as the app compiles it — everything above its tests, whose
+    /// own words would answer for the code.
+    fn code_above_the_tests() -> &'static str {
+        include_str!("mod.rs")
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("the tests are at the end of the file")
+    }
+
+    /// A block of [`code_above_the_tests`]: what follows `opening`, up to the
+    /// closing brace at `indent` spaces — nothing inside is indented less.
+    fn block_after<'a>(code: &'a str, opening: &str, indent: usize) -> &'a str {
+        let after = code
+            .split_once(opening)
+            .map(|(_, after)| after)
+            .unwrap_or_else(|| panic!("\"{opening}\" is gone"));
+        let closing = format!("\n{}}}\n", " ".repeat(indent));
+        after
+            .split_once(closing.as_str())
+            .map(|(body, _)| body)
+            .unwrap_or_else(|| panic!("the block that opens with \"{opening}\" never closes"))
+    }
+
+    /// 0.21.0: a worker that Clear retired answers every input queued on its
+    /// old channel, not the first alone — a second machine's ask would
+    /// otherwise wait out its window with no word — and leaves when `spawn`
+    /// closed that channel. The loop runs only with the app, so its refusal
+    /// sites are read: each says what is owed, and none ends the loop while
+    /// inputs may remain behind it.
+    #[test]
+    fn every_input_queued_behind_a_clear_is_answered_not_only_the_first() {
+        let worker = code_above_the_tests()
+            .split_once("fn run_worker(")
+            .map(|(_, after)| after)
+            .expect("the worker loop is where it always was");
+        let sites = [
+            (
+                "if services.assistant.retired(generation) {",
+                8,
+                "NOT_RUN_CLEARED",
+            ),
+            ("TurnStart::Retired => {", 12, "NOT_RUN_CLEARED"),
+            ("TurnStart::Stopped => {", 12, "NOT_RUN_STOPPED"),
+        ];
+        for (opening, indent, owed) in sites {
+            let body = block_after(worker, opening, indent);
+            assert!(
+                body.contains("not_run("),
+                "{opening}: whatever is owed is said"
+            );
+            assert!(body.contains(owed), "{opening}: in its own words");
+            assert!(
+                body.contains("continue;"),
+                "{opening}: the inputs behind this one would be dropped with no word"
+            );
+            assert!(!body.contains("break;"), "{opening}: the loop ends early");
+        }
+        // An ask another machine stopped before its turn is refused here, and
+        // answered through the failure path.
+        let refused = block_after(worker, "TurnStart::RefusedBeforeStart => {", 12);
+        assert!(refused.contains("STOPPED_BEFORE_START"));
+        assert!(refused.contains("send_failure_reply("));
+        assert!(refused.contains("stopped from there before it started"));
+    }
+
+    /// 0.21.0 (a review finding): a reset ends the pane's pending yes/no
+    /// card and says its turn is over, whoever's worker it was — both past
+    /// the generation filter that dropped them from a retired worker — and
+    /// the stops of the turn go out at once; while a turn runs, a watcher
+    /// sends them the moment a stop is taken here, not when the turn ends.
+    /// Read as text: the loop runs only with the app.
+    #[test]
+    fn a_reset_closes_the_panes_card_and_the_turn_s_stops_go_out_at_once() {
+        let code = code_above_the_tests();
+        let reset = block_after(code, "pub fn clear_and_respawn(&self, app: AppHandle) {", 4);
+        assert!(
+            reset.contains("reset_reason("),
+            "the reason is the account's or Clear's"
+        );
+        assert!(reset.contains("self.end_the_panes_wait(&app);"));
+        assert!(
+            reset.find("end_the_panes_wait").expect("it is called")
+                < reset.find("self.spawn(app)").expect("it respawns"),
+            "the pane is answered before the worker is replaced"
+        );
+        assert!(reset.contains("send_stops_for_the_turn(&app, None)"));
+        let pane = block_after(code, "fn end_the_panes_wait(&self, app: &AppHandle) {", 4);
+        assert!(pane.contains("post(app, AssistantEvent::ConfirmDone { id })"));
+        assert!(pane.contains("post(app, AssistantEvent::Busy { on: false })"));
+        assert!(
+            !pane.contains("emit("),
+            "through the filter both would be dropped from a retired worker"
+        );
+        // The watcher is started as the turn begins — before any request of
+        // it — and the worker sends what is left as the turn ends.
+        let worker = code.split_once("fn run_worker(").expect("the worker").1;
+        let turn = worker
+            .split_once("stop::working_light(true);")
+            .expect("the light goes on")
+            .1;
+        let watch = turn
+            .find("watch_for_stop(app.clone(), turn);")
+            .expect("the watcher starts with the turn");
+        let first_request = turn
+            .find("run_turn(&app, &mut log, &mut shots, origin)")
+            .expect("the turn runs");
+        assert!(
+            watch < first_request,
+            "the watcher must be watching before the first request"
+        );
+        let after = turn
+            .split_once("let left = services.assistant.turn_ended();")
+            .expect("it ends")
+            .1;
+        assert!(after.contains("send_stops(&app, left);"));
     }
 
     #[test]

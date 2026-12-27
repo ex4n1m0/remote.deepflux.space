@@ -83,14 +83,6 @@ pub struct AppSettings {
     pub chat_peer_id: Option<String>,
     #[serde(default)]
     pub chat_peer_proof: Option<String>,
-    /// ADR-020 "Agent Listens": the other machines of the account (by
-    /// installation id) whose agent prompts given to THIS machine's
-    /// assistant may reach. Only the machines that are ON have an entry —
-    /// off is the absence, so a machine nobody turned on is never asked. A
-    /// preference, not a secret; it has its own command and is never part of
-    /// the settings IPC DTO (`SettingsPatch`/`SettingsDto`).
-    #[serde(default)]
-    pub agent_listens: std::collections::BTreeMap<String, bool>,
 }
 
 fn default_true() -> bool {
@@ -125,7 +117,6 @@ impl Default for AppSettings {
             file_service: true,
             chat_peer_id: None,
             chat_peer_proof: None,
-            agent_listens: Default::default(),
         }
     }
 }
@@ -446,6 +437,51 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// 0.21.0 (the owner, 2026-12-26, revising their 2026-12-19 list): the
+    /// per-machine switch of ADR-020 is gone, and every computer of the
+    /// account takes the other computers' agents (the owner's ruling of
+    /// 2026-12-22). A settings file written by a build that had the switch
+    /// still carries its map — with a machine turned OFF in it. The file
+    /// loads as ever, the key is skipped, and nothing in it narrows any
+    /// machine now: the room's own switch is what it is in the file, and on
+    /// by default.
+    #[test]
+    fn a_settings_file_that_still_carries_the_old_per_machine_switch_loads() {
+        let dir = temp_dir("old-per-machine-switch");
+        std::fs::write(
+            dir.join(SETTINGS_FILE),
+            serde_json::json!({
+                "device_id": "0123456789abcdef",
+                "device_name": "old install",
+                "agent_listens": { "install-1": true, "install-2": false },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = LocalStore::load(&dir).unwrap();
+        assert_eq!(
+            *store.settings(),
+            AppSettings {
+                device_id: "0123456789abcdef".to_owned(),
+                device_name: "old install".to_owned(),
+                ..AppSettings::default()
+            },
+            "the retired map is skipped; every other setting is the file's or its default"
+        );
+        assert!(
+            store.settings().room_agent_instructions,
+            "a machine of the account is accepted by default"
+        );
+        assert_eq!(
+            serde_json::to_value(store.settings())
+                .unwrap()
+                .get("agent_listens"),
+            None,
+            "and the retired map is not written back"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A settings file that is there but cannot be read back fails the
     /// risky switch safe (found in review): a computer whose "File access
     /// from other computers" was off must not come back on because the
@@ -503,13 +539,14 @@ mod tests {
         std::fs::remove_dir_all(&blank).ok();
     }
 
-    /// ADR-019 step 4: a settings file that predates the room's switch
-    /// takes asks (the owner's ruling of 2026-12-12: a machine takes them
-    /// unless its switch is off) — while the OLD opt-in, the sealed inbox,
-    /// stays off for a file that predates it. A switch that was turned off
-    /// stays off.
+    /// ADR-019 step 4: a settings file that predates the room's switch takes
+    /// asks — while the OLD opt-in, the sealed inbox, stays off for a file
+    /// that predates it. 0.21.0: the room's switch is read by no gate any
+    /// more (every computer of an account takes the others' asks), but it
+    /// lives on in the settings for the files that carry it — and one that
+    /// carries it as false still loads.
     #[test]
-    fn a_settings_file_that_predates_the_room_switch_takes_asks() {
+    fn an_old_settings_file_with_the_room_switch_off_still_loads() {
         let dir = temp_dir("room-switch");
         let write = |extra: serde_json::Value| {
             let mut doc = serde_json::json!({
@@ -534,13 +571,17 @@ mod tests {
         let store = LocalStore::load(&dir).unwrap();
         assert!(store.settings().room_agent_instructions);
         assert!(store.settings().allow_remote_agent_instructions);
-        // Turned off: it stays off, and does not touch the old one.
+        // Turned off before 0.21.0: the file still loads, and the value is
+        // kept as it was written — it only gates nothing now.
         write(serde_json::json!({
             "allow_remote_agent_instructions": true,
             "room_agent_instructions": false,
         }));
         let store = LocalStore::load(&dir).unwrap();
-        assert!(!store.settings().room_agent_instructions, "off stays off");
+        assert!(
+            !store.settings().room_agent_instructions,
+            "kept as written: no gate reads it"
+        );
         assert!(store.settings().allow_remote_agent_instructions);
         std::fs::remove_dir_all(&dir).ok();
     }

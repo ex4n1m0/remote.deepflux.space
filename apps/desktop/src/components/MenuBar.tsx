@@ -7,7 +7,9 @@
  *  and the light one, the current one checked. The same day: "Open website"
  *  went (window.open opens nothing inside the app's WebView — the owner
  *  met it dead), and with the one-item Advanced category folded into
- *  Settings the Config menu carries Settings… and the two looks alone. */
+ *  Settings the Config menu carries Settings… and the two looks. 0.21.0
+ *  (the owner): Sign out ‹user name› joined them, last under a line —
+ *  it was three levels deep (Config → Settings… → Account → Sign out). */
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import type { Theme } from "../theme";
@@ -43,6 +45,15 @@ export interface MenuBarProps {
   /** The theme showing, and the way to change it (Config menu). */
   theme: Theme;
   onSetTheme: (theme: Theme) => void;
+  /** 0.21.0 (the owner: "add the ability to log off and login with
+   *  different user name and passwords"): who is signed in, and the
+   *  sign-out verb — the Config menu's "Sign out ‹user name›", with no
+   *  confirmation. It is the same sign-out the Settings dialog's button
+   *  makes. Both optional: the item renders only where both are wired
+   *  (App) — signed out, there is nobody to name. An empty name (a session
+   *  from before the account) draws the verb alone. */
+  userName?: string | null;
+  onSignOut?: () => void;
 }
 
 export function MenuBar({
@@ -53,9 +64,19 @@ export function MenuBar({
   onQuit,
   theme,
   onSetTheme,
+  userName,
+  onSignOut,
 }: MenuBarProps) {
   const [open, setOpen] = useState<MenuId | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
+  // 0.21.0: under a line of its own, last in the menu.
+  const signOut: MenuEntry[] =
+    onSignOut && userName != null
+      ? [
+          { id: "sign-out-sep", separator: true },
+          { id: "sign-out", label: userName ? `Sign out ${userName}` : "Sign out", onPick: onSignOut },
+        ]
+      : [];
 
   useEffect(() => {
     if (!open) return;
@@ -141,6 +162,7 @@ export function MenuBar({
           checked: theme === "light",
           onPick: () => onSetTheme("light"),
         },
+        ...signOut,
       ])}
       {menu("help", "Help", [
         // ADR-020: the remote-control engine is gone — with it Diagnostics.

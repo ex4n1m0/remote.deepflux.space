@@ -13,7 +13,17 @@
  * ADR-019 step 4: the box also shows what the OTHER side's agent asked
  * THIS machine's agent, and its answer — said to be the agents', never as
  * a person's message. While this machine waits for their agent's answer to
- * its own ask, the box says so. */
+ * its own ask, the box says so.
+ *
+ * 0.21.0 (the owner, 2026-12-26: every chat window has a Clear and a
+ * Stop): the head carries both. Clear empties THIS box's view, as the
+ * group chat's does — the stored history is untouched, a line that arrives
+ * afterwards shows, and the person's pane beside it keeps its own lines
+ * (the memory is the thread's, kept by machine: useChat). Stop ends the
+ * task this window handed that machine (the ask the box is waiting on):
+ * taken, it says it is stopping until the thread moves — or STOP_REACH_MS
+ * passes, and then one line says that machine did not answer; refused, it
+ * says the backend's sentence and never says it is stopping. */
 import { useEffect, useRef, useState } from "react";
 import type { ChatBinding } from "../hooks/useChat";
 import type { ChatLine } from "../ipc";
@@ -76,7 +86,25 @@ export function AgentChat({
   const [error, setError] = useState<string | null>(null);
   const logRef = useRef<HTMLDivElement | null>(null);
 
-  const lines = chat.lines.filter((line) => AGENT_SENDERS.has(line.sender));
+  const lines = chat.lines.filter(
+    (line) => AGENT_SENDERS.has(line.sender) && !chat.cleared.has(line.id),
+  );
+  const waiting = waitingForAnswer(chat.lines);
+  // 0.21.0: the stop is the thread's (useChat keeps it), so it ends with
+  // the wait — their answer, or the line that closes the ask.
+  const stopping = chat.stopState === "stopping" && waiting;
+  const stopLost = chat.stopLost && waiting;
+  const stop = async () => {
+    setError(null);
+    try {
+      await chat.stop();
+    } catch (err) {
+      // Refused (that machine runs nothing of ours, is on a Deeparzak from
+      // before stops…): its sentence is said here, as a line that did not
+      // go is — and nothing says it is stopping.
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   useEffect(() => {
     logRef.current?.scrollTo?.({ top: logRef.current.scrollHeight });
@@ -107,6 +135,26 @@ export function AgentChat({
               Arzak, as the right pane of its view. */}
           {name ? `Arzak on ${name}` : "Arzak"}
         </span>
+        <div className="row">
+          <button
+            type="button"
+            className="ghost small"
+            onClick={() => chat.clearView(lines)}
+            disabled={lines.length === 0}
+            title="Clear the messages shown in this pane — new ones still arrive"
+          >
+            Clear
+          </button>
+          <button
+            type="button"
+            className="ghost small"
+            onClick={() => void stop()}
+            disabled={!waiting || chat.stopState !== "idle"}
+            title="Stop the task given to their agent"
+          >
+            {stopping ? "stopping…" : "Stop"}
+          </button>
+        </div>
       </header>
       <div className="conversation-log" ref={logRef}>
         {lines.length === 0 ? (
@@ -150,9 +198,19 @@ export function AgentChat({
           Send
         </button>
       </div>
-      {waitingForAnswer(lines) ? (
+      {/* The wait is the thread's, not the view's: a Clear hides the ask,
+          and the box still says it waits. */}
+      {waiting ? (
         <p className="hint" aria-live="polite">
           {WAITING_ANSWER}
+        </p>
+      ) : null}
+      {/* A stop the backend took that that machine never answered: the word
+          "stopping…" went by itself (useChat), and one line says so — until
+          the thread moves. */}
+      {stopLost ? (
+        <p className="hint" role="status">
+          {`${name ?? "That machine"} did not answer the stop.`}
         </p>
       ) : null}
       {error ? (

@@ -58,9 +58,12 @@ vi.mock("../ipc", () => ({
     agentStatus: vi.fn(async () => {
       throw new Error("no bridge");
     }),
-    // ADR-020 "Agent Listens": no machine listens unless a test says so.
-    agentListenList: vi.fn(async () => []),
-    agentListenSet: vi.fn(async () => []),
+    // 0.21.0: the verbs this release added — Stop here, Stop on another
+    // computer, Remove a computer, and the reset a sign-out is followed by.
+    agentStop: vi.fn(async () => {}),
+    agentRemoteStop: vi.fn(async () => {}),
+    agentReset: vi.fn(async () => {}),
+    accountRemoveMachine: vi.fn(async () => {}),
     accountDirectoryMachines: vi.fn(async () => {
       throw new Error("no bridge");
     }),

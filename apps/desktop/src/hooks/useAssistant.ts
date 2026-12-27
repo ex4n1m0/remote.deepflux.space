@@ -8,7 +8,9 @@
  * its words while working (assistant messages), and each tool call as ONE
  * row that fills in place: `tool_start` opens it with the model's real
  * input, the matching `tool_call` (same call number) closes it with the
- * real output.
+ * real output. 0.21.0 (the owner, 2026-12-26: every chat window has a
+ * Stop): `stop` ends the turn that is running, and `stopping` says it was
+ * asked and the turn has not ended yet.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ASSISTANT_EVENT } from "../ipc";
@@ -56,10 +58,20 @@ export interface AssistantBinding {
   messages: AssistantMessage[];
   status: AssistantStatus | null;
   busy: boolean;
+  /** 0.21.0 (the owner, 2026-12-26: every chat window has a Stop): a Stop
+   * was asked and the turn is still running — the panes' button says
+   * "stopping…" until `busy` ends. */
+  stopping: boolean;
   confirm: AssistantConfirm | null;
   /** Answer the pending question card (Yes / No). */
   answerConfirm: (allow: boolean) => Promise<void>;
   send: (text: string) => Promise<void>;
+  /** Stop the turn that is running. A refusal is an error card in the log,
+   * as a failed send is — and nothing then says it is stopping. */
+  stop: () => Promise<void>;
+  /** Clear the conversation — and with it the question card and the
+   * running turn (0.21.0: a reset stops the turn on the Rust side, and the
+   * window says so at once rather than waiting for the worker's event). */
   reset: () => Promise<void>;
 }
 
@@ -70,6 +82,9 @@ export function useAssistant(): AssistantBinding {
   const [messages, setMessages] = useState<AssistantMessage[]>([]);
   const [status, setStatus] = useState<AssistantStatus | null>(null);
   const [confirm, setConfirm] = useState<AssistantConfirm | null>(null);
+  // 0.21.0: a Stop was asked for the turn that is running (read below, with
+  // `busy`).
+  const [stopAsked, setStopAsked] = useState(false);
   const idRef = useRef(1);
 
   const push = useCallback((m: WithoutId<AssistantMessage>) => {
@@ -233,6 +248,26 @@ export function useAssistant(): AssistantBinding {
       return;
     }
     setMessages([]);
+    // The question card goes with the conversation — its Yes/No would
+    // answer a turn that is over — and the turn IS over: Rust stops it
+    // first. Both are said here and now, not left to the worker's own word
+    // (ConfirmDone, Busy off), which a worker that went away never sends.
+    // After a sign-out that leaves the next user neither the last one's
+    // question nor its detail.
+    setConfirm(null);
+    setStatus((current) => (current ? { ...current, busy: false } : current));
+  }, [push]);
+
+  const stop = useCallback(async () => {
+    setStopAsked(true);
+    try {
+      await api.agentStop();
+    } catch (e) {
+      // The stop did not go: nothing is being stopped, so the pane must not
+      // keep saying it is.
+      setStopAsked(false);
+      push({ kind: "error", message: e instanceof Error ? e.message : String(e) });
+    }
   }, [push]);
 
   const answerConfirm = useCallback(
@@ -249,13 +284,20 @@ export function useAssistant(): AssistantBinding {
     [confirm, push],
   );
 
+  const busy = status?.busy ?? false;
+  // 0.21.0: a Stop belongs to ONE turn. The agent not busy means that turn
+  // ended — the ask is over, and the next turn is not "stopping".
+  if (stopAsked && !busy) setStopAsked(false);
+
   return {
     messages,
     status,
-    busy: status?.busy ?? false,
+    busy,
+    stopping: stopAsked && busy,
     confirm,
     answerConfirm,
     send,
+    stop,
     reset,
   };
 }

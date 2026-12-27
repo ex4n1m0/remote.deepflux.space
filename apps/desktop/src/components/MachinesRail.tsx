@@ -1,24 +1,24 @@
 /** Machines rail (ADR-005, simplified by ADR-009, re-sourced by ADR-013
  * P2): the IM-style left column and THE machine list — the account's
- * machines (the website account's), one box each, with the person's
- * per-machine "Agent Listens" switch. ADR-020: the remote-control engine
- * is gone, and with it the pairing list, the connection-code box and the
- * Control verbs — every box is a machine of the account, and its agent is
- * the way to it.
+ * machines (the website account's), one box each. ADR-020: the remote-
+ * control engine is gone, and with it the pairing list, the connection-code
+ * box and the Control verbs — every box is a machine of the account, and
+ * its agent is the way to it.
  *
  * The owner's design (2026-12-19): every machine of the account, top to
- * bottom, and nothing else. A machine is a box holding its name and one
- * small switch that reads "on" (green) or "off" (red). No search, no
- * header, no caption; the only other thing in the rail is the account's
- * chat — one tile above the list. This machine itself is the first box
- * (the owner's review the same day: an account with no other machine made
- * the rail an empty box), with a switch of its own: off leaves this
- * machine out of what the person asks from here — their agent then only
- * reaches the other machines. Every switch in this list is this window's
- * alone: it says what THIS machine's agent does, and binds no other
- * machine of the account, which decides for itself. A machine last seen
- * outside the heartbeat window has a dimmed name: the one sign of it
- * here. */
+ * bottom, and nothing else. A machine is a box holding its name. No search,
+ * no header, no caption; the only other thing in the rail is the account's
+ * chat — one tile above the list. This machine itself is the first box (the
+ * owner's review the same day: with no other machine in the account the
+ * rail was an empty box). Its box is a name and never a press: it has no
+ * page — the person is at it, and its agent is the pane on the right.
+ *
+ * 0.21.0 (the owner, 2026-12-26): the "on"/"off" switch each box carried is
+ * gone — "make it be an online / offline indicator": a small dot by the
+ * name, green while the account's list saw the computer inside the
+ * heartbeat window, grey outside it. And "sort machines by online / offline
+ * status": this computer first, then the online computers by name, then the
+ * offline ones by name. The sign says only what the account's list says. */
 import { Icon } from "./Icon";
 import { ACCOUNT_ONLINE_WINDOW_MS } from "../types";
 import type { AccountMachine } from "../types";
@@ -40,12 +40,35 @@ export interface MachineRow {
    * its assistant goes by. */
   key: string;
   name: string;
-  /** Online while the account's list saw it within the heartbeat window. */
+  /** 0.21.0: when the account's list last saw the machine (Unix
+   * milliseconds) — what `online` is read off. Null until it ever did. */
+  lastSeenAtMs: number | null;
+  /** Online while the account's list saw it within the heartbeat window —
+   * read in ONE place, `seenLately`. This computer's own row is online by
+   * being here (App sets it), whatever its list says. */
   online: boolean;
   active: boolean;
-  /** The account installation this machine is: the "Agent Listens" switch
-   * is by it (ADR-020). */
+  /** The account installation this machine is. */
   installation: string;
+}
+
+/** Online while the account's list saw the machine within the heartbeat
+ * window — the one place the sign is read (0.21.0: the indicator and the
+ * order of the rail both say it). */
+export function seenLately(lastSeenAtMs: number | null, nowMs: number = Date.now()): boolean {
+  return lastSeenAtMs !== null && nowMs - lastSeenAtMs < ACCOUNT_ONLINE_WINDOW_MS;
+}
+
+/** The rail's order (the owner, 2026-12-26): the online computers first,
+ *  then the offline ones — each by name, as the Commander sorts its files
+ *  (the case of a name does not count). A stable sort: names that tie keep
+ *  the account's own order. This computer is not among these rows — the
+ *  rail draws its box first, on its own. */
+function byOnlineThenName(a: MachineRow, b: MachineRow): number {
+  return (
+    Number(b.online) - Number(a.online) ||
+    a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true })
+  );
 }
 
 /** The account's machines as rail rows — the one machine list. Self is not
@@ -55,7 +78,9 @@ export interface MachineRow {
  * installation id — only while that is usable as one (the backend's own
  * rule): otherwise nothing here can address it, not even its assistant.
  * Presence: the list's last-seen (refreshed every 30 s) — online inside the
- * window the website dashboard's Seen column uses, offline outside it. */
+ * window the website dashboard's Seen column uses, offline outside it.
+ * 0.21.0: the rows come out in the rail's order (`byOnlineThenName`) — one
+ * list, so the Commander tabs take the same. */
 export function machinesFromAccount(
   account: AccountMachine[],
   selectedKey: string | null,
@@ -70,12 +95,13 @@ export function machinesFromAccount(
     rows.push({
       key,
       name: m.label || `${m.installation_id.slice(0, 8)}…`,
-      online: m.last_seen_at_ms !== null && nowMs - m.last_seen_at_ms < ACCOUNT_ONLINE_WINDOW_MS,
+      lastSeenAtMs: m.last_seen_at_ms,
+      online: seenLately(m.last_seen_at_ms, nowMs),
       active: selectedKey === key,
       installation: m.installation_id,
     });
   }
-  return rows;
+  return rows.sort(byOnlineThenName);
 }
 
 export function MachinesRail({
@@ -84,14 +110,12 @@ export function MachinesRail({
   humanRoomActive,
   onOpenHumanRoom,
   onPick,
-  listening,
-  onToggleListen,
 }: {
   machines: MachineRow[];
   /** This machine itself — the first box of the list, so the rail is never
    * empty for a signed-in account. Its `key` and `installation` are this
-   * machine's installation id, the one its switch goes by. Null until the
-   * directory (or the local device name) has its name. */
+   * machine's installation id. Null until the directory (or the local
+   * device name) has its name. */
   thisMachine?: MachineRow | null;
   /** ADR-013 D4/P3 human chat: the center pane is currently showing the
    * account's chat. Optional — the chat's entry renders only where the
@@ -100,13 +124,6 @@ export function MachinesRail({
   humanRoomActive?: boolean;
   onOpenHumanRoom?: () => void;
   onPick: (key: string) => void;
-  /** ADR-020 "Agent Listens": the account installations whose agent this
-   * machine's agent may hand tasks to (by installation id) — and this
-   * machine itself while the person has not turned it off — and the verb
-   * that turns one on (`on`) or off. Optional: the switch renders only
-   * where it is wired, so other callers of the rail are unchanged. */
-  listening?: ReadonlySet<string>;
-  onToggleListen?: (key: string, on: boolean) => void;
 }) {
   return (
     <nav className="rail" aria-label="Machines">
@@ -126,23 +143,9 @@ export function MachinesRail({
       ) : null}
 
       <ul className="rail-list">
-        {thisMachine ? (
-          <MachineBox
-            row={thisMachine}
-            thisMachine
-            onPick={onPick}
-            listening={listening}
-            onToggleListen={onToggleListen}
-          />
-        ) : null}
+        {thisMachine ? <MachineBox row={thisMachine} thisMachine onPick={onPick} /> : null}
         {machines.map((m) => (
-          <MachineBox
-            key={m.key}
-            row={m}
-            onPick={onPick}
-            listening={listening}
-            onToggleListen={onToggleListen}
-          />
+          <MachineBox key={m.key} row={m} onPick={onPick} />
         ))}
       </ul>
     </nav>
@@ -153,24 +156,19 @@ function MachineBox({
   row,
   thisMachine,
   onPick,
-  listening,
-  onToggleListen,
 }: {
   row: MachineRow;
   /** This machine's own box: its name is a label (it has no page — its
-   * agent is the panel on the right), and its switch is the person's own. */
+   * agent is the panel on the right). */
   thisMachine?: boolean;
   onPick: (key: string) => void;
-  listening?: ReadonlySet<string>;
-  onToggleListen?: (key: string, on: boolean) => void;
 }) {
-  // ADR-020 "Agent Listens": the person's switch for a machine of the
-  // account — on: this machine's agent may hand it tasks. Off, and so
-  // never asked, until they turn it on here. For THIS machine: on from the
-  // first run; off, the person's own agent leaves it out of what they ask.
-  const listens = listening?.has(row.installation) ?? false;
   return (
     <li className={`rail-box${row.active ? " active" : ""}`}>
+      {/* 0.21.0: the online/offline indicator, in the switch's place. It
+          says nothing to assistive technology: the machine's page says the
+          state in words, and the name stays the box's one name. */}
+      <span className={`dot ${row.online ? "on" : "off"}`} aria-hidden="true" />
       {thisMachine ? (
         <span className="rail-name" title="This machine — you are here">
           {row.name}
@@ -185,33 +183,6 @@ function MachineBox({
           {row.name}
         </button>
       )}
-      {onToggleListen ? (
-        // A toggle in the plain sense: the word is its state, pressed =
-        // on. The name carries the machine, so the switch is told apart
-        // from its neighbours' by assistive technology.
-        <button
-          type="button"
-          className={`rail-switch ${listens ? "on" : "off"}`}
-          aria-pressed={listens}
-          aria-label={
-            thisMachine
-              ? `${row.name}: this machine's agent ${listens ? "on" : "off"}`
-              : `${row.name}: agent listens ${listens ? "on" : "off"}`
-          }
-          onClick={() => onToggleListen(row.key, !listens)}
-          title={
-            thisMachine
-              ? listens
-                ? "On: your agent acts on this machine too when you ask for every machine — click to leave this machine out"
-                : "Off: your agent leaves this machine out of what you ask from here — click to include it again"
-              : listens
-                ? "On: your agent may hand tasks to this machine — click to turn off"
-                : "Off: your agent hands this machine nothing — click to let it"
-          }
-        >
-          {listens ? "on" : "off"}
-        </button>
-      ) : null}
     </li>
   );
 }

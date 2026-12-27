@@ -150,7 +150,8 @@ beforeEach(() => {
     get_identity: () => identity,
     get_settings: () => settings,
     agent_status: () => ({ configured: true, busy: false }),
-    agent_listen_list: () => [],
+    // 0.21.0: a sign-out is followed by the Arzak conversation's reset.
+    agent_reset: () => undefined,
     rooms_state: () => roomJoined,
     account_directory_machines: () => [self, laptop],
     chat_history: () => [],
@@ -184,6 +185,37 @@ describe("the tab strip (ADR-025)", () => {
     expect(tabs[0].getAttribute("aria-selected")).toBe("true");
     expect(tabs[1].getAttribute("aria-selected")).toBe("false");
     expect(tabs[2].getAttribute("aria-selected")).toBe("false");
+  });
+
+  it("the machine tabs take the rail's order — this computer, then the online by name, then the offline by name (0.21.0, the owner)", async () => {
+    // Listed in neither order: DESKTOP offline, the other two online.
+    const phone: AccountMachine = {
+      ...laptop,
+      installation_id: "Ph0nePh0nePh0nePh0nePh0nePh0nePh0nePh0nePh0n",
+      label: "PHONE",
+      signaling_device_id: "21175e319b21a48d",
+    };
+    const desktop: AccountMachine = {
+      ...laptop,
+      installation_id: "ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW21",
+      label: "DESKTOP",
+      signaling_device_id: "21275e319b21a48c",
+      last_seen_at_ms: 1,
+    };
+    answers.account_directory_machines = () => [self, desktop, phone, laptop];
+    await openApp();
+    await screen.findByRole("tab", { name: "Commander · DESKTOP" });
+    // One list for both: the rail reads it top to bottom…
+    expect([...document.querySelectorAll(".rail-list .rail-name")].map((el) => el.textContent)).toEqual([
+      "ZRTZ3080",
+      "LAPTOP",
+      "PHONE",
+      "DESKTOP",
+    ]);
+    // …and the strip takes the machines in that order.
+    expect(
+      within(screen.getByRole("tablist", { name: "Views" })).getAllByRole("tab").map((tab) => tab.textContent),
+    ).toEqual(["Arzak", "Commander · This PC", "Commander · LAPTOP", "Commander · PHONE", "Commander · DESKTOP"]);
   });
 
   it("a Commander tab takes the whole area; the Arzak page stays mounted but hidden, and comes back whole", async () => {

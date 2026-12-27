@@ -135,8 +135,6 @@ pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> CmdResult<SettingsD
         // ADR-019 step 3: not the window's to set — carried over.
         chat_peer_id: store.settings().chat_peer_id.clone(),
         chat_peer_proof: store.settings().chat_peer_proof.clone(),
-        // ADR-020 "Agent Listens": its own command's to set — carried over.
-        agent_listens: store.settings().agent_listens.clone(),
         device_id: store.settings().device_id.clone(),
         device_name: patch.device_name,
         launch_at_login: patch.launch_at_login,
@@ -233,96 +231,6 @@ pub fn account_directory_machines(
     Ok(app.state::<AppServices>().account_directory.machines())
 }
 
-// -- Agent Listens (ADR-020) ------------------------------------------------
-
-/// The machines (by installation id) whose switch is on here, sorted: the
-/// other machines the person turned on, and this machine itself from the
-/// first run until they turn it off (the owner's request of 2026-12-19).
-fn listening_now(app: &AppHandle) -> Vec<String> {
-    let services = app.state::<AppServices>();
-    let own = match services.swarm.current() {
-        crate::swarm::SwarmState::Joined {
-            installation_id, ..
-        } => Some(installation_id),
-        _ => None,
-    };
-    let store = services
-        .store
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut saved: Vec<String> = store
-        .settings()
-        .agent_listens
-        .iter()
-        .filter(|(_, on)| **on)
-        .map(|(installation, _)| installation.clone())
-        .collect();
-    if let Some(installation) = own
-        && crate::agent::tools::this_machine_on(&store.settings().agent_listens, &installation)
-    {
-        saved.push(installation);
-    }
-    saved.sort();
-    saved.dedup();
-    saved
-}
-
-/// ADR-020 "Agent Listens": the machines of this account (by installation
-/// id) this machine's agent may hand tasks to — and this machine itself
-/// while the person has not turned it off.
-#[tauri::command]
-pub fn agent_listen_list(app: AppHandle) -> CmdResult<Vec<String>> {
-    Ok(listening_now(&app))
-}
-
-/// ADR-020 "Agent Listens": turn the person's per-machine switch on or off.
-/// `key` is the machine's own key as the machine list shows it (the same the
-/// tools take as `code`), or — for THIS machine's own switch — its
-/// installation id. On: the machine is remembered as listening. Off: its
-/// entry is removed — off is the absence, so a machine nobody turned on is
-/// never asked (this machine's off is kept as an entry: for it, absence
-/// means on). An unknown key is refused and changes nothing. The switch is
-/// this machine's alone: it says what THIS machine's agent does, and binds
-/// no other machine. Returns the list as it is now, so the window needs no
-/// event to show it.
-#[tauri::command]
-pub fn agent_listen_set(app: AppHandle, key: String, on: bool) -> CmdResult<Vec<String>> {
-    let services = app.state::<AppServices>();
-    let key = key.trim();
-    // This machine's own switch is by its installation id — `machine_by_key`
-    // answers another machine of this account only.
-    let this = match services.swarm.current() {
-        crate::swarm::SwarmState::Joined {
-            installation_id, ..
-        } if !installation_id.is_empty() && installation_id.eq_ignore_ascii_case(key) => {
-            Some(installation_id)
-        }
-        _ => None,
-    };
-    let this_machine = this.is_some();
-    let installation = match this {
-        Some(installation) => installation,
-        None => {
-            services
-                .account_directory
-                .machine_by_key(key)
-                .ok_or_else(|| "that is not a machine of this account".to_owned())?
-                .installation_id
-        }
-    };
-    let mut store = services
-        .store
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut next = store.settings().clone();
-    if !crate::agent::tools::set_switch(&mut next.agent_listens, &installation, on, this_machine) {
-        return Err("too many machines listen already — turn one off first".to_owned());
-    }
-    store.update_settings(next).map_err(|e| e.to_string())?;
-    drop(store);
-    Ok(listening_now(&app))
-}
-
 // -- machine chat (ADR-005, RD-022; ADR-019 steps 3–4) --------------------
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -400,6 +308,24 @@ pub fn chat_history(app: AppHandle, code: String) -> CmdResult<Vec<crate::chat::
         &app,
         &crate::agent_dm::canonical_key(&app, &code),
     ))
+}
+
+/// 0.21.0 (the owner, 2026-12-26): the person at THIS computer stops, from
+/// here, the tasks this machine gave the computer `peer` — its key as the
+/// machine list shows it (the same the tools take as `code`). Each goes as a
+/// direct message of its own role naming the ask it is for (`agent_dm`):
+/// that machine ends the turn of that ask, and nothing else — it never wakes
+/// an assistant, and a person's own turn there is never stopped this way.
+/// With no task of this machine outstanding there, or on a build from before
+/// the stop could name its ask, nothing is sent and the error says why.
+/// Returns at once; what kept a stop from going out is the error.
+#[tauri::command]
+pub fn agent_remote_stop(app: AppHandle, peer: String) -> CmdResult<()> {
+    let key = crate::agent_dm::canonical_key(&app, &peer);
+    if key.is_empty() {
+        return Err("no machine is named".to_owned());
+    }
+    crate::agent_dm::stop_tasks_of(&app, &key)
 }
 
 // ---------------------------------------------------------------------------

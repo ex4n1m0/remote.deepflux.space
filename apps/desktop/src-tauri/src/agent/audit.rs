@@ -42,7 +42,8 @@ pub struct AuditEntry {
     /// Who initiated: "local-assistant", "peer-agent:<device-id>", or
     /// "mcp-bridge" (an external agent that handed in a prompt, ADR-016).
     pub actor: String,
-    /// Which rail recorded: "tool" | "remote-wake" | "prompt".
+    /// Which rail recorded: "tool" | "remote-wake" | "prompt" |
+    /// "remote-stop" (0.21.0: a stop that came from another computer).
     pub origin: String,
     /// What ran — the bounded TOOL NAME (never arguments), or a fixed
     /// label (never instruction content): the wake label, or

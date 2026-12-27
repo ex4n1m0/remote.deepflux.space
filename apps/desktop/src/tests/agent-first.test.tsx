@@ -1,7 +1,8 @@
 /** Window tests of the machine list and the assistant panel (jsdom +
  * testing-library): the rail — the account's machines, one row each
  * (ADR-020: the pairing list, the connection-code box and the Control verbs
- * went with the remote-control engine) — and the assistant panel with the
+ * went with the remote-control engine; 0.21.0: online first, each group by
+ * name) — and the assistant panel with the
  * agent box. Components receive data via props and report via callbacks. */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
@@ -47,19 +48,29 @@ describe("machinesFromAccount (the account's machines, one row each)", () => {
       {
         key: "aaaaaaaaaaaaaaaa",
         name: "Mom's PC",
+        lastSeenAtMs: NOW - 30_000,
         online: true,
         active: false,
         installation: "inst-a",
       },
-      // Unnamed: the short installation id; last seen ten minutes ago: offline.
+      // Unnamed: the short installation id; last seen ten minutes ago: offline
+      // — and after the online one (0.21.0, the owner: online first).
       {
         key: "bbbbbbbbbbbbbbbb",
         name: "inst-b…",
+        lastSeenAtMs: NOW - 10 * 60_000,
         online: false,
         active: false,
         installation: "inst-b",
       },
     ]);
+  });
+
+  it("a row keeps when the list last saw the machine — what `online` is read off — and null until it ever did (0.21.0)", () => {
+    const seen = (lastSeenAtMs: number | null) =>
+      rows([acct("inst-a", "aaaaaaaaaaaaaaaa", { last_seen_at_ms: lastSeenAtMs })])[0];
+    expect(seen(NOW - 30_000).lastSeenAtMs).toBe(NOW - 30_000);
+    expect(seen(null)).toMatchObject({ lastSeenAtMs: null, online: false });
   });
 
   it("online is the last-seen flag: never seen reads offline, and the window is the heartbeat's two ticks", () => {
@@ -84,20 +95,27 @@ describe("machinesFromAccount (the account's machines, one row each)", () => {
   // account like any other — a row, under its installation id.
   it("a machine the list names no code for is a row under its installation id", () => {
     const out = rows([acct("inst-a", "aaaaaaaaaaaaaaaa"), acct(ID, null, { label: "Study PC" }), acct(ID2, null)]);
-    expect(out.map((r) => r.key)).toEqual(["aaaaaaaaaaaaaaaa", ID, ID2]);
-    expect(out[1]).toEqual({
+    // All online: by name (0.21.0) — "inst-a…", "LeAMpVF5…" (unnamed: the
+    // short id), "Study PC".
+    expect(out.map((r) => r.key)).toEqual(["aaaaaaaaaaaaaaaa", ID2, ID]);
+    const study = out.find((r) => r.key === ID)!;
+    expect(study).toEqual({
       key: ID,
       name: "Study PC",
+      lastSeenAtMs: NOW - 30_000,
       online: true,
       active: false,
       installation: ID,
     });
-    expect(out[2].name).toContain("…");
+    expect(out.find((r) => r.key === ID2)!.name).toContain("…");
   });
 
   it("a machine whose installation id is no usable key stays out — nothing here can address it", () => {
     // The backend's one rule (a review of step 4 found the window with a
     // second, wider one): 40 to 48 letters and digits without a zero.
+    // The three that stay are all online and all unnamed: by name, the
+    // digit-led "7Qz2yBhr…" before the two "xxxxxxxx…", which tie and keep
+    // the list's order.
     const out = rows([
       acct("has-a-dash", null),
       acct("", null),
@@ -109,8 +127,8 @@ describe("machinesFromAccount (the account's machines, one row each)", () => {
       acct("x".repeat(49), null),
       acct(ID, null),
     ]);
-    expect(out.map((r) => r.key)).toEqual(["x".repeat(40), "x".repeat(48), ID]);
-    expect(out.map((r) => r.installation)).toEqual(["x".repeat(40), "x".repeat(48), ID]);
+    expect(out.map((r) => r.key)).toEqual([ID, "x".repeat(40), "x".repeat(48)]);
+    expect(out.map((r) => r.installation)).toEqual([ID, "x".repeat(40), "x".repeat(48)]);
   });
 
   it("this machine's own row never becomes a contact — by the flag, and by the installation id", () => {
@@ -134,13 +152,14 @@ describe("MachinesRail", () => {
     onPick: vi.fn(),
   };
   const machines: MachineRow[] = [
-    { key: "aa", name: "Mom's PC", online: true, active: true, installation: "inst-aa" },
-    { key: "bb", name: "Office", online: false, active: false, installation: "inst-bb" },
+    { key: "aa", name: "Mom's PC", lastSeenAtMs: 1, online: true, active: true, installation: "inst-aa" },
+    { key: "bb", name: "Office", lastSeenAtMs: 1, online: false, active: false, installation: "inst-bb" },
   ];
   /** This machine's own box: keyed by its installation id, as the app passes it. */
   const THIS_MACHINE: MachineRow = {
     key: "install-self",
     name: "Office PC",
+    lastSeenAtMs: null,
     online: true,
     active: false,
     installation: "install-self",
@@ -183,46 +202,25 @@ describe("MachinesRail", () => {
     expect(container.textContent).toBe("Mom's PCOffice");
   });
 
-  it("this machine is the first box, with a switch of its own (the owner's request of 2026-12-19)", () => {
-    const onToggle = vi.fn();
-    render(
-      <MachinesRail
-        {...base}
-        machines={machines}
-        thisMachine={THIS_MACHINE}
-        listening={new Set([THIS_MACHINE.installation])}
-        onToggleListen={onToggle}
-      />,
-    );
+  it("this machine is the first box — a name and never a press (the owner's review of 2026-12-19; 0.21.0: the switch went)", () => {
+    render(<MachinesRail {...base} machines={machines} thisMachine={THIS_MACHINE} />);
     const rows = within(screen.getByRole("list")).getAllByRole("listitem");
     expect(rows.map((row) => row.querySelector(".rail-name")?.textContent)).toEqual([
       "Office PC",
       "Mom's PC",
       "Office",
     ]);
-    // Its name is a label — this machine has no page — and its switch is
-    // the box's one control, on from the first turn.
+    // Its name is a label — this machine has no page — and no second
+    // control: the box's one control would be a button, and it has none.
     expect(within(rows[0]!).queryByRole("button", { name: "Office PC" })).toBeNull();
-    const own = within(rows[0]!).getByRole("button", { name: "Office PC: this machine's agent on" });
-    expect(own.textContent).toBe("on");
-    fireEvent.click(own);
-    // By this machine's own installation id.
-    expect(onToggle).toHaveBeenCalledWith("install-self", false);
-  });
-
-  it("this machine turned off reads off, red, like any other", () => {
-    render(
-      <MachinesRail
-        {...base}
-        machines={[]}
-        thisMachine={THIS_MACHINE}
-        listening={new Set()}
-        onToggleListen={vi.fn()}
-      />,
-    );
-    const own = screen.getByRole("button", { name: "Office PC: this machine's agent off" });
-    expect(own.textContent).toBe("off");
-    expect(own.className).toContain("off");
+    expect(within(rows[0]!).queryByRole("button")).toBeNull();
+    // The others' are presses — and they are the rail's only controls: no
+    // switch anywhere in it any more (0.21.0, the owner).
+    expect(within(rows[1]!).getByRole("button", { name: "Mom's PC" })).toBeTruthy();
+    expect(
+      within(screen.getByRole("list")).getAllByRole("button").map((button) => button.textContent),
+    ).toEqual(["Mom's PC", "Office"]);
+    expect(document.querySelector(".rail-switch")).toBeNull();
   });
 
   it("with no other machine in the account the rail is this machine's box — never an empty list", () => {
@@ -249,12 +247,15 @@ describe("AssistantPanel", () => {
     // server's, so the status carries no provider URL or model name.
     status: { configured: true, busy: false },
     busy: false,
+    stopping: false,
     confirm: null,
     answerConfirm: vi.fn(async () => {}),
     send: vi.fn(async () => {}),
+    stop: vi.fn(async () => {}),
     reset: vi.fn(async () => {}),
     ...over,
   });
+  const head = () => document.querySelector(".assistant-head") as HTMLElement;
 
   it("idle: the panel is its title and the composer — no tips, no status chip (the owner's design, 2026-12-19)", () => {
     const { container } = render(<AssistantPanel assistant={makeAssistant()} />);
@@ -264,8 +265,50 @@ describe("AssistantPanel", () => {
     // be pressed: no starters, no ready chip.
     expect(container.querySelector(".assistant-log")?.textContent).toBe("");
     expect(container.querySelector(".starter, .chip")).toBeNull();
-    expect(screen.getByRole("button", { name: "Clear the conversation" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Clear" })).toBeTruthy();
     expect(screen.getByPlaceholderText(/ask anything/i)).toBeTruthy();
+  });
+
+  it("the head carries Clear and Stop: the pane's ONE Clear (the composer's ✕ went), and Stop pressed only while the agent works (0.21.0, the owner)", () => {
+    const reset = vi.fn(async () => {});
+    const stopVerb = vi.fn(async () => {});
+    const { container } = render(<AssistantPanel assistant={makeAssistant({ reset, stop: stopVerb })} />);
+    expect(within(head()).getAllByRole("button").map((button) => button.textContent)).toEqual(["Clear", "Stop"]);
+    // Exactly one Clear in the pane, and it is the conversation's reset.
+    expect(within(container).getAllByRole("button", { name: /^Clear/ })).toHaveLength(1);
+    expect(screen.queryByLabelText("Clear the conversation")).toBeNull();
+    const clear = within(head()).getByRole("button", { name: "Clear" }) as HTMLButtonElement;
+    const stop = within(head()).getByRole("button", { name: "Stop" }) as HTMLButtonElement;
+    expect(clear.disabled).toBe(false);
+    fireEvent.click(clear);
+    expect(reset).toHaveBeenCalledTimes(1);
+    // Idle: nothing runs, so there is nothing to stop.
+    expect(stop.disabled).toBe(true);
+    fireEvent.click(stop);
+    expect(stopVerb).not.toHaveBeenCalled();
+  });
+
+  it("while the agent works Stop is pressed and calls the stop; from then the button says \"stopping…\" until the turn ends", () => {
+    const stopVerb = vi.fn(async () => {});
+    const show = (over: Partial<AssistantBinding>) => <AssistantPanel assistant={makeAssistant(over)} />;
+    const { rerender } = render(show({ busy: true, stop: stopVerb }));
+    expect((within(head()).getByRole("button", { name: "Stop" }) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(within(head()).getByRole("button", { name: "Stop" }));
+    expect(stopVerb).toHaveBeenCalledTimes(1);
+    // The press was taken (the hook says so): the button says it is
+    // stopping, cannot be pressed again, and no second Stop is on offer.
+    rerender(show({ busy: true, stopping: true, stop: stopVerb }));
+    const stopping = within(head()).getByRole("button", { name: "stopping…" }) as HTMLButtonElement;
+    expect(stopping.textContent).toBe("stopping…");
+    expect(stopping.disabled).toBe(true);
+    expect(within(head()).queryByRole("button", { name: "Stop" })).toBeNull();
+    fireEvent.click(stopping);
+    expect(stopVerb).toHaveBeenCalledTimes(1);
+    // The turn ended: the word goes with it — and Stop is idle again,
+    // waiting for the next turn.
+    rerender(show({ stop: stopVerb }));
+    expect(within(head()).queryByRole("button", { name: "stopping…" })).toBeNull();
+    expect((within(head()).getByRole("button", { name: "Stop" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("the agent is Arzak by name — its pane above, and the opening of its own instructions (the owner, 2026-12-20)", () => {
@@ -425,6 +468,11 @@ describe("AgentChat", () => {
     sending: false,
     send: vi.fn(async () => {}),
     refresh: vi.fn(async () => {}),
+    stop: vi.fn(async () => {}),
+    stopState: "idle" as const,
+    stopLost: false,
+    cleared: new Set<number>(),
+    clearView: vi.fn(),
   });
 
   const mixed = [

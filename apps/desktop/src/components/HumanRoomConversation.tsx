@@ -27,6 +27,7 @@
  * emoji is text, so it needs nothing from the protocol. */
 
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent } from "react";
+import type { AssistantBinding } from "../hooks/useAssistant";
 import type { HumanRoomsBinding } from "../hooks/useHumanRooms";
 import { Icon } from "./Icon";
 import { EmojiPicker } from "./EmojiPicker";
@@ -182,10 +183,15 @@ function peerLabel(peer: string, names: Map<string, string>): string {
 
 export function HumanRoomConversation({
   rooms,
+  assistant,
   onClose,
   filesBlockedBy = null,
 }: {
   rooms: HumanRoomsBinding;
+  /** 0.21.0 (the owner, 2026-12-26: every chat window has a Stop): THIS
+   *  machine's Arzak — the head's Stop ends its running turn, the same
+   *  press its own pane's is. */
+  assistant: AssistantBinding;
   onClose: () => void;
   /** A machine of the account seen lately whose Deeparzak is from before
    *  file lines: it would show a shared file as its raw text, so the
@@ -422,9 +428,10 @@ export function HumanRoomConversation({
         </div>
         {/* The header's verbs: the host's key rotation, Clear for the
             lines this window shows (2026-12-20, the owner — the view only;
-            the room and its history on each machine are untouched), and
-            Close (the chat ends with the account — ADR-020: nothing to
-            leave). */}
+            the room and its history on each machine are untouched), Stop
+            for this machine's own Arzak (0.21.0 — while it works, as on its
+            pane), and Close (the chat ends with the account — ADR-020:
+            nothing to leave). */}
         <div className="row">
           {state?.we_are_host ? (
             <button
@@ -445,6 +452,15 @@ export function HumanRoomConversation({
             title="Clear the messages shown in this window — new ones still arrive"
           >
             Clear
+          </button>
+          <button
+            type="button"
+            className="ghost small"
+            onClick={() => void assistant.stop()}
+            disabled={!assistant.busy || assistant.stopping}
+            title="Stop Arzak's work"
+          >
+            {assistant.stopping ? "stopping…" : "Stop"}
           </button>
           <button type="button" className="ghost small" onClick={onClose} aria-label="Close Only Humans Chat">
             Close

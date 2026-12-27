@@ -409,6 +409,7 @@ mod tests {
             ts_ms: 1,
             by: crate::agent::By::Person,
             good_ms: None,
+            for_call: None,
         });
         assert_eq!(unpack(&theirs), None, "the agent's line is not ours");
         assert!(!is_ours(&theirs));

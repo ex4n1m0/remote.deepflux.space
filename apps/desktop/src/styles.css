@@ -21,12 +21,6 @@
   /* The primary button, and what is written on it. */
   --primary: #38bdf8;
   --on-primary: #06283a;
-  /* The switch pills — "on" green, "off" red (the owner's design of
-   * 2026-12-19) — and what is written on them. */
-  --pill-on: #34d399;
-  --on-pill-on: #06281c;
-  --pill-off: #f87171;
-  --on-pill-off: #3b0d0d;
   /* The person's own messages. */
   --own-bg: #1d4ed833;
   --own-line: #1d4ed866;
@@ -68,11 +62,6 @@
   /* The primary button is the ink, as on the website. */
   --primary: var(--text);
   --on-primary: var(--bg);
-  /* The switch pills are the owner's design: the same in both themes. */
-  --pill-on: #34d399;
-  --on-pill-on: #06281c;
-  --pill-off: #f87171;
-  --on-pill-off: #3b0d0d;
   /* The person's own messages: brown over the paper, to tell them from
    * the others' (ink over the paper). */
   --own-bg: color-mix(in srgb, var(--muted) 14%, var(--bg));
@@ -549,15 +538,16 @@ html.pane-dragging body * {
   user-select: none;
 }
 
-/* A machine: a box with its name and the small "on"/"off" switch. The box
- * of the machine the center pane shows has the accent edge. */
+/* A machine: a box with the online/offline sign and its name (0.21.0, the
+ * owner: the sign took the "on"/"off" switch's place). The box of the
+ * machine the center pane shows has the accent edge. */
 .rail-box {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  padding: 3px 3px 3px 10px;
+  padding: 3px 10px;
 }
 
 .rail-box:hover,
@@ -586,36 +576,11 @@ html.pane-dragging body * {
   color: var(--muted);
 }
 
-/* The switch: a small pill in one flat color — "on" green, "off" red. */
-.rail-switch {
-  flex: none;
-  min-width: 42px;
-  padding: 2px 0;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 600;
-  text-align: center;
-}
-
-.rail-switch.on {
-  background: var(--pill-on);
-  border-color: var(--pill-on);
-  color: var(--on-pill-on);
-}
-
-.rail-switch.off {
-  background: var(--pill-off);
-  border-color: var(--pill-off);
-  color: var(--on-pill-off);
-}
-
-/* The generic hover edge must not put an accent ring on a colored pill. */
-.rail-switch.on:hover:not(:disabled) {
-  border-color: var(--pill-on);
-}
-
-.rail-switch.off:hover:not(:disabled) {
-  border-color: var(--pill-off);
+/* The sign: the small dot, grey as every dot is (0.21.0, the owner: an
+ * online / offline indicator), takes the status green while the account's
+ * list saw the computer inside the heartbeat window. */
+.rail-box .dot.on {
+  background: var(--good);
 }
 
 /* The account's chat: one tile above the list — as wide as a machine's box,
@@ -690,6 +655,15 @@ html.pane-dragging body * {
   background: var(--line);
 }
 
+/* 0.21.0: the one line an ONLINE computer is asked before it is removed —
+ * the sentence, then Remove and Keep on the same line. */
+.machine-remove {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 /* Right: agent panel */
 .assistant {
   background: var(--panel);
@@ -706,6 +680,13 @@ html.pane-dragging body * {
   gap: 8px;
   padding: 10px 12px;
   border-bottom: 1px solid var(--line);
+}
+
+/* The head's Clear and Stop (0.21.0: every chat window has both) sit at the
+ * far end of the title. */
+.assistant-head .row {
+  margin-top: 0;
+  margin-left: auto;
 }
 
 .assistant-title {
@@ -978,6 +959,13 @@ html.pane-dragging body * {
   align-items: baseline;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+/* The head's Clear and Stop (0.21.0: every chat window has both) sit at the
+ * far end of the title. */
+.agent-box-head .row {
+  margin-top: 0;
+  margin-left: auto;
 }
 
 .agent-box-title {

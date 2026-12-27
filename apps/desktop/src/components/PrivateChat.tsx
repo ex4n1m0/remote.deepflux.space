@@ -15,10 +15,22 @@
  *
  * Like the room pane (HumanRoomConversation), the pane keeps its shape
  * while the chat cannot carry a line: the history stays, the composer
- * closes, and one line says what it waits for. */
+ * closes, and one line says what it waits for.
+ *
+ * 0.21.0 (the owner, 2026-12-26: every chat window has a Clear and a
+ * Stop): the head carries both. Clear empties THIS pane's view, as the
+ * group chat's does — the stored history is untouched, a line that arrives
+ * afterwards shows, and the agent's pane beside it keeps its own lines
+ * (the memory is the thread's, kept by machine: useChat). Stop ends the
+ * task this window handed that machine: the thread the two panes share
+ * (useChat), so it can be pressed while their agent's answer is awaited;
+ * taken, it says it is stopping until the thread moves — or STOP_REACH_MS
+ * passes, and then one line says that machine did not answer; refused, it
+ * says the backend's sentence and never says it is stopping. */
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChatBinding } from "../hooks/useChat";
+import { waitingForAnswer } from "./AgentChat";
 import { Icon } from "./Icon";
 import { EmojiPicker } from "./EmojiPicker";
 import { rememberRecent } from "./chatEmoji";
@@ -63,7 +75,26 @@ export function PrivateChat({
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [recents, setRecents] = useState<string[]>([]);
 
-  const lines = chat.lines.filter((line) => PERSON_SENDERS.has(line.sender));
+  const lines = chat.lines.filter(
+    (line) => PERSON_SENDERS.has(line.sender) && !chat.cleared.has(line.id),
+  );
+
+  // 0.21.0: the Stop is the thread's — the one the agent's pane shows the
+  // ask of — so it waits for their answer with it.
+  const waiting = waitingForAnswer(chat.lines);
+  const stopping = chat.stopState === "stopping" && waiting;
+  const stopLost = chat.stopLost && waiting;
+  const stop = async () => {
+    setError(null);
+    try {
+      await chat.stop();
+    } catch (err) {
+      // Refused (that machine runs nothing of ours, is on a Deeparzak from
+      // before stops…): its sentence is said here, as a line that did not
+      // go is — and nothing says it is stopping.
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   useEffect(() => {
     logRef.current?.scrollTo?.({ top: logRef.current.scrollHeight });
@@ -115,6 +146,26 @@ export function PrivateChat({
           <Icon name="users" />
           {name ? `the person at ${name}` : "the person at that machine"}
         </span>
+        <div className="row">
+          <button
+            type="button"
+            className="ghost small"
+            onClick={() => chat.clearView(lines)}
+            disabled={lines.length === 0}
+            title="Clear the messages shown in this pane — new ones still arrive"
+          >
+            Clear
+          </button>
+          <button
+            type="button"
+            className="ghost small"
+            onClick={() => void stop()}
+            disabled={!waiting || chat.stopState !== "idle"}
+            title="Stop the task given to their agent"
+          >
+            {stopping ? "stopping…" : "Stop"}
+          </button>
+        </div>
       </header>
       <div className="conversation-log" ref={logRef}>
         {/* While this machine's room chat cannot carry the line, the one
@@ -189,6 +240,14 @@ export function PrivateChat({
           Send
         </button>
       </div>
+      {/* A stop the backend took that that machine never answered: the word
+          "stopping…" went by itself (useChat), and one line says so — until
+          the thread moves. */}
+      {stopLost ? (
+        <p className="hint" role="status">
+          {`${name ?? "That machine"} did not answer the stop.`}
+        </p>
+      ) : null}
       {error ? (
         <p className="hint form-error" role="alert">
           {error}

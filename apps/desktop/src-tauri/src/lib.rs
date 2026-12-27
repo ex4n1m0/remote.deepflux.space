@@ -310,12 +310,14 @@ pub fn run() {
             agent::agent_send,
             agent::agent_confirm,
             agent::agent_reset,
+            // 0.21.0 (the owner): the Stop button of every chat window.
+            agent::agent_stop,
             commands::chat_send,
             commands::chat_history,
+            // 0.21.0: the person here stops what this machine's agent asked
+            // of another computer.
+            commands::agent_remote_stop,
             commands::account_directory_machines,
-            // ADR-020: the person's per-machine "Agent Listens" switch.
-            commands::agent_listen_list,
-            commands::agent_listen_set,
             swarm::swarm_status,
             // ADR-019: the account sign-in, sign-up and sign-out.
             swarm::account_login,
@@ -323,6 +325,8 @@ pub fn run() {
             swarm::account_logout,
             // ADR-026: an update order for another machine of the account.
             swarm::account_order_update,
+            // 0.21.0: take another computer off the account.
+            swarm::account_remove_machine,
             // ADR-019, ADR-020: the account's chat — its room is the
             // account's own, started by the sign-in; there is no join by
             // hand and nothing to leave.

@@ -353,10 +353,15 @@ impl Stopped {
                     WALK_BUDGET.as_secs()
                 )
             }
+            // The stop's own words (0.21.0): the key, the Stop button, Clear,
+            // or a machine of the account — read from the brake, as every
+            // other word about a stop is.
             Self::Braked => {
-                "[stopped early — the person stopped the turn (Esc pressed 3 times) while the \
-                 window was read, so the listing is partial; list again in a later turn]"
-                    .to_owned()
+                format!(
+                    "[stopped early — the person stopped the turn ({}) while the window was \
+                     read, so the listing is partial; list again in a later turn]",
+                    super::stop::brake_words()
+                )
             }
             Self::Vanished => {
                 "[stopped early — the window changed while it was read; list again]".to_owned()
@@ -1540,11 +1545,28 @@ mod tests {
         // both end it, what the person did is the thing said.
         assert_eq!(halt(Duration::ZERO, true), Some(Stopped::Braked));
         assert_eq!(halt(WALK_BUDGET, true), Some(Stopped::Braked));
-        assert_eq!(
-            Stopped::Braked.note(),
-            "[stopped early — the person stopped the turn (Esc pressed 3 times) while the \
-             window was read, so the listing is partial; list again in a later turn]"
-        );
+        // The note says what stopped the turn — the brake's own words for
+        // it, by its reason (0.21.0). The brake is process-wide: the tests
+        // that set it run one at a time.
+        let _one_at_a_time = super::super::stop::BRAKE_TESTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        use super::super::stop::{StopReason, begin_turn, brake};
+        for (reason, words) in [
+            (StopReason::Key, "you pressed Esc 3 times"),
+            (StopReason::Button, "you pressed Stop"),
+        ] {
+            begin_turn();
+            brake(reason);
+            assert_eq!(
+                Stopped::Braked.note(),
+                format!(
+                    "[stopped early — the person stopped the turn ({words}) while the window was \
+                     read, so the listing is partial; list again in a later turn]"
+                )
+            );
+        }
+        begin_turn();
     }
 
     #[test]

@@ -40,6 +40,7 @@ import {
 import { formatBytes } from "../components/commanderFormat";
 import { codedPicture, sniffsPicture } from "../components/pictureHeader";
 import { useHumanRooms, type HumanRoomsBinding } from "../hooks/useHumanRooms";
+import type { AssistantBinding } from "../hooks/useAssistant";
 import { api } from "../ipc";
 import type { AccountMachine, HumanRoomMessage, HumanRoomState } from "../types";
 
@@ -207,8 +208,23 @@ const machine = (over: Partial<AccountMachine> = {}): AccountMachine => ({
   ...over,
 });
 
+/** 0.21.0: the pane's head has a Stop for this machine's own Arzak, so the
+ *  pane takes its binding. Idle here — the Stop's own tests are in
+ *  human-rooms.test. */
+const assistant: AssistantBinding = {
+  messages: [],
+  status: { configured: true, busy: false },
+  busy: false,
+  stopping: false,
+  confirm: null,
+  answerConfirm: vi.fn(async () => {}),
+  send: vi.fn(async () => {}),
+  stop: vi.fn(async () => {}),
+  reset: vi.fn(async () => {}),
+};
+
 const pane = (rooms: HumanRoomsBinding, filesBlocked: string | null = null) => (
-  <HumanRoomConversation rooms={rooms} onClose={() => {}} filesBlockedBy={filesBlocked} />
+  <HumanRoomConversation rooms={rooms} assistant={assistant} onClose={() => {}} filesBlockedBy={filesBlocked} />
 );
 
 const pickField = () => document.querySelector('input[type="file"]') as HTMLInputElement;

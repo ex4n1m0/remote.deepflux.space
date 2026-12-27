@@ -1,14 +1,18 @@
 /** ADR-030 window tests of the assistant event stream: what the Rust
- * worker emits lands in the pane's log AS IT HAPPENS — the model's
- * thinking as its own block, its words while working as normal messages,
- * and each tool call as ONE row that opens with the model's real input
- * (`tool_start`) and closes in place with the real output (`tool_call`,
- * the same call number). The bus is controllable (the human-rooms.test
- * doctrine): events are pushed the way the worker pushes them. */
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render } from "@testing-library/react";
+ *  worker emits lands in the pane's log AS IT HAPPENS — the model's
+ *  thinking as its own block, its words while working as normal messages,
+ *  and each tool call as ONE row that opens with the model's real input
+ *  (`tool_start`) and closes in place with the real output (`tool_call`,
+ *  the same call number). The bus is controllable (the human-rooms.test
+ *  doctrine): events are pushed the way the worker pushes them.
+ *
+ *  0.21.0 (the owner: every chat window has a Stop): the hook's own Stop —
+ *  one call, "stopping" until the turn ends, a refusal an error card. */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, render, renderHook } from "@testing-library/react";
 import { useAssistant } from "../hooks/useAssistant";
 import type { AssistantMessage } from "../hooks/useAssistant";
+import { api } from "../ipc";
 
 const { listeners, emit } = vi.hoisted(() => {
   const listeners = new Map<string, (event: { payload: unknown }) => void>();
@@ -31,6 +35,7 @@ vi.mock("../ipc", () => ({
   api: {
     agentStatus: vi.fn(async () => ({ configured: true, busy: false })),
     agentSend: vi.fn(async () => {}),
+    agentStop: vi.fn(async () => {}),
     agentReset: vi.fn(async () => {}),
     agentConfirm: vi.fn(async () => {}),
   },
@@ -221,5 +226,136 @@ describe("the assistant stream (ADR-030)", () => {
       emit("assistant://done", { kind: "done", ok: false });
     });
     expect(log(view)).toEqual([{ kind: "error", message: "provider down", id: 1 }]);
+  });
+});
+
+describe("the hook's Stop (0.21.0 — the owner: every chat window has a Stop)", () => {
+  /** A status as the hook's two-second poll reads it. */
+  const status = (busy: boolean) => ({ configured: true, busy });
+
+  beforeEach(() => {
+    vi.mocked(api.agentStatus).mockReset().mockResolvedValue(status(false));
+    vi.mocked(api.agentStop).mockReset().mockResolvedValue(undefined);
+    // The turn's comings and goings reach the hook through its status poll.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("is one call to agent_stop, and from the press the agent is \"stopping\" until the turn ends", async () => {
+    vi.mocked(api.agentStatus).mockResolvedValue(status(true));
+    const { result } = renderHook(() => useAssistant());
+    // The first status pull lands.
+    await act(async () => {});
+    expect(result.current.busy).toBe(true);
+    expect(result.current.stopping).toBe(false);
+    await act(async () => {
+      await result.current.stop();
+    });
+    expect(api.agentStop).toHaveBeenCalledTimes(1);
+    expect(result.current.stopping).toBe(true);
+    // The turn runs on — a poll says so: still stopping.
+    await act(async () => {
+      vi.advanceTimersByTime(2_000);
+    });
+    expect(result.current.stopping).toBe(true);
+    // The turn ended: the stop is over with it.
+    vi.mocked(api.agentStatus).mockResolvedValue(status(false));
+    await act(async () => {
+      vi.advanceTimersByTime(2_000);
+    });
+    expect(result.current.busy).toBe(false);
+    expect(result.current.stopping).toBe(false);
+    // A new turn starts: it is not "stopping" — nobody asked.
+    vi.mocked(api.agentStatus).mockResolvedValue(status(true));
+    await act(async () => {
+      vi.advanceTimersByTime(2_000);
+    });
+    expect(result.current.busy).toBe(true);
+    expect(result.current.stopping).toBe(false);
+    expect(api.agentStop).toHaveBeenCalledTimes(1);
+  });
+
+  it("a stop the worker refused is an error card in the log — and nothing says it is stopping", async () => {
+    vi.mocked(api.agentStatus).mockResolvedValue(status(true));
+    vi.mocked(api.agentStop).mockRejectedValue(new Error("the agent is not running"));
+    const { result } = renderHook(() => useAssistant());
+    await act(async () => {});
+    await act(async () => {
+      await result.current.stop();
+    });
+    expect(api.agentStop).toHaveBeenCalledTimes(1);
+    expect(result.current.stopping).toBe(false);
+    // The turn is still running, and the log says why nothing stopped it.
+    expect(result.current.busy).toBe(true);
+    expect(JSON.parse(JSON.stringify(result.current.messages))).toEqual([
+      { kind: "error", message: "the agent is not running", id: 1 },
+    ]);
+  });
+
+  it("asked while the agent is idle, it leaves no \"stopping\" behind for the turn that comes next", async () => {
+    const { result } = renderHook(() => useAssistant());
+    await act(async () => {});
+    expect(result.current.busy).toBe(false);
+    await act(async () => {
+      await result.current.stop();
+    });
+    expect(result.current.stopping).toBe(false);
+    vi.mocked(api.agentStatus).mockResolvedValue(status(true));
+    await act(async () => {
+      vi.advanceTimersByTime(2_000);
+    });
+    expect(result.current.stopping).toBe(false);
+  });
+});
+
+/** 0.21.0: the question card and the running turn go with the conversation a
+ *  Clear (and a sign-out) resets — said by the window at once, not left to
+ *  the worker's own events. */
+describe("the hook's reset (0.21.0)", () => {
+  const status = (busy: boolean) => ({ configured: true, busy });
+  const QUESTION = { id: 7, question: "Delete the old backup folder?", detail: "It holds 12 GB and nothing uses it" };
+
+  beforeEach(() => {
+    vi.mocked(api.agentStatus).mockReset().mockResolvedValue(status(true));
+    vi.mocked(api.agentReset).mockReset().mockResolvedValue(undefined);
+  });
+
+  it("a reset clears the question card and ends the turn at once — no event waited for", async () => {
+    const { result } = renderHook(() => useAssistant());
+    await act(async () => {});
+    act(() => {
+      emit("assistant://message", { kind: "message", role: "user", content: "list my machines" });
+      emit("assistant://confirm", { kind: "confirm", ...QUESTION });
+    });
+    expect(result.current.confirm).toEqual(QUESTION);
+    expect(result.current.busy).toBe(true);
+    expect(result.current.messages).toHaveLength(1);
+    await act(async () => {
+      await result.current.reset();
+    });
+    expect(api.agentReset).toHaveBeenCalledTimes(1);
+    // At once: no poll, no ConfirmDone, no Busy off — the clock did not move.
+    expect(result.current.confirm).toBeNull();
+    expect(result.current.busy).toBe(false);
+    expect(result.current.stopping).toBe(false);
+    expect(result.current.messages).toEqual([]);
+  });
+
+  it("a reset the worker refused keeps the card and the turn, and says why", async () => {
+    vi.mocked(api.agentReset).mockRejectedValue(new Error("the agent worker is not running"));
+    const { result } = renderHook(() => useAssistant());
+    await act(async () => {});
+    act(() => emit("assistant://confirm", { kind: "confirm", ...QUESTION }));
+    await act(async () => {
+      await result.current.reset();
+    });
+    expect(result.current.confirm).toEqual(QUESTION);
+    expect(result.current.busy).toBe(true);
+    expect(JSON.parse(JSON.stringify(result.current.messages))).toEqual([
+      { kind: "error", message: "the agent worker is not running", id: 1 },
+    ]);
   });
 });

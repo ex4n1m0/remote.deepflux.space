@@ -1972,6 +1972,16 @@ pub async fn account_order_update(target: String) -> CmdResult<()> {
         .map_err(|e| format!("the order did not finish: {e}"))?
 }
 
+/// 0.21.0: take another computer off this account — the person's press on
+/// that machine's row. The signed request runs off the UI thread, and a
+/// refusal comes back in plain words.
+#[tauri::command]
+pub async fn account_remove_machine(target: String) -> CmdResult<()> {
+    tauri::async_runtime::spawn_blocking(move || remove_machine(&target))
+        .await
+        .map_err(|e| format!("the removal did not finish: {e}"))?
+}
+
 /// Leaving an account ends the trust made in it: account machines pair
 /// with each other silently (ADR-019), so a pairing here means "this
 /// machine was in their account". Every pairing is forgotten in one write
@@ -2084,18 +2094,47 @@ pub fn order_update(target: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
+/// 0.21.0: take another computer off this account — the person's press on
+/// that machine's row (`POST /api/v1/account/machines/<machine>/remove`).
+/// Built exactly like [`order_update`]: the same signing, the same ten
+/// seconds, the same reply cap. The account server checks that both
+/// machines are the same account's; nothing that runs is carried. `target`
+/// is that machine's installation id, checked here before any of it goes
+/// in a path. Blocks for up to 10 s — never on the UI thread.
+pub fn remove_machine(target: &str) -> Result<(), String> {
+    // The body names nothing: it is the exact string sent (the digest is
+    // over it).
+    agent_post(
+        &machine_route(target, "remove")?,
+        "{}",
+        "machine removal",
+        Duration::from_secs(10),
+        Some(ORDER_REPLY_CAP),
+        remove_refusal,
+    )
+    .map(|_| ())
+}
+
 /// The route of a machine's update order — and only for an id that is one,
 /// so nothing a window may send goes in a path.
 fn order_path(target: &str) -> Result<String, String> {
+    machine_route(target, "update")
+}
+
+/// The route of a machine's own action on the account server — `update`
+/// (ADR-026) or `remove` (0.21.0) — under this account's machines, and only
+/// for an id that is one: anything a window may send is refused before it
+/// goes in a path.
+fn machine_route(target: &str, verb: &str) -> Result<String, String> {
     if !is_account_machine_id(target) {
         return Err("that is not a machine of this account".to_owned());
     }
-    Ok(format!("/api/v1/account/machines/{target}/update"))
+    Ok(format!("/api/v1/account/machines/{target}/{verb}"))
 }
 
-/// The most that is read of an update order's reply — its four short
-/// fields are a few hundred bytes; a reply past it is cut short, and does
-/// not parse.
+/// The most that is read of an update order's — or a removal's — reply: its
+/// few short fields are a few hundred bytes; a reply past it is cut short,
+/// and does not parse.
 const ORDER_REPLY_CAP: u64 = 16 * 1024;
 
 /// A machine's installation id as the account server takes one in a path:
@@ -2110,21 +2149,61 @@ fn is_account_machine_id(value: &str) -> bool {
 
 /// ADR-026: what a refused update order says.
 fn order_refusal(status: u16, body: &str) -> String {
+    machine_route_refusal(
+        status,
+        body,
+        "a computer does not order its own update",
+        "the account server does not take update orders yet",
+        "the account server did not take the order — try again",
+    )
+}
+
+/// 0.21.0: what a refused removal says — the cases of a refused order, in
+/// the removal's own words (the route is the update route's sibling, and
+/// answers its refusals the same way).
+fn remove_refusal(status: u16, body: &str) -> String {
+    machine_route_refusal(
+        status,
+        body,
+        "a computer does not remove itself",
+        "the account server does not take machine removals yet",
+        "the account server did not take the removal — try again",
+    )
+}
+
+/// What a `stale_timestamp` refusal says (0.21.0, a review finding: every
+/// 400 read "a computer does not remove itself", this one included). The
+/// server signs against its own clock, and saw this computer's too far from
+/// it — the sign-in's own case in the order's and the removal's words.
+const STALE_CLOCK: &str = "this computer's clock is off, so the account server rejected the \
+ request as too old — sync your computer's time and try again";
+
+/// What a refused request on a machine's own route says: the same status
+/// and the same code mean the same thing for an order and for a removal;
+/// the three words that differ are the caller's.
+fn machine_route_refusal(
+    status: u16,
+    body: &str,
+    own: &str,
+    not_yet: &str,
+    did_not_take: &str,
+) -> String {
     let (code, _) = tracker_error(body);
     match (status, code.as_deref()) {
         (401, Some("unauthorized")) => {
             "this computer is no longer signed in — sign in again".to_owned()
         }
-        // The server's own 400: a machine does not order itself.
-        (400, _) => "a computer does not order its own update".to_owned(),
+        (400, Some("stale_timestamp")) => STALE_CLOCK.to_owned(),
+        // The server's own 400: a machine does not act on itself.
+        (400, _) => own.to_owned(),
         (404, Some("unknown_machine")) => {
             "that computer is not in this account any more — the list is read again".to_owned()
         }
         // Any other 404 — the page a server from before the route answers
         // with, measured on the live site — says there is no such route yet.
-        (404, _) => "the account server does not take update orders yet".to_owned(),
+        (404, _) => not_yet.to_owned(),
         (429, _) => "too many asks just now — try again in a little while".to_owned(),
-        _ => "the account server did not take the order — try again".to_owned(),
+        _ => did_not_take.to_owned(),
     }
 }
 
@@ -5465,6 +5544,133 @@ mod tests {
         assert!(order_refusal(429, "").contains("too many asks"));
         assert!(order_refusal(500, "").contains("did not take the order"));
         assert!(order_refusal(302, "").contains("did not take the order"));
+    }
+
+    /// 0.21.0: a removal is built exactly like an update order — that
+    /// machine's own route, signed over a body that names nothing, with the
+    /// session, in ten seconds and under the same reply cap — and anything
+    /// that is not a machine's id is refused before any request.
+    #[test]
+    fn a_removal_goes_to_that_machines_route_signed_with_the_session() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: std::sync::Arc<Mutex<Vec<CapturedRequest>>> = Default::default();
+        let sink = captured.clone();
+        std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let request = serve_exchange(
+                stream,
+                Some(&http_response("200 OK", r#"{"removed":true}"#)),
+            );
+            sink.lock().unwrap_or_else(|p| p.into_inner()).push(request);
+        });
+        unsafe { std::env::set_var("DEEPFLUX_TRACKER_URL", format!("http://{addr}")) };
+        let identity = SwarmIdentity::load_or_create(&InMemorySessionStore::default()).unwrap();
+        let token = "t".repeat(64);
+        let target = "ZkdqFPeqQFMbAtgS2M8b1aVvzGk4TQsN1WjnUpeTXW2";
+        let path = machine_route(target, "remove").unwrap();
+        assert_eq!(path, format!("/api/v1/account/machines/{target}/remove"));
+        let reply = signed_post(
+            &identity,
+            &token,
+            &path,
+            "{}",
+            "machine removal",
+            Duration::from_secs(10),
+            Some(ORDER_REPLY_CAP),
+            remove_refusal,
+        )
+        .unwrap();
+        assert_eq!(reply["removed"], true);
+        unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
+
+        let request = &recorded(&captured, 1)[0];
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, path);
+        assert_eq!(request.body, "{}", "nothing to run is named");
+        assert_eq!(request.header("x-msp-session"), Some(token.as_str()));
+        // The envelope is signed over exactly that path and that body.
+        let auth = request.header("authorization").unwrap();
+        let decoded = URL_SAFE_NO_PAD
+            .decode(auth.strip_prefix("MSP1 ").expect("MSP1 prefix"))
+            .unwrap();
+        let envelope: SignedEnvelope =
+            serde_json::from_str(&String::from_utf8(decoded).unwrap()).unwrap();
+        assert_eq!(envelope.method, "POST");
+        assert_eq!(envelope.path, path);
+        assert_eq!(envelope.installation_id, identity.installation_id());
+        assert!(envelope.verify(&identity.identity.verifying_key()));
+        assert_eq!(
+            envelope.body_digest,
+            format!("sha256:{}", hex_lower(&Sha256::digest(b"{}")))
+        );
+        // The same route builder as the order's: one verb apart, nothing else.
+        assert_eq!(
+            order_path(target).unwrap(),
+            format!("/api/v1/account/machines/{target}/update")
+        );
+        // Not a machine's id: no route — and the stub heard the one request.
+        let too_long = "a".repeat(65);
+        for bad in [
+            "",
+            "short",
+            "has space",
+            "../remove",
+            "aaaaaaaa/remove",
+            "0aaaaaaaaaaaaa",
+            "Oaaaaaaaaaaaaa",
+            "Iaaaaaaaaaaaaa",
+            "laaaaaaaaaaaaa",
+            too_long.as_str(),
+        ] {
+            assert!(machine_route(bad, "remove").is_err(), "{bad:?}");
+        }
+        assert_eq!(captured.lock().unwrap_or_else(|p| p.into_inner()).len(), 1);
+    }
+
+    /// 0.21.0: each way the account server may refuse a removal says what
+    /// became of it — in the removal's words, for the order's cases.
+    #[test]
+    fn a_refused_removal_says_what_became_of_it() {
+        let gone =
+            r#"{"error":{"code":"unknown_machine","message":"no active machine with that id"}}"#;
+        let unauthorized = r#"{"error":{"code":"unauthorized","message":"nope"}}"#;
+        assert!(
+            remove_refusal(404, gone).contains("that computer is not in this account any more")
+        );
+        // A bare 404 — with a page's body, or none — is a server from
+        // before the route.
+        for body in ["", "<html>404: This page could not be found</html>"] {
+            let said = remove_refusal(404, body);
+            assert!(
+                said.contains("does not take machine removals yet"),
+                "{said}"
+            );
+            assert!(!said.contains("update"), "in the removal's words: {said}");
+        }
+        let itself = remove_refusal(400, r#"{"error":{"code":"invalid_body"}}"#);
+        assert_eq!(itself, "a computer does not remove itself");
+        // 0.21.0: a stale timestamp is this computer's clock, and not a
+        // machine acting on itself — for the removal as for the sign-in.
+        let stale = r#"{"error":{"code":"stale_timestamp"}}"#;
+        for said in [remove_refusal(400, stale), order_refusal(400, stale)] {
+            assert!(said.contains("clock is off"), "{said}");
+            assert!(said.contains("sync your computer's time"), "{said}");
+            assert!(!said.contains("itself"), "{said}");
+            assert!(!said.contains("order"), "{said}");
+        }
+        assert!(remove_refusal(401, unauthorized).contains("sign in again"));
+        assert!(remove_refusal(429, "").contains("too many asks"));
+        let did_not = remove_refusal(500, "");
+        assert!(did_not.contains("did not take the removal"), "{did_not}");
+        assert!(!did_not.contains("order"), "{did_not}");
+        assert!(remove_refusal(302, "").contains("did not take the removal"));
+        // …and the order's words are still its own.
+        assert!(order_refusal(404, "").contains("does not take update orders yet"));
+        assert!(order_refusal(500, "").contains("did not take the order"));
     }
 
     /// ADR-026: an app version is two to four numbers — what a machine's

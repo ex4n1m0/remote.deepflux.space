@@ -26,7 +26,7 @@
  * own tests are in account-chat.test.tsx. */
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import App from "../App";
 import { AccountGate } from "../components/AccountGate";
 import { api } from "../ipc";
@@ -71,9 +71,12 @@ vi.mock("../ipc", () => ({
     agentStatus: vi.fn(async () => {
       throw new Error("no bridge");
     }),
-    // ADR-020 "Agent Listens": no machine listens unless a test says so.
-    agentListenList: vi.fn(async () => []),
-    agentListenSet: vi.fn(async () => []),
+    // 0.21.0: the verbs this release added — Stop here, Stop on another
+    // computer, Remove a computer, and the reset a sign-out is followed by.
+    agentStop: vi.fn(async () => {}),
+    agentRemoteStop: vi.fn(async () => {}),
+    agentReset: vi.fn(async () => {}),
+    accountRemoveMachine: vi.fn(async () => {}),
     accountDirectoryMachines: vi.fn(async () => {
       throw new Error("no bridge");
     }),
@@ -154,6 +157,8 @@ beforeEach(() => {
   vi.mocked(api.accountLogin).mockReset().mockResolvedValue(undefined);
   vi.mocked(api.accountSignup).mockReset().mockResolvedValue(undefined);
   vi.mocked(api.accountLogout).mockReset().mockResolvedValue(undefined);
+  // 0.21.0: each test counts the reset a sign-out is followed by.
+  vi.mocked(api.agentReset).mockReset().mockResolvedValue(undefined);
   installBridge();
 });
 
@@ -501,5 +506,102 @@ describe("App behind the gate", () => {
     await waitFor(() => expect(rail()).toBeTruthy());
     expect(screen.queryByRole("dialog", { name: "Configuration" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
+    // …and, 0.21.0, an empty Arzak conversation: the sign-out was followed
+    // by its reset — once, when the card came back.
+    expect(api.agentReset).toHaveBeenCalledTimes(1);
+  });
+
+  /** The open app with a conversation in Arzak's pane — the last user's. */
+  const openWithTalk = async () => {
+    vi.mocked(api.swarmStatus).mockResolvedValue(joined);
+    inRoom();
+    render(<App />);
+    await waitFor(() => expect(rail()).toBeTruthy());
+    await listenerArmed();
+    act(() => emit("assistant://message", { role: "user", content: "the last user's words" }));
+    await screen.findByText("the last user's words");
+  };
+
+  it("Config → \"Sign out ‹user name›\" signs out with no confirmation — the same logout — and the conversation goes with the account (0.21.0, the owner)", async () => {
+    await openWithTalk();
+    fireEvent.click(screen.getByRole("button", { name: "Config" }));
+    // It names who is signed in, under a line of its own, last.
+    const menu = screen.getByRole("menu");
+    expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+      "Settings…",
+      "Sign out someone",
+    ]);
+    expect(within(menu).getAllByRole("separator")).toHaveLength(2);
+    // Nothing asks: the press itself is the whole of it.
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Sign out someone" }));
+    expect(api.accountLogout).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // The sign-out is Rust's to confirm: nothing is reset while the app is
+    // still open…
+    expect(api.agentReset).not.toHaveBeenCalled();
+    expect(screen.getByText("the last user's words")).toBeTruthy();
+    // …and when it is — the card comes back — the conversation goes with
+    // the account, so the next user starts empty.
+    pushState(notJoined);
+    await screen.findByRole("heading", { name: "Sign in" });
+    await waitFor(() => expect(api.agentReset).toHaveBeenCalledTimes(1));
+    pushState(joined);
+    await waitFor(() => expect(rail()).toBeTruthy());
+    expect(screen.queryByText("the last user's words")).toBeNull();
+    expect(document.querySelector(".assistant-log")?.textContent).toBe("");
+  });
+
+  it("a sign-out Rust made on its own empties the conversation too — the card is back, whoever signs in next", async () => {
+    await openWithTalk();
+    pushState({ status: "needs_rejoin", reason: "This machine was removed from the account." });
+    await screen.findByRole("heading", { name: "Sign in" });
+    await waitFor(() => expect(api.agentReset).toHaveBeenCalledTimes(1));
+    expect(api.accountLogout).not.toHaveBeenCalled();
+    pushState(joined);
+    await waitFor(() => expect(rail()).toBeTruthy());
+    expect(screen.queryByText("the last user's words")).toBeNull();
+  });
+
+  /** The open app with a conversation in Arzak's pane AND its question
+   *  card up — the last user left Arzak waiting for an answer. */
+  const openWithQuestion = async () => {
+    await openWithTalk();
+    act(() =>
+      emit("assistant://confirm", {
+        id: 7,
+        question: "Delete the old backup folder?",
+        detail: "It holds 12 GB and nothing uses it",
+      }),
+    );
+    const card = await screen.findByRole("alertdialog", { name: "Delete the old backup folder?" });
+    expect(card.textContent).toContain("It holds 12 GB and nothing uses it");
+  };
+
+  it("the last user's question goes with their conversation: after a sign-out the next user has no card to answer (0.21.0)", async () => {
+    await openWithQuestion();
+    fireEvent.click(screen.getByRole("button", { name: "Config" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Sign out someone" }));
+    pushState(notJoined);
+    await screen.findByRole("heading", { name: "Sign in" });
+    await waitFor(() => expect(api.agentReset).toHaveBeenCalledTimes(1));
+    pushState(joined);
+    await waitFor(() => expect(rail()).toBeTruthy());
+    // Neither the question nor its detail is left for whoever signs in next.
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByText(/Delete the old backup folder/)).toBeNull();
+    expect(screen.queryByText(/It holds 12 GB/)).toBeNull();
+  });
+
+  it("Clear in Arzak's pane takes the question card with the conversation — its Yes/No answer nothing afterwards (0.21.0)", async () => {
+    await openWithQuestion();
+    fireEvent.click(
+      within(document.querySelector(".assistant-head") as HTMLElement).getByRole("button", { name: "Clear" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(screen.queryByText(/It holds 12 GB/)).toBeNull();
+    expect(screen.queryByText("the last user's words")).toBeNull();
+    expect(api.accountLogout).not.toHaveBeenCalled();
   });
 });

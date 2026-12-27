@@ -21,6 +21,7 @@ import {
 } from "@testing-library/react";
 import { HumanRoomConversation } from "../components/HumanRoomConversation";
 import { MachinesRail } from "../components/MachinesRail";
+import type { AssistantBinding } from "../hooks/useAssistant";
 import { useHumanRooms, type HumanRoomsBinding } from "../hooks/useHumanRooms";
 import { api } from "../ipc";
 import type { HumanRoomMessage, HumanRoomState } from "../types";
@@ -128,6 +129,22 @@ const binding = (over: Partial<HumanRoomsBinding> = {}): HumanRoomsBinding => ({
   ...over,
 });
 
+/** 0.21.0 (the owner: every chat window has a Stop): this machine's own
+ *  Arzak, as the pane takes it for its head's Stop — idle unless a test
+ *  says otherwise. */
+const agent = (over: Partial<AssistantBinding> = {}): AssistantBinding => ({
+  messages: [],
+  status: { configured: true, busy: false },
+  busy: false,
+  stopping: false,
+  confirm: null,
+  answerConfirm: vi.fn(async () => {}),
+  send: vi.fn(async () => {}),
+  stop: vi.fn(async () => {}),
+  reset: vi.fn(async () => {}),
+  ...over,
+});
+
 /** The one sentence for a chat node that could not be started here. */
 const NODE_FAILED = "Room chat couldn't start on this machine.";
 /** ADR-020: nobody can join by hand — a start that failed is tried again
@@ -181,9 +198,10 @@ describe("the rail's chat entry", () => {
 
 describe("HumanRoomConversation", () => {
   it("the header is the title alone — no epoch, no stage word, no member count (the owner's design, 2026-12-19)", () => {
-    const { rerender } = render(<HumanRoomConversation rooms={binding()} onClose={() => {}} />);
+    const { rerender } = render(<HumanRoomConversation assistant={agent()} rooms={binding()} onClose={() => {}} />);
     const head = document.querySelector(".human-room-head") as HTMLElement;
-    expect(head.textContent).toBe("Only Humans ChatRotate keyClearClose");
+    // 0.21.0: Stop, for this machine's own Arzak, sits between Clear and Close.
+    expect(head.textContent).toBe("Only Humans ChatRotate keyClearStopClose");
     expect(screen.queryByText(/epoch/)).toBeNull();
     expect(screen.queryByText("hosting")).toBeNull();
     // The count read "3 members" for an account with one machine: it
@@ -191,16 +209,17 @@ describe("HumanRoomConversation", () => {
     expect(screen.queryByText(/member/)).toBeNull();
     // A rotation changes nothing a person reads here.
     rerender(
-      <HumanRoomConversation rooms={binding({ state: { ...hosting, epoch: 2 } })} onClose={() => {}} />,
+      <HumanRoomConversation assistant={agent()} rooms={binding({ state: { ...hosting, epoch: 2 } })} onClose={() => {}} />,
     );
     expect(document.querySelector(".human-room-head")?.textContent).toBe(
-      "Only Humans ChatRotate keyClearClose",
+      "Only Humans ChatRotate keyClearStopClose",
     );
   });
 
   it("renders incoming lines with the member name and own lines as you", () => {
     render(
       <HumanRoomConversation
+        assistant={agent()}
         rooms={binding({ messages: [message(), message({ mine: true, sender: hosting.my_peer ?? "", body: "hi back" })] })}
         onClose={() => {}}
       />,
@@ -213,7 +232,7 @@ describe("HumanRoomConversation", () => {
 
   it("send forwards the trimmed line to the room", async () => {
     const send = vi.fn(async () => {});
-    render(<HumanRoomConversation rooms={binding({ send })} onClose={() => {}} />);
+    render(<HumanRoomConversation assistant={agent()} rooms={binding({ send })} onClose={() => {}} />);
     fireEvent.change(screen.getByLabelText("Room message"), { target: { value: "  hey  " } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(send).toHaveBeenCalledWith("hey"));
@@ -222,12 +241,13 @@ describe("HumanRoomConversation", () => {
   it("host sees Rotate key; a guest does not", () => {
     const rotate = vi.fn();
     const { rerender } = render(
-      <HumanRoomConversation rooms={binding({ rotate })} onClose={() => {}} />,
+      <HumanRoomConversation assistant={agent()} rooms={binding({ rotate })} onClose={() => {}} />,
     );
     fireEvent.click(screen.getByRole("button", { name: /Rotate key/i }));
     expect(rotate).toHaveBeenCalledTimes(1);
     rerender(
       <HumanRoomConversation
+        assistant={agent()}
         rooms={binding({ state: { ...hosting, we_are_host: false, status: "connected" } })}
         onClose={() => {}}
       />,
@@ -239,21 +259,60 @@ describe("HumanRoomConversation", () => {
     const clear = vi.fn();
     const lines = [message(), message({ mine: true, sender: hosting.my_peer ?? "", body: "hi back" })];
     const { rerender } = render(
-      <HumanRoomConversation rooms={binding({ messages: lines, clearMessages: clear })} onClose={() => {}} />,
+      <HumanRoomConversation assistant={agent()} rooms={binding({ messages: lines, clearMessages: clear })} onClose={() => {}} />,
     );
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
     expect(clear).toHaveBeenCalledTimes(1);
     // Nothing shown: nothing to press.
-    rerender(<HumanRoomConversation rooms={binding({ clearMessages: clear })} onClose={() => {}} />);
+    rerender(<HumanRoomConversation assistant={agent()} rooms={binding({ clearMessages: clear })} onClose={() => {}} />);
     expect((screen.getByRole("button", { name: "Clear" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it("Stop is pressed only while this machine's own Arzak works, and calls ITS stop — the same press its pane's Stop is (0.21.0, the owner)", () => {
+    const stop = vi.fn(async () => {});
+    const show = (assistant: AssistantBinding) => (
+      <HumanRoomConversation assistant={assistant} rooms={binding()} onClose={() => {}} />
+    );
+    const { rerender } = render(show(agent({ stop })));
+    const button = () => screen.getByRole("button", { name: /^Stop|stopping/ }) as HTMLButtonElement;
+    // Idle: Arzak is not working, so there is nothing to stop.
+    expect(button().textContent).toBe("Stop");
+    expect(button().disabled).toBe(true);
+    fireEvent.click(button());
+    expect(stop).not.toHaveBeenCalled();
+    // At work: the button can be pressed, and it is Arzak's own stop.
+    rerender(show(agent({ busy: true, stop })));
+    expect(button().disabled).toBe(false);
+    fireEvent.click(button());
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("from the press the head says \"stopping…\" — until the turn ends", () => {
+    const stop = vi.fn(async () => {});
+    const show = (over: Partial<AssistantBinding>) => (
+      <HumanRoomConversation assistant={agent(over)} rooms={binding()} onClose={() => {}} />
+    );
+    const { rerender } = render(show({ busy: true, stopping: true, stop }));
+    const stopping = screen.getByRole("button", { name: "stopping…" }) as HTMLButtonElement;
+    expect(stopping.textContent).toBe("stopping…");
+    // It cannot be pressed again, and no second Stop is on offer.
+    expect(stopping.disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    fireEvent.click(stopping);
+    expect(stop).not.toHaveBeenCalled();
+    // The turn ended: the word goes, and Stop is idle again.
+    rerender(show({ stop }));
+    expect(screen.queryByRole("button", { name: "stopping…" })).toBeNull();
+    expect((screen.getByRole("button", { name: "Stop" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("the chat is the account's own: the header offers no room word and no leave (ADR-020)", () => {
-    render(<HumanRoomConversation rooms={binding()} onClose={() => {}} />);
+    render(<HumanRoomConversation assistant={agent()} rooms={binding()} onClose={() => {}} />);
     const head = document.querySelector(".human-room-head") as HTMLElement;
     expect(within(head).getAllByRole("button").map((button) => button.textContent)).toEqual([
       "Rotate key",
       "Clear",
+      "Stop",
       "Close",
     ]);
     expect(screen.queryByText(/room word/i)).toBeNull();
@@ -264,6 +323,7 @@ describe("HumanRoomConversation", () => {
   it("compose is disabled until the room is ready", () => {
     render(
       <HumanRoomConversation
+        assistant={agent()}
         rooms={binding({ state: { ...hosting, room: null, status: "searching" } })}
         onClose={() => {}}
       />,
@@ -278,6 +338,7 @@ describe("HumanRoomConversation", () => {
     // machine IS in its account's room.
     render(
       <HumanRoomConversation
+        assistant={agent()}
         rooms={binding({
           state: {
             ...idle,
@@ -305,6 +366,7 @@ describe("HumanRoomConversation", () => {
   it("a node that cannot create its data dir is the same local sentence, with the io error under it", () => {
     render(
       <HumanRoomConversation
+        assistant={agent()}
         rooms={binding({
           state: { ...idle, status: "failed", error: "Access is denied. (os error 5)", room_set: true },
         })}
@@ -319,6 +381,7 @@ describe("HumanRoomConversation", () => {
   it("a failed room without a reason from the node keeps the fallback line", () => {
     render(
       <HumanRoomConversation
+        assistant={agent()}
         rooms={binding({ state: { ...idle, status: "failed", room_set: true } })}
         onClose={() => {}}
       />,
@@ -330,6 +393,7 @@ describe("HumanRoomConversation", () => {
   it("a room that is still connecting keeps its progress line — none of the three sentences", () => {
     render(
       <HumanRoomConversation
+        assistant={agent()}
         rooms={binding({ state: { ...hosting, room: null, status: "searching" } })}
         onClose={() => {}}
       />,
@@ -345,7 +409,7 @@ describe("HumanRoomConversation", () => {
   });
 
   it("before the chat's first state the pane says it is starting — nothing asks for a word", () => {
-    render(<HumanRoomConversation rooms={binding({ state: idle })} onClose={() => {}} />);
+    render(<HumanRoomConversation assistant={agent()} rooms={binding({ state: idle })} onClose={() => {}} />);
     expect(screen.getByText(/chat is starting/i)).toBeTruthy();
     expect(screen.queryByText(/join a room/i)).toBeNull();
     expect(screen.queryByText(NODE_FAILED)).toBeNull();
@@ -354,7 +418,7 @@ describe("HumanRoomConversation", () => {
 
   it("a room that stays not ready gets the 90 s sentence — not one tick before", () => {
     vi.useFakeTimers();
-    render(<HumanRoomConversation rooms={binding({ state: slowRoom })} onClose={() => {}} />);
+    render(<HumanRoomConversation assistant={agent()} rooms={binding({ state: slowRoom })} onClose={() => {}} />);
     // Until then only the progress line.
     expect(screen.getByText(/The chat is connecting…/)).toBeTruthy();
     expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
@@ -373,14 +437,14 @@ describe("HumanRoomConversation", () => {
   it("the 90 s sentence goes once the room is ready", () => {
     vi.useFakeTimers();
     const { rerender } = render(
-      <HumanRoomConversation rooms={binding({ state: slowRoom })} onClose={() => {}} />,
+      <HumanRoomConversation assistant={agent()} rooms={binding({ state: slowRoom })} onClose={() => {}} />,
     );
     act(() => {
       vi.advanceTimersByTime(NINETY_SECONDS);
     });
     expect(screen.getByText(SLOW_SENTENCE)).toBeTruthy();
     // The node reported the room.
-    rerender(<HumanRoomConversation rooms={binding()} onClose={() => {}} />);
+    rerender(<HumanRoomConversation assistant={agent()} rooms={binding()} onClose={() => {}} />);
     expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
     expect(screen.queryByText(/The chat is connecting…/)).toBeNull();
   });
@@ -388,7 +452,7 @@ describe("HumanRoomConversation", () => {
   it("the 90 s sentence goes once the node fails", () => {
     vi.useFakeTimers();
     const show = (state: HumanRoomState) => (
-      <HumanRoomConversation rooms={binding({ state })} onClose={() => {}} />
+      <HumanRoomConversation assistant={agent()} rooms={binding({ state })} onClose={() => {}} />
     );
     const { rerender } = render(show(slowRoom));
     act(() => {
@@ -406,7 +470,7 @@ describe("HumanRoomConversation", () => {
   it("a new wait starts the 90 s over — a status change alone does not", () => {
     vi.useFakeTimers();
     const show = (state: HumanRoomState) => (
-      <HumanRoomConversation rooms={binding({ state })} onClose={() => {}} />
+      <HumanRoomConversation assistant={agent()} rooms={binding({ state })} onClose={() => {}} />
     );
     const { rerender } = render(show(slowRoom));
     act(() => {
@@ -446,7 +510,7 @@ describe("HumanRoomConversation", () => {
 
 describe("HumanRoomConversation on a server without the chat hub (ADR-019)", () => {
   const show = (state: HumanRoomState) => (
-    <HumanRoomConversation rooms={binding({ state })} onClose={() => {}} />
+    <HumanRoomConversation assistant={agent()} rooms={binding({ state })} onClose={() => {}} />
   );
 
   it("the server sentence is there at once, with its one smaller line — and nothing else", () => {
@@ -536,7 +600,7 @@ describe("HumanRoomConversation on a server without the chat hub (ADR-019)", () 
 
 describe("HumanRoomConversation on a room move the account server left for later (ADR-019)", () => {
   const show = (state: HumanRoomState) => (
-    <HumanRoomConversation rooms={binding({ state })} onClose={() => {}} />
+    <HumanRoomConversation assistant={agent()} rooms={binding({ state })} onClose={() => {}} />
   );
 
   it("says so at once, alone: the pane's one sentence, no progress line, composer closed", () => {

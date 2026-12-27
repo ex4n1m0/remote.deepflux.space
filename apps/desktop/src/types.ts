@@ -29,9 +29,10 @@ export interface Settings {
    * stays because Rust still has it — never shown, sent back untouched. */
   allow_remote_agent_instructions: boolean;
   /** ADR-019 step 4: whether another machine's ask may wake this assistant
-   * to act on it. On by default. ADR-020: the hidden safety — the visible
-   * switch is the sender-side "Agent Listens"; this one is not in the
-   * Config form, and the form sends it back untouched. */
+   * to act on it. On by default. ADR-020: the hidden safety — its visible
+   * face was the rail's "Agent Listens" switch, until 0.21.0 took that out
+   * (the owner, 2026-12-26); this one is not in the Config form either,
+   * and the form sends it back untouched. */
   room_agent_instructions: boolean;
   /** ADR-008: automatic update checks (download/install stay explicit
    * presses). Settings toggle, default on. */

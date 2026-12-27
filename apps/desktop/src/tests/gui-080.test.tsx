@@ -1,6 +1,8 @@
 /** 0.8.0 GUI tests: the top menu bar's open/pick behavior (the circle
  * toast and Add-machine item died with ADR-009; Diagnostics and "Trusted
- * machines…" with ADR-020). */
+ * machines…" with ADR-020). 0.21.0: the Config menu's "Sign out ‹user
+ * name›" (the owner: "add the ability to log off and login with different
+ * user name and passwords"). */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MenuBar } from "../components/MenuBar";
@@ -95,5 +97,62 @@ describe("MenuBar (File / Config / Help)", () => {
     expect(labels(screen.getByRole("menu"))).toEqual(["Settings…"]);
     expect(screen.queryByRole("menuitem", { name: /Advanced/ })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: /Trusted machines/ })).toBeNull();
+  });
+
+  /** The bar with somebody signed in — 0.21.0: the Config menu's sign-out.
+   *  (No default for the verb: a test passes none on purpose.) */
+  const barSignedInAs = (userName: string | null | undefined, onSignOut: (() => void) | undefined) =>
+    render(
+      <MenuBar
+        version="0.21.0"
+        onOpenConfig={noop}
+        onAbout={noop}
+        onCheckForUpdates={noop}
+        onQuit={noop}
+        theme="light"
+        onSetTheme={noop}
+        userName={userName}
+        onSignOut={onSignOut}
+      />,
+    );
+
+  it("Config → \"Sign out ‹user name›\" names who is signed in and fires the verb — nothing asks, and the menu closes (0.21.0, the owner)", () => {
+    const onSignOut = vi.fn();
+    barSignedInAs("someone", onSignOut);
+    fireEvent.click(screen.getByRole("button", { name: "Config" }));
+    const menu = screen.getByRole("menu");
+    // Last, under a line of its own: Settings… | a line | the two looks | a line | Sign out.
+    expect(within(menu).getByRole("menuitem", { name: "Sign out someone" })).toBeTruthy();
+    expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Settings…", "Sign out someone"]);
+    expect(within(menu).getAllByRole("menuitemradio").map((item) => item.textContent)).toEqual(["Dark theme", "Light theme"]);
+    expect(within(menu).getAllByRole("separator")).toHaveLength(2);
+    // The press itself is the whole of it: no question comes up.
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Sign out someone" }));
+    expect(onSignOut).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("nobody signed in — no name wired — the Config menu carries no sign-out, and no second line", () => {
+    barSignedInAs(null, noop);
+    fireEvent.click(screen.getByRole("button", { name: "Config" }));
+    const menu = screen.getByRole("menu");
+    expect(within(menu).queryByRole("menuitem", { name: /Sign out/ })).toBeNull();
+    expect(within(menu).getAllByRole("separator")).toHaveLength(1);
+  });
+
+  it("a name with no verb wired draws nothing either — the item is where both are", () => {
+    barSignedInAs("someone", undefined);
+    fireEvent.click(screen.getByRole("button", { name: "Config" }));
+    expect(screen.queryByRole("menuitem", { name: /Sign out/ })).toBeNull();
+  });
+
+  it("a session with no name to show (from before the account) draws the verb alone", () => {
+    const onSignOut = vi.fn();
+    barSignedInAs("", onSignOut);
+    fireEvent.click(screen.getByRole("button", { name: "Config" }));
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Sign out" }));
+    expect(onSignOut).toHaveBeenCalledTimes(1);
   });
 });

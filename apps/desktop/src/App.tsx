@@ -1,12 +1,13 @@
 /** The shell (ADR-020): a simple agent app — one window, three panes. The
- * rail (left) lists the account's machines; the center column is the
- * account's human chat, or — when a machine is picked in the rail — that
- * machine's view: its head (name, online state, Screenshot, Update) and
- * the private chat with the person at it (the owner's design of
- * 2026-12-26: a machine pressed in the rail talks to its PERSON in the
- * middle, and its Arzak is the right pane — the local Arzak shows while
- * the group chat does). Everything configurable lives in the top menu bar
- * (File / Config / Help).
+ * rail (left) lists the account's machines — this computer first, then the
+ * online ones by name, then the offline ones (0.21.0, the owner) — each a
+ * name and an online/offline sign; the center column is the account's human
+ * chat, or — when a machine is picked in the rail — that machine's view:
+ * its head (name, online state, Screenshot, Update, Remove) and the private
+ * chat with the person at it (the owner's design of 2026-12-26: a machine
+ * pressed in the rail talks to its PERSON in the middle, and its Arzak is
+ * the right pane — the local Arzak shows while the group chat does).
+ * Everything configurable lives in the top menu bar (File / Config / Help).
  *
  * ADR-019: the window opens on the account sign-in card and nothing else
  * until the sign-in succeeds (`AccountGate`) — the machine joins the
@@ -42,6 +43,7 @@ import { useUpdate } from "./hooks/useUpdate";
 import { useTheme } from "./hooks/useTheme";
 import { useCommander } from "./hooks/useCommander";
 import { useMachineUpdate } from "./hooks/useMachineUpdate";
+import { useMachineRemove } from "./hooks/useMachineRemove";
 import { api } from "./ipc";
 import { ARZAK, readViewTab, THIS_PC, writeViewTab, type ViewTab } from "./viewTab";
 import { signInGate } from "./state/swarm";
@@ -52,6 +54,9 @@ export default function App() {
   // Stable (a plain state reset): the gate-close effect below calls it.
   const { clearInfo, reload: reloadApp } = app;
   const assistant = useAssistant();
+  // Stable (useCallback on a stable push): the gate-close effect below
+  // calls it.
+  const { reset: resetAssistant } = assistant;
   // ADR-013 P2: the account directory (the website account's machines) —
   // pulled at mount, pushed by the swarm heartbeat thread's 30 s poll.
   const accountDirectory = useAccountDirectory();
@@ -121,25 +126,6 @@ export default function App() {
   // channel the Commander's files travel.
   const [shotBusy, setShotBusy] = useState(false);
   const [shotError, setShotError] = useState<string | null>(null);
-  // ADR-020 "Agent Listens": the account machines whose agent prompts to this
-  // machine's assistant may reach (by installation id). Read once at start;
-  // every toggle returns the list as it is then, so it is never out of step
-  // with what the assistant will be allowed to do.
-  const [listening, setListening] = useState<ReadonlySet<string>>(() => new Set());
-  const [listenError, setListenError] = useState<string | null>(null);
-  useEffect(() => {
-    api
-      .agentListenList()
-      .then((ids) => setListening(new Set(ids)))
-      .catch((e) => setListenError(e instanceof Error ? e.message : String(e)));
-  }, []);
-  const toggleListen = (key: string, on: boolean) => {
-    setListenError(null);
-    api
-      .agentListenSet(key, on)
-      .then((ids) => setListening(new Set(ids)))
-      .catch((e) => setListenError(e instanceof Error ? e.message : String(e)));
-  };
 
   // Shell version for the Settings label; tauri.conf is the single source
   // of truth. jsdom/tests have no Tauri bridge — stays null there.
@@ -159,28 +145,39 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [update.state?.status]);
 
-  // The machine list: the account's machines, one box each. This machine's
-  // own row never becomes a contact — it is the machine the person is at.
+  // The machine list: the account's machines, one box each, in the rail's
+  // order (0.21.0, the owner: online first, each group by name — one list,
+  // so the Commander tabs below take the same). This machine's own row
+  // never becomes a contact — it is the machine the person is at.
   const selfInstallationId = swarm.state?.status === "joined" ? swarm.state.installation_id : null;
-  const machines = accountDirectory.loaded
+  const listed = accountDirectory.loaded
     ? machinesFromAccount(accountDirectory.machines, selectedKey, selfInstallationId)
     : [];
+  // 0.21.0 (the owner, 2026-12-26): the picked computer's Remove — its
+  // press, the line it asks first for an online computer, and the installs
+  // it took out. A computer just removed leaves the list at once: its row
+  // is held out here until the account's list agrees with the removal.
+  const removal = useMachineRemove(
+    listed.find((m) => m.key === selectedKey) ?? null,
+    accountDirectory.machines,
+  );
+  const machines = listed.filter((m) => !removal.removed.has(m.installation));
   // …and it is the rail's FIRST box (the owner's review of 2026-12-19: with
-  // no other machine in the account the rail was an empty box), with a
-  // switch of its own. Its own row of the directory by the same two signs,
-  // else the local device name; its key is its installation id, the one its
-  // switch goes by.
-  const thisMachineName =
+  // no other machine in the account the rail was an empty box). Its own row
+  // of the directory by the same two signs, else the local device name; its
+  // key is its installation id. Online by being here: the person is at it,
+  // so the sign is not read off the list's last-seen for this one.
+  const selfRow =
     accountDirectory.machines.find(
       (m) => m.is_self || (selfInstallationId !== null && m.installation_id === selfInstallationId),
-    )?.label ||
-    app.identity?.device_name ||
-    null;
+    ) ?? null;
+  const thisMachineName = selfRow?.label || app.identity?.device_name || null;
   const thisMachine: MachineRow | null =
     thisMachineName && selfInstallationId
       ? {
           key: selfInstallationId,
           name: thisMachineName,
+          lastSeenAtMs: selfRow?.last_seen_at_ms ?? null,
           online: true,
           active: false,
           installation: selfInstallationId,
@@ -256,6 +253,13 @@ export default function App() {
   // notice line. Only a CLOSE resets (the window mounts on the gate, with
   // nothing to reset — and the view the machine kept must survive until
   // the sign-in opens the app).
+  // 0.21.0 (the owner: "log off and login with different user name and
+  // passwords"): the last account's Arzak conversation goes the same way —
+  // a sign-out is followed by its reset, which on the Rust side stops a
+  // running turn first, so the next user starts empty. It hangs on the
+  // gate CLOSING, not on the logout command's answer: Rust settles a
+  // sign-out before that command's fallible tail, so a rejected promise
+  // can still be a sign-out that happened.
   const wasOpenRef = useRef(false);
   useEffect(() => {
     if (appOpen) {
@@ -268,6 +272,7 @@ export default function App() {
     setHumanRoomOpen(true);
     setView(ARZAK);
     clearInfo();
+    void resetAssistant();
   }, [appOpen]);
   if (gate !== "open") {
     return <AccountGate state={swarm.state} onSignIn={swarm.signIn} onSignUp={swarm.signUp} />;
@@ -280,6 +285,10 @@ export default function App() {
   // plain browser) the chat's own state decides, as before; with neither,
   // the machine page shows.
   const accountSignedIn = swarm.state?.status === "joined" && swarm.state.account !== null;
+  // 0.21.0: the Config menu's "Sign out ‹user name›" names who is signed
+  // in. Nobody is: the item is not drawn. A session from before the account
+  // has no name to show: the verb alone.
+  const userName = swarm.state?.status === "joined" ? (swarm.state.account?.user_name ?? "") : null;
   const roomViewOpen =
     humanRoomOpen &&
     (accountSignedIn ||
@@ -314,6 +323,11 @@ export default function App() {
           onQuit={() => void api.quitApp()}
           theme={theme}
           onSetTheme={setTheme}
+          userName={userName}
+          // The same sign-out the Settings dialog's button makes — there is
+          // no confirmation on either; the reset that follows a sign-out
+          // is the gate-close effect's (above).
+          onSignOut={swarm.signOut}
         />
         <div className="brand">
           <img className="brand-mark" src={mark} alt="" width="50" height="28" />
@@ -349,15 +363,6 @@ export default function App() {
           message={app.commandError}
           hint={null}
           onDismiss={app.clearCommandError}
-        />
-      ) : null}
-      {listenError ? (
-        // ADR-020: a switch that did not turn is said, never silent.
-        <ErrorBanner
-          title="Agent listens"
-          message={listenError}
-          hint="Try again — the machine has to be in this account's list."
-          onDismiss={() => setListenError(null)}
         />
       ) : null}
       {app.lastInfo ? <p className="info-line">{app.lastInfo}</p> : null}
@@ -410,8 +415,6 @@ export default function App() {
             setSelectedKey(key);
             setHumanRoomOpen(false);
           }}
-          listening={listening}
-          onToggleListen={toggleListen}
         />
 
         <section className="center" aria-label="Selected machine" ref={chatRef}>
@@ -419,10 +422,12 @@ export default function App() {
            * chat is mounted from the sign-in on and STAYS mounted while a
            * machine's view shows — hidden, not unmounted, so a switch of
            * view never resets its lines or its draft. The rail's top tile
-           * brings it back; Close puts it away until then. */}
+           * brings it back; Close puts it away until then. Its Stop is the
+           * local Arzak's (0.21.0). */}
           <div className="pane-slot" hidden={!roomViewOpen}>
             <HumanRoomConversation
               rooms={humanRooms}
+              assistant={assistant}
               onClose={() => setHumanRoomOpen(false)}
               filesBlockedBy={filesBlockedBy}
             />
@@ -470,11 +475,47 @@ export default function App() {
                         Update
                       </button>
                     ) : null}
+                    {/* 0.21.0 (the owner, 2026-12-26): take this computer out
+                     * of the account — and it can be added again as soon as
+                     * someone signs in on it. An offline computer goes at
+                     * once; an online one is signed out by it, so one line
+                     * under the head asks first. While that line is up, or
+                     * the command on its way, there is nothing to press. */}
+                    <button
+                      type="button"
+                      className="ghost small danger"
+                      disabled={removal.ask !== "none"}
+                      onClick={removal.remove}
+                      title="Remove this computer from the account — it comes back when someone signs in on it"
+                    >
+                      {removal.ask === "removing" ? "Removing…" : "Remove"}
+                    </button>
                   </div>
                 </div>
                 {shotError ? (
                   <p className="form-error" role="alert">
                     {shotError}
+                  </p>
+                ) : null}
+                {/* 0.21.0: the one line an online computer is asked on its
+                 * way out — Remove, or Keep. */}
+                {removal.ask === "asking" ? (
+                  <div className="machine-remove">
+                    <span role="status">
+                      {`Remove ${selected.name}? It is on, so it signs out. It comes back when someone signs in on it.`}
+                    </span>
+                    <button type="button" className="danger small" onClick={removal.confirm}>
+                      Remove
+                    </button>
+                    <button type="button" className="ghost small" onClick={removal.keep}>
+                      Keep
+                    </button>
+                  </div>
+                ) : null}
+                {/* …and, refused, the account server's own sentence. */}
+                {removal.error ? (
+                  <p className="form-error" role="alert">
+                    {removal.error}
                   </p>
                 ) : null}
                 {/* ADR-026: what the picked machine's order stands at — its own

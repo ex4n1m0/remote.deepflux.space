@@ -8,6 +8,12 @@
  * installation id of one that shares no screen. The backend matches a key
  * without regard to case and keeps the conversation under the lower-cased
  * one, so the event's `peer` (always lower-cased) is compared that way.
+ *
+ * 0.21.0 (the owner, 2026-12-26: every chat window has a Clear and a
+ * Stop): the machine's two panes share this history, so what belongs to
+ * the one thread lives here too — the Stop of the task this window handed
+ * the machine (`stopState`, and `stopLost` once it ran out of time), and
+ * the memory of what a pane Cleared, kept by machine for the app's run.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, CHAT_EVENT } from "../ipc";
@@ -90,6 +96,27 @@ export function isOfMachine(payload: ChatEventPayload, key: string): boolean {
   return payload.peer.toLowerCase() === key.trim().toLowerCase();
 }
 
+/** 0.21.0: where a Stop of the machine's thread stands. One thread, so
+ *  one state for both of its panes. */
+export type ChatStopState =
+  /** None asked, or the last one is over. */
+  | "idle"
+  /** On its way to the backend: no second press — and nothing says it is
+   *  stopping until the backend has taken it. */
+  | "pending"
+  /** Taken, and the thread has not moved since nor run out of time
+   *  (`STOP_REACH_MS`): both panes say "stopping…". */
+  | "stopping";
+
+/** How long a stop the backend took has to reach that machine — and its
+ *  answer to come back. Both can travel by the server's mailbox, which a
+ *  machine empties every 30 s, so this is minutes, not seconds. A machine
+ *  that went off answers nothing at all, and "stopping…" must not outlive
+ *  this. */
+export const STOP_REACH_MS = 150_000;
+
+const NO_LINES: ReadonlySet<number> = new Set();
+
 export interface ChatBinding {
   lines: ChatLine[];
   sending: boolean;
@@ -99,6 +126,27 @@ export interface ChatBinding {
    * by the backend, and the reason is thrown. */
   send: (text: string, toAgent?: boolean) => Promise<void>;
   refresh: () => Promise<void>;
+  /** 0.21.0 (the owner, 2026-12-26: every chat window has a Stop): end
+   * the task this window handed that machine — its agent's answer is still
+   * awaited. Rejects with the backend's sentence when it refused, for the
+   * pane that pressed to say; a refused stop is never "stopping". */
+  stop: () => Promise<void>;
+  stopState: ChatStopState;
+  /** A taken stop ran out of `STOP_REACH_MS` with the thread not having
+   *  moved. Nothing says "stopping…" then, Stop can be pressed again, and
+   *  the panes say "‹name› did not answer the stop." — until the thread
+   *  moves or Stop is pressed again. */
+  stopLost: boolean;
+  /** 0.21.0: the ids of the lines this window cleared out of the
+   *  machine's panes — the view alone, as the group chat's Clear is. The
+   *  stored history is untouched, and a line that arrives afterwards
+   *  shows. Kept here, by machine, for the app's run: both panes read one
+   *  history (so no pane can empty it), and App keys a pane by its machine
+   *  (so a Clear must outlive a switch of computer — the history is read
+   *  again on the way back, under the same ids). */
+  cleared: ReadonlySet<number>;
+  /** Clear these lines — the ones a pane shows now. */
+  clearView: (lines: ChatLine[]) => void;
 }
 
 export function useChat(key: string | null): ChatBinding {
@@ -162,5 +210,63 @@ export function useChat(key: string | null): ChatBinding {
     [key, sending],
   );
 
-  return { lines, sending, send, refresh };
+  // The Clears, by machine (see `cleared` on the binding).
+  const [clearedByKey, setClearedByKey] = useState<ReadonlyMap<string, ReadonlySet<number>>>(
+    () => new Map(),
+  );
+  const cleared = (key !== null ? clearedByKey.get(key) : undefined) ?? NO_LINES;
+  const clearView = useCallback(
+    (lines: ChatLine[]) => {
+      if (key === null || lines.length === 0) return;
+      setClearedByKey((prev) =>
+        new Map(prev).set(key, new Set([...(prev.get(key) ?? []), ...lines.map((line) => line.id)])),
+      );
+    },
+    [key],
+  );
+
+  // 0.21.0: the lines a taken Stop was asked against. They are the thread's
+  // still (no line came) exactly while the hook holds the same array —
+  // every change makes a new one — so "stopping…" lasts until the thread
+  // moves. It is entered only once the backend TOOK the stop: refused, the
+  // panes say its sentence and never say "stopping…".
+  const [stopPending, setStopPending] = useState(false);
+  const [takenOn, setTakenOn] = useState<ChatLine[] | null>(null);
+  const [stopRanOut, setStopRanOut] = useState(false);
+  const taken = takenOn !== null && takenOn === lines;
+
+  // A machine that answers nothing leaves the thread still for good: the
+  // word ends by itself, and the panes say the stop did not reach.
+  useEffect(() => {
+    if (!taken || stopRanOut) return;
+    const timer = setTimeout(() => setStopRanOut(true), STOP_REACH_MS);
+    return () => clearTimeout(timer);
+  }, [taken, stopRanOut]);
+
+  const stop = useCallback(async () => {
+    if (!key || stopPending) return;
+    const askedOn = lines;
+    setStopPending(true);
+    try {
+      await api.agentRemoteStop(key);
+    } finally {
+      setStopPending(false);
+    }
+    setTakenOn(askedOn);
+    setStopRanOut(false);
+  }, [key, lines, stopPending]);
+
+  const stopState: ChatStopState = stopPending ? "pending" : taken && !stopRanOut ? "stopping" : "idle";
+
+  return {
+    lines,
+    sending,
+    send,
+    refresh,
+    stop,
+    stopState,
+    stopLost: taken && stopRanOut,
+    cleared,
+    clearView,
+  };
 }

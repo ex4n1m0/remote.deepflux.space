@@ -7,7 +7,8 @@
  * agent is ready once this machine is signed in. ADR-030: a turn posts
  * everything — the model's thinking, its words while working, and each
  * tool's real input and output — as it happens (the owner's ruling of
- * 2026-12-26: no generic titles). */
+ * 2026-12-26: no generic titles). 0.21.0: the head carries the pane's
+ * Clear and Stop (the owner: every chat window has both). */
 import { useEffect, useRef, useState, type Ref } from "react";
 import type { AssistantBinding } from "../hooks/useAssistant";
 import { Icon } from "./Icon";
@@ -193,6 +194,31 @@ export function AssistantPanel({ assistant, ref }: { assistant: AssistantBinding
     <aside className="assistant" aria-label="Arzak" ref={ref}>
       <header className="assistant-head">
         <span className="assistant-title">Arzak</span>
+        {/* 0.21.0 (the owner, 2026-12-26: every chat window has a Clear and
+            a Stop). Clear is the conversation's reset — on the Rust side it
+            stops a running turn first — and stands here alone (it was the
+            composer's ✕). Stop ends the turn that is running, so it can be
+            pressed only while one is, and says it is stopping until that
+            turn ends. */}
+        <div className="row">
+          <button
+            type="button"
+            className="ghost small"
+            onClick={() => void assistant.reset()}
+            title="Clear the conversation"
+          >
+            Clear
+          </button>
+          <button
+            type="button"
+            className="ghost small"
+            disabled={!assistant.busy || assistant.stopping}
+            onClick={() => void assistant.stop()}
+            title="Stop Arzak's work"
+          >
+            {assistant.stopping ? "stopping…" : "Stop"}
+          </button>
+        </div>
       </header>
 
       {assistant.confirm ? (
@@ -307,15 +333,6 @@ export function AssistantPanel({ assistant, ref }: { assistant: AssistantBinding
           aria-label="Message the agent"
         />
         <div className="row compose-actions">
-          <button
-            type="button"
-            className="ghost small icon-btn"
-            onClick={() => void assistant.reset()}
-            title="Clear the conversation"
-            aria-label="Clear the conversation"
-          >
-            <Icon name="x" />
-          </button>
           <button
             type="button"
             className="primary"

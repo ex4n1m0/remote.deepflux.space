@@ -32,8 +32,25 @@ use serde_json::Value;
 /// scan below skips commands that are no longer on the Rust surface.
 const TYPED_ARGUMENT_COMMANDS: [&str; 2] = ["agent_send", "chat_send"];
 
+/// 0.21.0: commands whose arguments are plain named parameters —
+/// `invoke("<cmd>", { name })`, or nothing at all — and not a typed `args:`
+/// struct. Tauri hands a command its arguments under the names it declares,
+/// so a name that differs on either side arrives as nothing (the save-key
+/// bug's shape, one level up). `(command, the file it is declared in, the
+/// names it takes — beyond the `app` handle Tauri injects)`. A new one
+/// fails the tests below until it is listed here.
+const NAMED_ARGUMENT_COMMANDS: [(&str, &str, &[&str]); 3] = [
+    ("agent_stop", "src/agent/mod.rs", &[]),
+    ("agent_remote_stop", "src/commands.rs", &["peer"]),
+    ("account_remove_machine", "src/swarm.rs", &["target"]),
+];
+
+fn manifest_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+}
+
 fn desktop_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    manifest_dir()
         .parent()
         .expect("apps/desktop/src-tauri has a parent")
         .to_path_buf()
@@ -96,6 +113,45 @@ fn frontend_args(ipc_ts: &str) -> Vec<(String, Vec<String>)> {
 
 fn to_value<T: Serialize>(args: T) -> Value {
     serde_json::to_value(args).expect("argument struct serializes")
+}
+
+/// The keys the window sends a command whose arguments are a plain object
+/// — none when it sends nothing at all. `None`: the window does not call
+/// the command.
+fn plain_keys(ipc_ts: &str, cmd: &str) -> Option<Vec<String>> {
+    let marker = format!("invoke(\"{cmd}\"");
+    let at = ipc_ts.find(&marker)?;
+    let rest = ipc_ts[at + marker.len()..].trim_start();
+    if rest.starts_with(')') {
+        return Some(Vec::new());
+    }
+    object_keys_after("{", rest)
+}
+
+/// The parameter names a command declares where it is defined, beyond the
+/// `app` handle Tauri injects: from `fn <command>(` to the parenthesis that
+/// closes its parameters, each one's name.
+fn declared_names(source: &str, command: &str) -> Vec<String> {
+    let marker = format!("fn {command}(");
+    let start = source
+        .find(&marker)
+        .unwrap_or_else(|| panic!("{command} is not declared where this test looks"));
+    let rest = &source[start + marker.len()..];
+    let end = rest.find(')').expect("the parameter list closes");
+    rest[..end]
+        .split(',')
+        .map(str::trim)
+        .filter(|parameter| !parameter.is_empty())
+        .map(|parameter| {
+            parameter
+                .split(':')
+                .next()
+                .unwrap_or(parameter)
+                .trim()
+                .to_owned()
+        })
+        .filter(|name| name != "app")
+        .collect()
 }
 
 /// The keys a typed argument puts on the wire (every field set).
@@ -169,4 +225,66 @@ fn the_scan_reads_both_call_styles() {
             ),
         ]
     );
+}
+
+#[test]
+fn the_plain_scan_reads_an_object_and_nothing() {
+    let ipc_ts = r#"
+  agentStop: (): Promise<void> => invoke("agent_stop"),
+  agentRemoteStop: (peer: string): Promise<void> =>
+    invoke("agent_remote_stop", { peer }),
+  accountRemoveMachine: (target: string): Promise<void> => invoke("account_remove_machine", {target}),
+  gone: (): Promise<void> => invoke("nothing_here"),
+"#;
+    assert_eq!(plain_keys(ipc_ts, "agent_stop"), Some(vec![]));
+    assert_eq!(
+        plain_keys(ipc_ts, "agent_remote_stop"),
+        Some(vec!["peer".to_owned()])
+    );
+    assert_eq!(
+        plain_keys(ipc_ts, "account_remove_machine"),
+        Some(vec!["target".to_owned()])
+    );
+    assert_eq!(plain_keys(ipc_ts, "not_called"), None);
+}
+
+/// 0.21.0 (Rust's side alone): each new command takes exactly the names
+/// the window was promised — the Stop button nothing, a remote stop one
+/// machine, a removal one computer — read from where each is declared.
+#[test]
+fn the_new_commands_take_exactly_the_names_they_declare() {
+    for (command, file, names) in NAMED_ARGUMENT_COMMANDS {
+        let source = std::fs::read_to_string(manifest_dir().join(file))
+            .unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert_eq!(
+            declared_names(&source, command),
+            names,
+            "`{command}` declares these names"
+        );
+        assert!(
+            !TYPED_ARGUMENT_COMMANDS.contains(&command),
+            "`{command}` takes plain parameters, not a typed `args:` struct"
+        );
+    }
+}
+
+/// 0.21.0: the window sends each new command exactly the names it takes.
+/// Both directions are read, neither restated: the names from the command's
+/// own declaration, the keys from the window's own call.
+#[test]
+fn the_window_sends_the_new_commands_the_names_they_take() {
+    let ipc_ts = std::fs::read_to_string(desktop_root().join("src").join("ipc.ts"))
+        .expect("apps/desktop/src/ipc.ts sits beside the Rust crate");
+    for (command, _, names) in NAMED_ARGUMENT_COMMANDS {
+        let sent = plain_keys(&ipc_ts, command).unwrap_or_else(|| {
+            panic!("the scan of ipc.ts must find the `{command}` call; it found none")
+        });
+        let (mut sent, mut names) = (sent, names.to_vec());
+        sent.sort();
+        names.sort();
+        assert_eq!(
+            sent, names,
+            "`{command}`: ipc.ts and the Rust command disagree on the names they exchange"
+        );
+    }
 }

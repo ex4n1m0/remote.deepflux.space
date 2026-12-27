@@ -926,7 +926,8 @@ fn cursor_position() -> Option<(i32, i32)> {
 /// Why an action on this machine's own desktop is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refusal {
-    /// The person braked this turn (Esc pressed three times, ADR-021).
+    /// The person braked this turn — by the stop key, the Stop button,
+    /// Clear, or a machine of the account (ADR-021; 0.21.0).
     Stopped,
     /// The point lies inside a window of this app.
     OwnWindow,
@@ -941,10 +942,9 @@ pub(crate) enum Refusal {
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
-            Self::Stopped => {
-                "not done: the person stopped this turn (Esc pressed 3 times) — do nothing \
-                 more on this machine; answer with what was done so far"
-            }
+            // The brake's own note, read from the brake — never a copy of
+            // it — so it says what stopped the turn (0.21.0).
+            Self::Stopped => return f.write_str(&super::stop::brake_note_text()),
             Self::OwnWindow => {
                 "not done: that point is inside this app's own window — the assistant never \
                  operates its own app. Aim at the window you want to operate"
@@ -2411,6 +2411,37 @@ mod tests {
              this app — the assistant never operates its own app. Take a local screenshot \
              and give the x, y of the pixel to scroll"
         );
+    }
+
+    /// 0.21.0 (the owner): a stopped action's refusal is the brake's own
+    /// note — read from the brake, never a copy — so it says what stopped
+    /// the turn. (The brake is process-wide: the tests that set it run one
+    /// at a time.)
+    #[test]
+    fn a_stopped_action_says_the_brake_s_own_words() {
+        let _one_at_a_time = super::super::stop::BRAKE_TESTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        use super::super::stop::{StopReason, begin_turn, brake};
+        for (reason, words) in [
+            (StopReason::Key, "you pressed Esc 3 times"),
+            (StopReason::Button, "you pressed Stop"),
+            (
+                StopReason::Remote("Laptop".to_owned()),
+                "Laptop stopped it from another computer",
+            ),
+        ] {
+            begin_turn();
+            brake(reason);
+            assert_eq!(
+                Refusal::Stopped.to_string(),
+                format!(
+                    "not done: the person stopped this turn ({words}) — do nothing more on this \
+                     machine; answer with what was done so far"
+                )
+            );
+        }
+        begin_turn();
     }
 
     #[test]

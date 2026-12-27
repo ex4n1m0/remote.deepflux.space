@@ -99,6 +99,85 @@ fn agent_layer_source_never_names_human_chat() {
     );
 }
 
+/// 0.21.0 (the owner, 2026-12-26, revising their 2026-12-19 list): the
+/// per-machine switch of ADR-020 is gone. Every computer of the account
+/// takes the other computers' agents (the owner's ruling of 2026-12-22: all
+/// machines of an account are one owner's), so nothing in the app may keep
+/// a per-machine switch, a command to set one, or a `listens` field on a
+/// machine's row. The compiler already refuses a read of the retired
+/// settings field; this catches the rest — a command re-registered, a row
+/// that still says it, a helper kept — wherever it is in `src`.
+#[test]
+fn no_per_machine_switch_is_left_anywhere() {
+    /// What must not be named above the tests of any file. (A test may
+    /// still name the retired settings key: one proves that a settings file
+    /// which carries it loads as ever.)
+    const GONE: [&str; 4] = [
+        "agent_listens",
+        "agent_listen_set",
+        "agent_listen_list",
+        "\"listens\"",
+    ];
+    let mut violations = Vec::new();
+    let mut files = Vec::new();
+    collect_rs_files(&manifest_src(), &mut files);
+    assert!(files.len() > 10, "did the walk lose the sources?");
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let code = text.split("#[cfg(test)]\nmod tests {").next().unwrap_or("");
+        for (lineno, line) in code.lines().enumerate() {
+            for gone in GONE {
+                if line.contains(gone) {
+                    violations.push(format!("{}:{}: {gone}", path.display(), lineno + 1));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "no per-machine switch is left in the app (0.21.0); found:\n{violations:#?}"
+    );
+}
+
+/// 0.21.0: the ROOM's switch went with the per-machine one — every computer
+/// of an account takes the others' tasks, which is what the website says.
+/// The setting still lives in the store and travels to the window (files
+/// that carry it load as ever, and the window's shape names it), so its
+/// three homes may name it; no gate and no other reader anywhere in `src`.
+#[test]
+fn no_gate_reads_the_room_switch_any_more() {
+    const GONE: [&str; 2] = ["room_agent_instructions", "takes_remote_instructions"];
+    /// Where the setting still lives: the store, the commands that carry it
+    /// to and from the window, and the shape it travels in.
+    const ITS_HOME: [&str; 3] = ["store.rs", "commands.rs", "ipc.rs"];
+    let mut violations = Vec::new();
+    let mut files = Vec::new();
+    collect_rs_files(&manifest_src(), &mut files);
+    assert!(files.len() > 10, "did the walk lose the sources?");
+    for path in files {
+        if ITS_HOME.iter().any(|home| path.ends_with(home)) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let code = text.split("#[cfg(test)]\nmod tests {").next().unwrap_or("");
+        for (lineno, line) in code.lines().enumerate() {
+            for gone in GONE {
+                if line.contains(gone) {
+                    violations.push(format!("{}:{}: {gone}", path.display(), lineno + 1));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "no gate reads the room's switch any more (0.21.0); found:\n{violations:#?}"
+    );
+}
+
 #[test]
 fn agent_tool_names_never_target_rooms() {
     // tool_specs() is the live name universe the assistant advertises; calling
@@ -192,12 +271,16 @@ fn the_agent_layer_reaches_a_direct_message_only_through_its_module() {
             // turn comes (a security review of step 4); and `by_the_chat`,
             // which says whether its ask goes over the room's chat or over
             // the session the tool cannot otherwise reach a machine by.
-            // ADR-020 "Agent Listens" adds two INERT names (2026-12-19):
             // `Address`, the plain row `address_book` already returns (a
-            // helper's signature names it), and `AGENT_LISTENS_OFF`, the
-            // sentence a refused ask is told in. Neither carries an ask, an
-            // answer or a message — the switch itself is read inside
-            // `agent_dm` (`ask` refuses there, whoever calls it).
+            // helper's signature names it), carries nothing. 0.21.0 adds
+            // `send_stop` (the owner: the Stop button and the stop key):
+            // the stop a turn stopped here sends to the machines it handed
+            // work to — it carries a stop and draws no reply, and who may
+            // be sent one is read inside `agent_dm` (`send_stop` refuses
+            // there, whoever calls it). And `GOOD_FOR_ASK`, a plain Duration
+            // and nothing more: how long an ask may be good for, which is how
+            // long the agent layer remembers a stop that came before its
+            // ask's turn (`STOP_REMEMBERED_MS`), so the two cannot drift.
             // Every spelling counts, an import's among them (a security
             // review of step 4): `use crate::agent_dm` or an alias would hide
             // what follows from a search for the path.
@@ -226,7 +309,8 @@ fn the_agent_layer_reaches_a_direct_message_only_through_its_module() {
                         | "still_fresh"
                         | "by_the_chat"
                         | "Address"
-                        | "AGENT_LISTENS_OFF"
+                        | "send_stop"
+                        | "GOOD_FOR_ASK"
                 ) {
                     violations.push(format!(
                         "{}:{}: agent_dm::{name}",

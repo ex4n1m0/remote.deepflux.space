@@ -40,12 +40,22 @@
 //!   `not-taken` are kept and shown — for an ask this machine made to the
 //!   machine that answers, under the key it was made under, and once — and
 //!   wake nothing. Anything else is dropped.
-//! - **The switch:** a machine takes an ask while its
-//!   `room_agent_instructions` setting is on ([`crate::agent::takes_remote_instructions`];
-//!   on by default); off, the ask is answered at once with that reason and
-//!   runs nothing. The machine-wide emergency stop of the assistant applies,
-//!   and a machine may ask at most [`ASKS_PER_PEER`] times in ten minutes; a
-//!   busier one is answered `not-taken`.
+//! - **A stop** (0.21.0, the owner: "the 3x ESC key didn't work to make the
+//!   agent stop"): a direct message of its own role that NAMES the ask it is
+//!   for ([`Wire::for_call`]). It brakes, at the machine that receives it,
+//!   the turn that ask started there — and nothing else: not the sender's
+//!   next turn, nor a turn another machine asked for, never a person's own.
+//!   An ask it names that has not come up for its turn does not run when it
+//!   does. It never wakes an assistant, draws no reply and is kept in no
+//!   conversation; it is good for as long as an ask is, by the receiver's
+//!   own clock ([`stop_fresh`]) — it may travel by the mailbox; at most ten
+//!   a minute are heeded from one machine. One that names no ask, is stale,
+//!   or is over the rate is dropped with no trace.
+//! - **No switch** (0.21.0): every computer of an account takes the others'
+//!   asks — the per-machine switch and the room's are both gone. The
+//!   machine-wide emergency stop of the assistant applies, and a machine may
+//!   ask at most [`ASKS_PER_PEER`] times in ten minutes; a busier one is
+//!   answered `not-taken`.
 //! - **The conversation** is the machine's existing one, under its key.
 
 use std::collections::{HashMap, VecDeque};
@@ -58,8 +68,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
-use crate::agent::By;
 use crate::agent::tools::TurnOrigin;
+use crate::agent::{By, StopLanding};
 use crate::commands::AppServices;
 use crate::human_chat::Ctrl;
 
@@ -74,6 +84,18 @@ struct Made {
     call: String,
     peer: String,
     key: String,
+    /// When it went out from here (Unix ms): an ask is outstanding — a task
+    /// of this machine still running there — until its answer comes, and no
+    /// longer than [`OUTSTANDING_MS`] (0.21.0).
+    sent_at: u64,
+}
+
+/// An ask this machine made that may still be running on the machine it was
+/// made to: its call id, and under which key to stop it (0.21.0).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Outstanding {
+    pub(crate) call: String,
+    pub(crate) key: String,
 }
 
 /// The mark of what this module sends.
@@ -103,6 +125,29 @@ const ASK_CLOCK_GRACE_MS: u64 = 60_000;
 /// A machine may ask this often; a busier one is answered `not-taken`.
 const ASKS_PER_PEER: usize = 12;
 const ASK_WINDOW_MS: u64 = 10 * 60_000;
+/// 0.21.0 (the owner's bound, 2026-12-26): a machine may send at most this
+/// many stops a minute. Beyond it they are ignored — a stop brakes nothing
+/// by flood. The bound is the machine's (its installation id), whatever key
+/// or chat identity it goes by.
+const STOPS_PER_MINUTE: usize = 10;
+const STOP_WINDOW_MS: u64 = 60_000;
+/// What a stop's frame says of how long it is for: a minute, for a stop is
+/// for a turn that runs now. Said as every stop is, and read by no one —
+/// the receiver goes by its own clock and its own rule ([`stop_fresh`]).
+/// Before 0.21.0's review a frame's figure was what decided, and one that
+/// claimed sixteen minutes was honoured for them.
+const STOP_GOOD_MS: u64 = 60_000;
+/// How long an ask stays outstanding — a task of this machine still running
+/// elsewhere — when no answer came to close it.
+const OUTSTANDING_MS: u64 = 10 * 60_000;
+/// The app version from which a machine's agent can be stopped from here: a
+/// stop names its ask ([`Wire::for_call`]), and a build from before carries
+/// no such field and knows no such role.
+const STOP_SINCE: (u64, u64, u64) = (0, 21, 0);
+/// How long a stop may wait for its conversation to open before it is
+/// dropped (nothing is closed: a stop is no ask). Short, for the same
+/// reason as [`STOP_GOOD_MS`].
+const STOP_WAIT: Duration = Duration::from_secs(30);
 /// What a chat identity signs to show which machine it belongs to (tracker
 /// migration 0015): this, then the installation id.
 const OWNERSHIP: &[u8] = b"DeepMulti-chat-own-v1|";
@@ -110,6 +155,9 @@ const OWNERSHIP: &[u8] = b"DeepMulti-chat-own-v1|";
 const ASK: &str = "ask";
 const REPLY: &str = "reply";
 const NOT_TAKEN: &str = "not-taken";
+/// 0.21.0: a stop of the turn the sender asked for. A build from before it
+/// knows three roles and no more, and drops this one as nothing.
+const STOP: &str = "stop";
 
 /// What a direct message is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +165,8 @@ pub(crate) enum Role {
     Ask,
     Reply,
     NotTaken,
+    /// 0.21.0: the sender stops the turn its ask started here.
+    Stop,
 }
 
 impl Role {
@@ -125,14 +175,18 @@ impl Role {
             Self::Ask => ASK,
             Self::Reply => REPLY,
             Self::NotTaken => NOT_TAKEN,
+            Self::Stop => STOP,
         }
     }
 
+    /// A role is read by its exact word; any other is no role of ours — the
+    /// whole message is dropped, never read as an instruction.
     fn from(word: &str) -> Option<Self> {
         match word {
             ASK => Some(Self::Ask),
             REPLY => Some(Self::Reply),
             NOT_TAKEN => Some(Self::NotTaken),
+            STOP => Some(Self::Stop),
             _ => None,
         }
     }
@@ -153,6 +207,10 @@ pub(crate) struct Wire {
     /// its caller waits for the answer ([`fresh`]). Absent: [`ASK_MAX_AGE_MS`]
     /// — what a build before step 4 sends, and always so for a reply.
     pub(crate) good_ms: Option<u64>,
+    /// The call id of the ask a stop is FOR (0.21.0): the turn that ask
+    /// started on the machine the stop goes to, and no other. A stop carries
+    /// it always; nothing else does.
+    pub(crate) for_call: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -166,6 +224,10 @@ struct OnTheWire {
     by: Option<String>,
     #[serde(default)]
     good_ms: Option<u64>,
+    /// Absent on everything but a stop, and then written; nothing else's
+    /// shape changes with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    for_call: Option<String>,
 }
 
 /// A direct message as one line of JSON.
@@ -178,6 +240,7 @@ pub(crate) fn pack(message: &Wire) -> String {
         ts_ms: message.ts_ms,
         by: Some(message.by.as_str().to_owned()),
         good_ms: message.good_ms,
+        for_call: message.for_call.clone(),
     };
     serde_json::to_string(&on_the_wire).expect("a direct message serializes")
 }
@@ -193,8 +256,9 @@ fn is_call(call: &str) -> bool {
 
 /// What arrived — or None when it is not one of ours. ONLY an exact `ask`
 /// from a far side may wake anything: a `reply` or `not-taken` is kept and
-/// shown, and anything else (not JSON, another kind, another role, no call
-/// id) is dropped, never read as an instruction.
+/// shown, a `stop` brakes the turn its sender asked for, and anything else
+/// (not JSON, another kind, another role, no call id) is dropped, never
+/// read as an instruction.
 pub(crate) fn unpack(body: &str) -> Option<Wire> {
     let w = serde_json::from_str::<OnTheWire>(body).ok()?;
     if w.kind != KIND || !is_call(&w.call) {
@@ -207,7 +271,22 @@ pub(crate) fn unpack(body: &str) -> Option<Wire> {
         ts_ms: w.ts_ms,
         by: w.by.as_deref().and_then(By::from).unwrap_or_default(),
         good_ms: w.good_ms,
+        for_call: w.for_call,
     })
+}
+
+/// Whether a stop sent at `ts_ms` is one for now (0.21.0): the RECEIVER's
+/// rule, from the stop's own stamp — exactly as long as an ask is
+/// ([`fresh`], for the longest an ask may be good for), whatever `good_ms`
+/// the frame carries, which is not read. As long as an ask's, because a stop
+/// names its ask ([`Wire::for_call`]) and is handled once: a late one brakes
+/// nothing else, and between two computers on different networks it travels
+/// by the server's mailbox — which a machine empties every thirty seconds —
+/// with its answer coming back the same way. (Good for a minute, with no
+/// tolerance for clocks that differ, a real share of stops was dropped as
+/// old on the way.)
+pub(crate) fn stop_fresh(ts_ms: u64, now_ms: u64) -> bool {
+    fresh(ts_ms, Some(ASK_MAX_AGE_MS), now_ms)
 }
 
 /// Whether an ask sent at `ts_ms` is still one for now: no older than it is
@@ -258,6 +337,10 @@ struct State {
     /// When each machine last asked (its installation id → times), for the
     /// rate: the machine's, whatever key or chat identity it goes by.
     asked: std::sync::Mutex<HashMap<String, VecDeque<u64>>>,
+    /// 0.21.0: when each machine last sent a stop (its installation id →
+    /// times), for the stop's own rate — apart from the asks', so that a
+    /// flood of stops takes no ask's allowance and no ask takes it.
+    stopped: std::sync::Mutex<HashMap<String, VecDeque<u64>>>,
     counter: AtomicU64,
     /// Whether this machine's chat node is up: its identity is said in each
     /// heartbeat only while it is.
@@ -274,6 +357,7 @@ static STATE: std::sync::LazyLock<State> = std::sync::LazyLock::new(|| State {
     refused: std::sync::Mutex::new(VecDeque::new()),
     seen: std::sync::Mutex::new(VecDeque::new()),
     asked: std::sync::Mutex::new(HashMap::new()),
+    stopped: std::sync::Mutex::new(HashMap::new()),
     counter: AtomicU64::new(0),
     node_up: AtomicBool::new(false),
     receiving: std::sync::Mutex::new(()),
@@ -297,6 +381,14 @@ fn new_call() -> String {
 /// Whether a call id names an ask that came over a direct message.
 pub(crate) fn is_dm_call(call: &str) -> bool {
     call.starts_with(CALL_PREFIX)
+}
+
+/// Whether the task a stop NAMES is an id as this module writes them
+/// (`for_call`): a direct message's call id, and no longer than one — the
+/// field is a stranger's to fill, and a frame-sized string is kept in the
+/// stop's memory until it is forgotten (a second security review).
+fn is_a_stop_s_call(call: &str) -> bool {
+    is_dm_call(call) && is_call(call)
 }
 
 /// Remember a call, and say whether it is new. A bounded memory: the oldest
@@ -328,17 +420,37 @@ fn take_from(list: &AskList, call: &str) -> Option<String> {
     Some(list.remove(at)?.1)
 }
 
-/// An ask this machine made — to `peer`, under `key` — so its answer is kept.
+/// An ask this machine made — to `peer`, under `key` — so its answer is kept,
+/// and so that it can be stopped while it is outstanding.
 fn remember_made(call: &str, peer: &str, key: &str) {
     let mut list = STATE.made.lock().unwrap_or_else(|p| p.into_inner());
     list.push_back(Made {
         call: call.to_owned(),
         peer: peer.to_owned(),
         key: key.to_owned(),
+        sent_at: now_ms(),
     });
     while list.len() > REMEMBERED {
         list.pop_front();
     }
+}
+
+/// The asks this machine made to the machine `key` addresses (or, since a
+/// machine may be known by another key since, to the chat identity `peer`)
+/// that may still be running there: unanswered, and sent no longer ago than
+/// [`OUTSTANDING_MS`] (0.21.0). An ask that no answer ever closed is one for
+/// ten minutes, and then is nobody's task; the list itself is left as it is
+/// — an answer to a late ask is still kept for its line.
+fn outstanding(key: &str, peer: Option<&str>, now: u64) -> Vec<Outstanding> {
+    let list = STATE.made.lock().unwrap_or_else(|p| p.into_inner());
+    list.iter()
+        .filter(|made| now.saturating_sub(made.sent_at) <= OUTSTANDING_MS)
+        .filter(|made| made.key == key || Some(made.peer.as_str()) == peer)
+        .map(|made| Outstanding {
+            call: made.call.clone(),
+            key: made.key.clone(),
+        })
+        .collect()
 }
 
 /// The key the ask `call` was made under when it was made to `peer` — and
@@ -368,22 +480,42 @@ fn forget_made(call: &str) {
 /// forgotten.
 fn within_rate(machine: &str, now: u64) -> bool {
     let mut asked = STATE.asked.lock().unwrap_or_else(|p| p.into_inner());
-    asked.retain(|_, times| {
-        times
-            .back()
-            .is_some_and(|at| now.saturating_sub(*at) <= ASK_WINDOW_MS)
+    within_window(&mut asked, machine, now, ASKS_PER_PEER, ASK_WINDOW_MS)
+}
+
+/// 0.21.0: count one stop of the machine `machine` (its installation id),
+/// and say whether it is heeded — the same rule as [`within_rate`], with
+/// the stop's own list and its own bound.
+fn stop_within_rate(machine: &str, now: u64) -> bool {
+    let mut stopped = STATE.stopped.lock().unwrap_or_else(|p| p.into_inner());
+    within_window(&mut stopped, machine, now, STOPS_PER_MINUTE, STOP_WINDOW_MS)
+}
+
+/// [`within_rate`]'s rule, over a list of its own: `limit` a `window_ms` at
+/// the most, counted as they come — the one too many is refused all the
+/// same as the ones before it. A machine that stopped is forgotten.
+fn within_window(
+    times: &mut HashMap<String, VecDeque<u64>>,
+    machine: &str,
+    now: u64,
+    limit: usize,
+    window_ms: u64,
+) -> bool {
+    times.retain(|_, seen| {
+        seen.back()
+            .is_some_and(|at| now.saturating_sub(*at) <= window_ms)
     });
-    let times = asked.entry(machine.to_owned()).or_default();
-    while times
+    let seen = times.entry(machine.to_owned()).or_default();
+    while seen
         .front()
-        .is_some_and(|at| now.saturating_sub(*at) > ASK_WINDOW_MS)
+        .is_some_and(|at| now.saturating_sub(*at) > window_ms)
     {
-        times.pop_front();
+        seen.pop_front();
     }
-    if times.len() >= ASKS_PER_PEER {
+    if seen.len() >= limit {
         return false;
     }
-    times.push_back(now);
+    seen.push_back(now);
     true
 }
 
@@ -652,37 +784,6 @@ pub(crate) struct Address {
     /// holds the room's member list. False: its identity is known and it is
     /// not in the room. None: no proven identity — it cannot be asked.
     pub(crate) in_chat: Option<bool>,
-    /// ADR-020 "Agent Listens": whether the person here turned it on for
-    /// that machine — prompts given to this machine's assistant may reach
-    /// it. Off: no ask goes to it, however it is addressed.
-    pub(crate) listens: bool,
-}
-
-/// ADR-020: what the person is told, here and in a fleet's row, when the
-/// assistant is pointed at a machine whose Agent Listens is off.
-pub(crate) const AGENT_LISTENS_OFF: &str = "Agent Listens is off for that machine here — nothing was sent. Turn it on in the machine list to let prompts reach it.";
-
-/// [`Agent Listens`](Address::listens) as a pure rule over the saved map: on
-/// only where an entry says so. The map holds the machines that are ON; a
-/// machine nobody turned on (and one turned off, whose entry is removed) is
-/// not asked.
-fn is_listening(saved: &std::collections::BTreeMap<String, bool>, installation: &str) -> bool {
-    saved.get(installation).copied().unwrap_or(false)
-}
-
-/// Whether this machine's assistant may ask the machine `installation`
-/// (ADR-020 "Agent Listens", the person's per-machine switch on THIS
-/// machine). Read from the saved settings.
-pub(crate) fn listening(app: &AppHandle, installation: &str) -> bool {
-    let services = app.state::<AppServices>();
-    let saved = services
-        .store
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .settings()
-        .agent_listens
-        .clone();
-    is_listening(&saved, installation)
 }
 
 /// [`Address::in_chat`]'s rule, as a function: nothing to say about a
@@ -696,7 +797,9 @@ fn presence_in_chat(peer: Option<&str>, members: &[String]) -> Option<bool> {
 /// who can be asked, and of who is in the room's chat right now. A machine's
 /// chat identity counts only while it proves it is that machine's — the
 /// rule of [`machine_of_chat`] (`AccountDirectory`), asked of the list as it
-/// is now.
+/// is now. Every one of them may be asked (0.21.0: the per-machine switch
+/// is gone — all machines of an account are one owner's, the owner's ruling
+/// of 2026-12-22).
 pub(crate) fn address_book(app: &AppHandle) -> Vec<Address> {
     let services = app.state::<AppServices>();
     let directory = &services.account_directory;
@@ -708,14 +811,6 @@ pub(crate) fn address_book(app: &AppHandle) -> Vec<Address> {
         .into_iter()
         .map(|member| member.peer)
         .collect();
-    // ADR-020: the person's Agent Listens switches, read once for the list.
-    let listening_for = services
-        .store
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .settings()
-        .agent_listens
-        .clone();
     machines
         .into_iter()
         .map(|machine| {
@@ -724,7 +819,6 @@ pub(crate) fn address_book(app: &AppHandle) -> Vec<Address> {
                     .is_some_and(|room| directory.machine_of_chat(room, peer).is_some())
             });
             let in_chat = presence_in_chat(peer.as_deref(), &members);
-            let listens = is_listening(&listening_for, &machine.installation_id);
             Address {
                 key: machine.key(),
                 code: machine.signaling_device_id.clone(),
@@ -733,7 +827,6 @@ pub(crate) fn address_book(app: &AppHandle) -> Vec<Address> {
                 last_seen_at_ms: machine.last_seen_at_ms,
                 peer,
                 in_chat,
-                listens,
             }
         })
         .collect()
@@ -811,6 +904,7 @@ pub(crate) fn prepare_ask(
         ts_ms: now_ms(),
         by,
         good_ms: Some(good.as_millis() as u64),
+        for_call: None,
     });
     Ok(PreparedAsk {
         key,
@@ -873,18 +967,10 @@ pub(crate) fn ask(
     if crate::chat::imitates_a_refusal(text) {
         return Err(crate::chat::REFUSAL_LOOKALIKE.to_owned());
     }
-    // ADR-020 "Agent Listens": the person decides, machine by machine,
-    // whether prompts to this assistant may reach it. Asked before anything
-    // is made or remembered, so nothing of a refused ask exists anywhere. A
-    // key that is no machine of this room is left to `prepare_ask` to say.
-    let installation = app
-        .state::<AppServices>()
-        .account_directory
-        .machine_by_key(key)
-        .map(|machine| machine.installation_id);
-    if installation.is_some_and(|installation| !listening(app, &installation)) {
-        return Err(AGENT_LISTENS_OFF.to_owned());
-    }
+    // 0.21.0: every machine of the room may be asked — the per-machine
+    // switch that stood here is gone (all machines of an account are one
+    // owner's, the owner's ruling of 2026-12-22). A key that is no machine
+    // of this room is left to `prepare_ask` to say.
     let prepared = prepare_ask(app, key, text, By::Assistant, good)?;
     let call = prepared.call().to_owned();
     let key = prepared.key.clone();
@@ -893,6 +979,9 @@ pub(crate) fn ask(
         not_sent(app, &key, &call, &reason);
         return Err(reason);
     }
+    // 0.21.0: the ask is this turn's — a stop taken here while the turn runs
+    // is sent on for it, at once (`crate::agent`'s stop watcher).
+    app.state::<AppServices>().assistant.ask_sent(&key, &call);
     Ok(call)
 }
 
@@ -910,6 +999,250 @@ pub(crate) fn ask_person(app: &AppHandle, key: &str, text: &str) -> Result<(), S
         return Err(reason);
     }
     Ok(())
+}
+
+/// 0.21.0 (the owner: "the 3x ESC key didn't work to make the agent stop"):
+/// a stop as it travels — the shape of every direct message, under a role of
+/// its own, and naming the ask it is for (`for_call`). Its own call id is
+/// its own: a stop answers no ask and draws no reply, so nothing is ever
+/// matched to it. It carries no text.
+fn stop_wire(by: By, now: u64, for_call: &str) -> Wire {
+    Wire {
+        role: Role::Stop,
+        call: new_call(),
+        text: String::new(),
+        ts_ms: now,
+        by,
+        // Said as every stop is. The receiver goes by its own clock and
+        // that alone ([`stop_fresh`]); the field is read by no one.
+        good_ms: Some(STOP_GOOD_MS),
+        for_call: Some(for_call.to_owned()),
+    }
+}
+
+/// 0.21.0: tell the machine `key` to stop the turn THIS machine's ask
+/// `call` started there — the same way, and under the same authorization,
+/// as an ask: only a machine of this room that proves its chat identity in
+/// the room's list ([`AccountDirectory::machine_by_key`],
+/// [`AccountDirectory::chat_peer_of`]), over the direct conversation an ask
+/// uses. `by` says who stops: a person at this machine (the window's
+/// command), or this machine's assistant whose own turn was stopped here
+/// (`agent`'s stop watcher). That machine brakes the turn of that one ask,
+/// and nothing else — not its next, nor another machine's. Nothing is kept
+/// in the conversation and nothing waits for a reply; a stop whose
+/// conversation does not open in [`STOP_WAIT`] is dropped, never sent late.
+/// Err: what kept it from going out, in words.
+pub(crate) fn send_stop(app: &AppHandle, key: &str, call: &str, by: By) -> Result<(), String> {
+    let services = app.state::<AppServices>();
+    let directory = &services.account_directory;
+    let Some(machine) = directory.machine_by_key(key) else {
+        return Err(format!("{} is not a machine of this room", shown(key)));
+    };
+    if !chat_is_up(&services.human_chat.current().status) {
+        return Err("this machine's room chat is not up yet — try again in a minute".to_owned());
+    }
+    let Some(peer) = directory.chat_peer_of(&machine.key()) else {
+        return Err(
+            "that machine has not joined this room's chat yet — try again in a minute".to_owned(),
+        );
+    };
+    services
+        .human_chat
+        .send(Ctrl::AgentDm {
+            peer,
+            body: pack(&stop_wire(by, now_ms(), call)),
+            // Not an ask: nothing is closed in a conversation when it never
+            // goes out.
+            ask: None,
+            wait: STOP_WAIT,
+        })
+        .map_err(|reason| format!("the room's chat did not take it: {reason}"))
+}
+
+/// What this machine does with a `stop` that arrived (pure core, in the
+/// order it is decided): the bound first — whatever else it is, the
+/// eleventh stop of a minute from one machine is ignored, and it is counted
+/// — then its age, then whether it names an ask at all, and then, against
+/// the turn that runs at this moment, whose ask that is. Only the turn of
+/// the ask it names is braked; an ask of that sender that has not come up
+/// yet does not run when it does; the same stop again is nothing. A
+/// person's own turn and a scheduled task's are nobody's ask, so no machine
+/// stops them; nor does one stop the turn another machine asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopArrival {
+    /// The running turn is the ask's: it is braked.
+    Braked,
+    /// The ask has not come up for its turn: when it does, it is refused.
+    BeforeStart,
+    /// The same stop, again: it was handled once.
+    Silent,
+    TooMany,
+    Stale,
+    /// It names no ask a direct message carries.
+    NoAsk,
+}
+
+fn stop_arrival(
+    within_rate: bool,
+    fresh: bool,
+    names_an_ask: bool,
+    landed: impl FnOnce() -> StopLanding,
+) -> StopArrival {
+    if !within_rate {
+        return StopArrival::TooMany;
+    }
+    if !fresh {
+        return StopArrival::Stale;
+    }
+    if !names_an_ask {
+        return StopArrival::NoAsk;
+    }
+    match landed() {
+        StopLanding::Braked => StopArrival::Braked,
+        StopLanding::BeforeStart => StopArrival::BeforeStart,
+        StopLanding::Silent => StopArrival::Silent,
+    }
+}
+
+/// 0.21.0: a `stop` arrived from the machine `key` (its label is `label`,
+/// what the person here is told). It reaches the assistant's brake and
+/// nothing else: it wakes no assistant, draws no reply and is kept in no
+/// conversation — the turn it ends says itself, in its own error, who
+/// stopped it. `message` is the stop as it was read. Only two stops leave a
+/// trace in the audit (a review finding of 0.21.0: every ignored one wrote a
+/// row, and one machine could turn the file over in an afternoon): one that
+/// braked a turn, here — and one whose ask is refused before it starts,
+/// when it comes up ([`crate::agent::still_stands`]).
+fn stopped_from(app: &AppHandle, key: &str, label: Option<&str>, machine_id: &str, message: &Wire) {
+    let now = now_ms();
+    let services = app.state::<AppServices>();
+    // A label is the machine's own claim: short, on one line, nothing
+    // invisible — and with none, its key.
+    let name = machine_name(key, label);
+    let arrival = stop_arrival(
+        stop_within_rate(machine_id, now),
+        stop_fresh(message.ts_ms, now),
+        message.for_call.as_deref().is_some_and(is_a_stop_s_call),
+        // Whose turn runs is the assistant's to say — and to brake, in one
+        // step: a stop is judged against the turn that runs at this moment,
+        // not one read before it.
+        || {
+            services.assistant.stopped_from(
+                key,
+                message.for_call.as_deref().unwrap_or_default(),
+                &name,
+            )
+        },
+    );
+    // Said on the console, never in the audit: such stops may come without
+    // end, and a row for each would write the audit out of its bounded file.
+    match arrival {
+        StopArrival::Braked => crate::agent::audit_room_stop(app, key, message.by, "ok"),
+        StopArrival::BeforeStart => {
+            eprintln!(
+                "[agent-dm] a stop from {key} for an ask of its not yet come up for its turn — it will not run"
+            )
+        }
+        StopArrival::Silent => {}
+        StopArrival::TooMany => {
+            eprintln!("[agent-dm] a stop from {key} beyond the ten a minute — ignored")
+        }
+        StopArrival::Stale => {
+            eprintln!(
+                "[agent-dm] a stop from {key} older than an ask may be, or from further ahead than five minutes — ignored"
+            )
+        }
+        StopArrival::NoAsk => {
+            eprintln!("[agent-dm] a stop from {key} that names no ask — ignored")
+        }
+    }
+}
+
+/// 0.21.0: the person at this machine stops the tasks it gave the machine
+/// `key` — one stop for every ask of this machine that is still outstanding
+/// there ([`outstanding`]), since a stop names its ask and a machine may run
+/// more than one (a review finding: a stop that named only the computer
+/// braked whatever turn that machine was running). With no ask outstanding
+/// nothing is sent and the person is told so. A machine whose build predates
+/// the stop's field is told of first ([`too_old_to_stop`]), and nothing is
+/// sent to it either.
+pub(crate) fn stop_tasks_of(app: &AppHandle, key: &str) -> Result<(), String> {
+    let services = app.state::<AppServices>();
+    let directory = &services.account_directory;
+    let Some(machine) = directory.machine_by_key(key) else {
+        return Err(format!("{} is not a machine of this room", shown(key)));
+    };
+    let name = machine_name(&machine.key(), machine.label.as_deref());
+    if let Some(why) = too_old_to_stop(&name, machine.app_version.as_deref()) {
+        return Err(why);
+    }
+    let key = machine.key();
+    let peer = directory.chat_peer_of(&key);
+    let asks = outstanding(&key, peer.as_deref(), now_ms());
+    if asks.is_empty() {
+        return Err(format!("{name} is not running a task of yours"));
+    }
+    let mut not_sent = None;
+    for ask in &asks {
+        // Under the machine's key as it is NOW, not the one the ask went
+        // out under: a machine that came to share a device code since, or
+        // stopped sharing one, is found either way (a second review).
+        if let Err(why) = send_stop(app, &key, &ask.call, By::Person) {
+            eprintln!(
+                "[agent-dm] the stop of {} could not be sent: {why}",
+                ask.call
+            );
+            not_sent = Some(why);
+        }
+    }
+    not_sent.map_or(Ok(()), Err)
+}
+
+/// What the person reads for a machine: its label, short and on one line —
+/// or its key with none.
+fn machine_name(key: &str, label: Option<&str>) -> String {
+    label
+        .map(crate::agent::short_label)
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| key.to_owned())
+}
+
+/// An app version as four numbers to compare by — a part it does not name
+/// is nought (`0.21` is `0.21.0`). None for what is not a version as the
+/// apps name theirs ([`crate::swarm::is_app_version`]).
+fn version_numbers(version: &str) -> Option<[u64; 4]> {
+    if !crate::swarm::is_app_version(version) {
+        return None;
+    }
+    let mut numbers = [0u64; 4];
+    for (slot, part) in numbers.iter_mut().zip(version.split('.')) {
+        *slot = part.parse().ok()?;
+    }
+    Some(numbers)
+}
+
+/// Whether the machine `name` can be stopped from here (0.21.0, pure
+/// core): its build must be [`STOP_SINCE`] or later, for a stop names its
+/// ask and a build from before drops the role with no effect — so to it a
+/// stop would go out and nothing would stop. A machine that named no version
+/// is on a build from before the orders, which name none: old. Some: the
+/// sentence the person reads; None: it can be.
+fn too_old_to_stop(name: &str, version: Option<&str>) -> Option<String> {
+    let unknown = "a Deeparzak of an unknown version".to_owned();
+    let runs = match version {
+        Some(text) => match version_numbers(text) {
+            Some(numbers) if numbers >= [STOP_SINCE.0, STOP_SINCE.1, STOP_SINCE.2, 0] => {
+                return None;
+            }
+            Some(_) => format!("Deeparzak {text}"),
+            None => unknown,
+        },
+        None => unknown,
+    };
+    let since = format!("{}.{}.{}", STOP_SINCE.0, STOP_SINCE.1, STOP_SINCE.2);
+    Some(format!(
+        "{name} still runs {runs} — it needs {since} or later to be stopped from here"
+    ))
 }
 
 /// Why an ask of this machine never went out — said in its conversation.
@@ -974,6 +1307,16 @@ pub(crate) fn received(app: AppHandle, peer: String, body: String) {
     // shares no screen: what it is known by here, whatever it shares.
     let key = machine.key();
     match message.role {
+        // 0.21.0: a stop reaches the assistant's brake and nothing else — it
+        // wakes nothing, so it comes before everything below, which is all
+        // about asks.
+        Role::Stop => stopped_from(
+            &app,
+            &key,
+            machine.label.as_deref(),
+            &machine.installation_id,
+            &message,
+        ),
         Role::Reply | Role::NotTaken => {
             // An answer is kept for the ask THIS machine made to the machine
             // that answers, and once — under the key the ask was made under:
@@ -1029,27 +1372,11 @@ pub(crate) fn received(app: AppHandle, peer: String, body: String) {
                 );
                 return;
             }
-            // ADR-019 step 4: the switch. A machine that takes no task from
-            // another machine says so at once — every time, so that no ask
-            // of the twelve a machine may make in ten minutes is left
-            // waiting for an answer that never comes — and runs nothing.
-            // The setting is read here, at the wake (a poisoned store is off).
-            if !crate::agent::takes_remote_instructions(&app) {
-                crate::agent::audit_room_ask(
-                    &app,
-                    &key,
-                    message.by,
-                    "denied: this machine takes no task from other machines",
-                );
-                crate::agent::refuse_instruction(
-                    &app,
-                    &key,
-                    Some(&message.call),
-                    crate::agent::INSTRUCTIONS_OFF_REPLY,
-                    Some(message.by),
-                );
-                return;
-            }
+            // 0.21.0: every computer of an account takes the others' asks —
+            // the room's switch that stood here is gone with the per-machine
+            // one (all machines of an account are one owner's, the owner's
+            // ruling of 2026-12-22). What still keeps an ask from running is
+            // asked when its turn comes (`crate::agent::still_stands`).
             // Who sent it is on the line: a person's ask reads as their
             // message, an assistant's as the assistant's — never as a
             // person's (a review finding of step 4).
@@ -1115,6 +1442,7 @@ pub(crate) fn send_reply(app: &AppHandle, call: &str, text: &str) -> bool {
         // Nothing is sent by a reply; the fields are the ask's.
         by: By::Person,
         good_ms: None,
+        for_call: None,
     });
     match services.human_chat.send(Ctrl::AgentDm {
         peer,
@@ -1140,29 +1468,6 @@ mod tests {
     /// time, or a test's fillers evict another's ids (found by review).
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// ADR-020 "Agent Listens": off is the absence. A machine nobody turned
-    /// on is not listened to — and one turned off (its entry removed) is
-    /// not either; a key is matched whole, never by prefix or case.
-    #[test]
-    fn a_machine_listens_only_where_its_switch_says_so() {
-        let saved = std::collections::BTreeMap::new();
-        assert!(!is_listening(&saved, "install-1"));
-        let saved: std::collections::BTreeMap<String, bool> =
-            [("install-1".to_owned(), true)].into_iter().collect();
-        assert!(is_listening(&saved, "install-1"));
-        assert!(!is_listening(&saved, "install-2"));
-        assert!(!is_listening(&saved, "install-"));
-        assert!(!is_listening(&saved, "INSTALL-1"));
-        // An entry that says false is not listening (the map only ever holds
-        // `true`, and the rule must not depend on that).
-        let off: std::collections::BTreeMap<String, bool> =
-            [("install-1".to_owned(), false)].into_iter().collect();
-        assert!(!is_listening(&off, "install-1"));
-        // The person is told what to do, in one sentence.
-        assert!(AGENT_LISTENS_OFF.starts_with("Agent Listens is off"));
-        assert!(AGENT_LISTENS_OFF.contains("machine list"));
-    }
-
     fn message(role: Role, call: &str, text: &str) -> Wire {
         Wire {
             role,
@@ -1171,6 +1476,7 @@ mod tests {
             ts_ms: 1_760_000_000_000,
             by: By::Person,
             good_ms: None,
+            for_call: None,
         }
     }
 
@@ -1287,6 +1593,546 @@ mod tests {
         }
     }
 
+    /// 0.21.0: a stop is one line of JSON in the shape of every direct
+    /// message, under a role of its own — an id of its own, no text, who
+    /// sent it, how long it is good for, and the ask it NAMES (`for_call`):
+    /// a stop that named only the computer braked the wrong turn (a review
+    /// finding). And a build from before the role drops it with no effect:
+    /// its reader knows three words as roles and no more, and any other word
+    /// is nothing — the same rule that makes this build's reader drop a word
+    /// IT does not know.
+    #[test]
+    fn a_stop_travels_as_it_was_packed_and_a_build_before_it_drops_it() {
+        let asked = "agentdm-1759999999000-4";
+        let stop = stop_wire(By::Assistant, 1_760_000_000_000, asked);
+        assert_eq!(stop.role, Role::Stop);
+        assert!(
+            is_dm_call(&stop.call),
+            "a call id of a direct message's own: it answers no ask"
+        );
+        assert_ne!(stop.call, asked, "its own id, not the ask's");
+        assert!(carries_its_own_id(&stop));
+        assert!(stop.text.is_empty(), "a stop carries no text");
+        assert_eq!(stop.good_ms, Some(STOP_GOOD_MS));
+        assert_eq!(stop.for_call.as_deref(), Some(asked));
+        let packed = pack(&stop);
+        assert!(
+            packed.starts_with("{\"kind\":\"DeepMulti-agent-v1\",\"role\":\"stop\","),
+            "{packed}"
+        );
+        assert!(
+            packed.contains(&format!("\"for_call\":\"{asked}\"")),
+            "it names its ask: {packed}"
+        );
+        assert!(packed.contains("\"text\":\"\""), "{packed}");
+        assert!(packed.contains("\"by\":\"assistant\""), "{packed}");
+        assert!(packed.contains("\"good_ms\":60000"), "{packed}");
+        assert_eq!(unpack(&packed), Some(stop));
+        // Who stops travels with it, as who sent it travels with an ask.
+        let person = unpack(&pack(&stop_wire(By::Person, 7, asked))).expect("a stop");
+        assert_eq!(
+            (person.role, person.by, person.good_ms),
+            (Role::Stop, By::Person, Some(STOP_GOOD_MS))
+        );
+        // Nothing else carries the field, and a frame without it reads as a
+        // stop that names no ask.
+        assert!(
+            pack(&message(Role::Ask, "agentdm-1-0", "x"))
+                .find("for_call")
+                .is_none()
+        );
+        let bare = packed.replace(&format!(",\"for_call\":\"{asked}\""), "");
+        assert_eq!(unpack(&bare).and_then(|w| w.for_call), None, "{bare}");
+        // The reader of a build from before 0.21.0, over what this build
+        // packs: the role's word is not one of its three, so the whole
+        // message reads as nothing, before anything is done with it.
+        fn before(word: &str) -> Option<&str> {
+            matches!(word, ASK | REPLY | NOT_TAKEN).then_some(word)
+        }
+        let read: OnTheWire = serde_json::from_str(&packed).expect("the shape is the old one");
+        assert_eq!(read.role, STOP);
+        assert_eq!(before(&read.role), None, "not a role it knows");
+        assert_eq!(Role::from(STOP), Some(Role::Stop), "this build knows it");
+        // …and that is exactly what this build does with a word it does not
+        // know: dropped, never read as an instruction.
+        assert_eq!(Role::from("orders"), None);
+        assert_eq!(unpack(&packed.replace(STOP, "orders")), None);
+        assert_eq!(STOP, "stop");
+    }
+
+    /// 0.21.0 (a review finding: a frame that claimed sixteen minutes was
+    /// honoured for them): how long a stop is good for is the RECEIVER's
+    /// rule, from the stop's own stamp — the frame's `good_ms` is not read.
+    /// As long as an ask is, for a stop names its ask and is handled once;
+    /// and it must be, for between two computers on different networks a
+    /// stop travels by the server's mailbox, which a machine empties every
+    /// thirty seconds, and its answer comes back the same way.
+    #[test]
+    fn a_stop_is_good_for_as_long_as_the_ask_it_names_by_the_receivers_clock() {
+        const {
+            assert!(STOP_GOOD_MS == 60_000);
+            assert!(ASK_MAX_AGE_MS == 10 * 60_000);
+        }
+        let now = 1_760_000_000_000;
+        assert!(stop_fresh(now, now), "the moment it was sent");
+        // A minute old — the mailbox's own delay — and nine: still one for now.
+        assert!(stop_fresh(now - STOP_GOOD_MS, now));
+        assert!(stop_fresh(now - 9 * 60_000, now));
+        // Ten minutes to the millisecond, and the minute's grace an ask has
+        // (clocks differ) — and no more.
+        assert!(stop_fresh(now - ASK_MAX_AGE_MS, now));
+        assert!(stop_fresh(now - ASK_MAX_AGE_MS - ASK_CLOCK_GRACE_MS, now));
+        assert!(
+            !stop_fresh(now - ASK_MAX_AGE_MS - ASK_CLOCK_GRACE_MS - 1, now),
+            "ten minutes and a minute's grace, and a millisecond"
+        );
+        // A sender whose clock runs ahead is tolerated as an ask's is — to
+        // five minutes — and no further.
+        assert!(stop_fresh(now + 1, now));
+        assert!(stop_fresh(now + ASK_MAX_AHEAD_MS, now));
+        assert!(
+            !stop_fresh(now + ASK_MAX_AHEAD_MS + 1, now),
+            "a stamp from further ahead than an ask's buys nothing"
+        );
+        // The frame's own figure is not what decides: it may say it is good
+        // for ten minutes and be too old all the same …
+        let claimed = Wire {
+            good_ms: Some(u64::MAX),
+            ts_ms: now - ASK_MAX_AGE_MS - ASK_CLOCK_GRACE_MS - 1,
+            ..stop_wire(By::Person, 0, "agentdm-1-0")
+        };
+        assert_eq!(
+            stop_arrival(true, stop_fresh(claimed.ts_ms, now), true, || {
+                StopLanding::Braked
+            }),
+            StopArrival::Stale
+        );
+        // … and say a minute, and be taken at nine.
+        let modest = Wire {
+            good_ms: Some(1),
+            ts_ms: now - 9 * 60_000,
+            ..stop_wire(By::Person, 0, "agentdm-1-0")
+        };
+        assert!(stop_fresh(modest.ts_ms, now));
+    }
+
+    /// 0.21.0 (the owner's bound): ten stops a minute from one machine are
+    /// heeded, and the eleventh is ignored — counted, so the bound does not
+    /// slip; a minute on, the machine may stop again.
+    #[test]
+    fn a_machine_may_stop_ten_times_a_minute_and_no_more() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+        let pal = format!("inst-stop-{}", std::process::id());
+        let now = 1_760_000_000_000;
+        for n in 0..STOPS_PER_MINUTE {
+            assert!(stop_within_rate(&pal, now + n as u64), "stop {n}");
+        }
+        assert!(
+            !stop_within_rate(&pal, now + STOPS_PER_MINUTE as u64),
+            "the eleventh in the minute"
+        );
+        assert!(
+            !stop_within_rate(&pal, now + STOP_WINDOW_MS),
+            "the minute is not over"
+        );
+        assert!(
+            stop_within_rate(&pal, now + STOP_WINDOW_MS + 1),
+            "the window has passed"
+        );
+        const {
+            assert!(STOPS_PER_MINUTE == 10);
+            assert!(STOP_WINDOW_MS == 60_000);
+        }
+        // The rule itself, over a list of its own: each machine's count is
+        // its own, a machine that stopped is forgotten, and the one too
+        // many is not counted.
+        let mut times = HashMap::new();
+        assert!(within_window(&mut times, "a", now, 2, 1_000));
+        assert!(within_window(&mut times, "a", now + 1, 2, 1_000));
+        assert!(!within_window(&mut times, "a", now + 2, 2, 1_000));
+        assert!(
+            within_window(&mut times, "a", now + 1_001, 2, 1_000),
+            "the first is out"
+        );
+        assert!(
+            within_window(&mut times, "b", now + 2, 2, 1_000),
+            "another machine's count is its own"
+        );
+        assert!(within_window(&mut times, "b", now + 3, 2, 1_000));
+        assert_eq!(times["a"].len(), 2, "the refused one was not counted");
+        assert!(within_window(&mut times, "a", now + 10_000, 2, 1_000));
+        assert_eq!(
+            times.keys().collect::<Vec<_>>(),
+            ["a"],
+            "a machine with no stop left in the window is forgotten"
+        );
+    }
+
+    /// 0.21.0: what a machine does with a stop, in its order. The bound
+    /// first, then the age, then whether it names an ask — none of those
+    /// reaches the assistant; then, against the turn that runs at this
+    /// moment, whose ask that is. Only the turn of the ask it NAMES is
+    /// braked; one that came before its ask is remembered for it; the same
+    /// stop again is nothing.
+    #[test]
+    fn a_stop_is_judged_in_its_order_and_brakes_only_the_ask_it_names() {
+        let mut landed = false;
+        let braked = || {
+            landed = true;
+            StopLanding::Braked
+        };
+        assert_eq!(stop_arrival(true, true, true, braked), StopArrival::Braked);
+        assert!(
+            landed,
+            "the assistant was asked whose turn runs — and braked there"
+        );
+        assert_eq!(
+            stop_arrival(true, true, true, || StopLanding::BeforeStart),
+            StopArrival::BeforeStart
+        );
+        assert_eq!(
+            stop_arrival(true, true, true, || StopLanding::Silent),
+            StopArrival::Silent
+        );
+        // Beyond the bound, too old, or naming no ask: no turn is even
+        // looked at.
+        for (within_rate, is_fresh, names, want) in [
+            (false, true, true, StopArrival::TooMany),
+            (false, false, true, StopArrival::TooMany),
+            (true, false, true, StopArrival::Stale),
+            (true, true, false, StopArrival::NoAsk),
+        ] {
+            let mut reached = false;
+            let theirs = || {
+                reached = true;
+                StopLanding::Braked
+            };
+            assert_eq!(stop_arrival(within_rate, is_fresh, names, theirs), want);
+            assert!(!reached, "no turn is looked at, and none is braked");
+        }
+        // The rule under it: a running turn is the ask's only when the
+        // machine that asked is that one, whole, AND the ask is that one,
+        // whole — a stop that named only the computer braked the next turn
+        // of that machine (a review finding).
+        let (sender, call) = ("11275e319b21a48c", "agentdm-1760000000000-1");
+        assert!(crate::agent::remote_stop_applies(
+            Some((sender, call)),
+            sender,
+            call
+        ));
+        assert!(
+            !crate::agent::remote_stop_applies(Some(("abcdef0123456789", call)), sender, call),
+            "another machine's ask"
+        );
+        assert!(
+            !crate::agent::remote_stop_applies(
+                Some((sender, "agentdm-1760000000000-2")),
+                sender,
+                call
+            ),
+            "the same machine's NEXT turn"
+        );
+        assert!(
+            !crate::agent::remote_stop_applies(None, sender, call),
+            "the person's own turn, a scheduled task's — or no turn at all"
+        );
+        assert!(!crate::agent::remote_stop_applies(
+            Some((sender, call)),
+            "11275E319B21A48C",
+            call
+        ));
+        assert!(!crate::agent::remote_stop_applies(
+            Some((sender, call)),
+            sender,
+            "agentdm-1760000000000-10"
+        ));
+    }
+
+    /// 0.21.0: an ask this machine made is outstanding — a task of this
+    /// machine still running there — until its answer comes, or ten minutes
+    /// pass. It is found by the machine's key, or by its chat identity if it
+    /// is known by another key since.
+    #[test]
+    fn an_ask_is_outstanding_until_it_is_answered_or_ten_minutes_pass() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+        const {
+            assert!(OUTSTANDING_MS == 10 * 60_000);
+        }
+        let (call, other) = (tag("outstanding-1"), tag("outstanding-2"));
+        let (peer, key) = ("12D3KooWoutstanding", "abcdef0123456789");
+        let (other_peer, other_key) = ("12D3KooWanother", "11275e319b21a48c");
+        // Stamped first: an ask is remembered with the clock as it is THEN
+        // ([`remember_made`]), so "now" is read after — a test that read it
+        // before passed only while its own next lines ran inside a
+        // millisecond.
+        remember_made(&call, peer, key);
+        remember_made(&other, other_peer, other_key);
+        let now = now_ms();
+        let mine = || Outstanding {
+            call: call.clone(),
+            key: key.to_owned(),
+        };
+        assert_eq!(outstanding(key, None, now), vec![mine()]);
+        assert_eq!(
+            outstanding(other_key, None, now),
+            vec![Outstanding {
+                call: other.clone(),
+                key: other_key.to_owned()
+            }]
+        );
+        // By its chat identity too: a machine may be known by another key
+        // since the ask was made.
+        assert_eq!(outstanding("not-a-machine", Some(peer), now), vec![mine()]);
+        assert!(outstanding("not-a-machine", None, now).is_empty());
+        // Ten minutes to the millisecond, and no longer: then it is nobody's
+        // task.
+        assert_eq!(outstanding(key, None, now + OUTSTANDING_MS), vec![mine()]);
+        assert!(
+            outstanding(key, None, now + OUTSTANDING_MS + 1).is_empty(),
+            "no answer came for ten minutes"
+        );
+        // Its answer closes it — from the machine it was made to, not another.
+        assert!(take_made(&call, "12D3KooWsomeoneelse").is_none());
+        assert_eq!(
+            outstanding(key, None, now),
+            vec![mine()],
+            "still outstanding"
+        );
+        assert_eq!(take_made(&call, peer).as_deref(), Some(key));
+        assert!(
+            outstanding(key, Some(peer), now).is_empty(),
+            "answered: no task of this machine runs there"
+        );
+        // An ask that never went out is nobody's.
+        remember_made(&call, peer, key);
+        forget_made(&call);
+        assert!(outstanding(key, Some(peer), now).is_empty());
+        // …and a late ask is still in the list for its answer's line: only
+        // outstanding-ness ends with the ten minutes.
+        let late = tag("outstanding-late");
+        remember_made(&late, "12D3KooWlate", key);
+        // Read after that stamp too, whatever the clock did meanwhile.
+        let later = now_ms() + OUTSTANDING_MS + 1;
+        assert!(outstanding(key, None, later).is_empty());
+        assert_eq!(take_made(&late, "12D3KooWlate").as_deref(), Some(key));
+    }
+
+    /// 0.21.0: a machine can be stopped from here only from the build whose
+    /// agent takes a stop that names its ask — 0.21.0. An older one, or one
+    /// that named no version (a build from before the orders), is told of in
+    /// the sentence the person reads, and nothing is sent to it: a stop to it
+    /// would go out and stop nothing.
+    #[test]
+    fn a_machine_on_an_older_build_cannot_be_stopped_from_here() {
+        assert_eq!(STOP_SINCE, (0, 21, 0));
+        for current in [
+            "0.21.0", "0.21.1", "0.22.0", "1.0", "0.21", "0.21.0.5", "10.0.0.0",
+        ] {
+            assert_eq!(too_old_to_stop("Laptop", Some(current)), None, "{current}");
+        }
+        for old in ["0.20.9", "0.9", "0.20.99.99"] {
+            assert_eq!(
+                too_old_to_stop("Laptop", Some(old)),
+                Some(format!(
+                    "Laptop still runs Deeparzak {old} — it needs 0.21.0 or later to be \
+                     stopped from here"
+                ))
+            );
+        }
+        let unknown = "Laptop still runs a Deeparzak of an unknown version — it needs 0.21.0 \
+                       or later to be stopped from here";
+        for none in [None, Some("nonsense"), Some(""), Some("1.2.3.4.5")] {
+            assert_eq!(
+                too_old_to_stop("Laptop", none),
+                Some(unknown.to_owned()),
+                "{none:?}"
+            );
+        }
+        // Numbers compare as versions, not as words.
+        assert_eq!(version_numbers("0.21"), Some([0, 21, 0, 0]));
+        assert_eq!(version_numbers("1.2.3.4"), Some([1, 2, 3, 4]));
+        assert_eq!(version_numbers("abc"), None);
+        assert_eq!(version_numbers(""), None);
+        assert!(version_numbers("0.9") < version_numbers("0.21"));
+        assert!(version_numbers("0.21") > version_numbers("0.20.99"));
+        // A machine is named by its label, short — or by its key with none.
+        assert_eq!(machine_name("abcdef0123456789", Some("Laptop")), "Laptop");
+        assert_eq!(
+            machine_name("abcdef0123456789", Some(&"x".repeat(40))),
+            "x".repeat(32)
+        );
+        assert_eq!(machine_name("abcdef0123456789", None), "abcdef0123456789");
+        assert_eq!(
+            machine_name("abcdef0123456789", Some("")),
+            "abcdef0123456789"
+        );
+    }
+
+    /// The file as the app compiles it — everything above its tests.
+    fn code_above_the_tests() -> &'static str {
+        include_str!("agent_dm.rs")
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("the tests are at the end of the file")
+    }
+
+    /// A function's own body, its comments left out.
+    fn body_of(code: &str, opening: &str) -> String {
+        let start = code
+            .find(opening)
+            .unwrap_or_else(|| panic!("\"{opening}\" is gone"));
+        let end = start + code[start..].find("\n}\n").expect("it ends") + 2;
+        code[start..end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 0.21.0 (a review finding: a stop that named only the computer braked
+    /// the wrong turn): the person's stop of another computer asks the build
+    /// first, then sends one stop for every ask of this machine outstanding
+    /// there — and with none, the person is told so and nothing is sent. And
+    /// every ask this machine's ASSISTANT sends is recorded on its turn, so
+    /// a stop taken here is sent on for it. (Read as text: running them
+    /// needs the app.)
+    #[test]
+    fn the_person_s_stop_goes_one_to_every_outstanding_ask_and_only_past_the_version() {
+        let code = code_above_the_tests();
+        let stop = body_of(code, "fn stop_tasks_of(");
+        let at = |what: &str| {
+            stop.find(what)
+                .unwrap_or_else(|| panic!("\"{what}\" is not in stop_tasks_of"))
+        };
+        assert!(
+            at("too_old_to_stop(") < at("outstanding("),
+            "the build is asked before anything is looked up"
+        );
+        assert!(
+            at("outstanding(") < at("for ask in &asks"),
+            "and the outstanding asks before any stop goes out"
+        );
+        assert!(
+            at("is not running a task of yours") < at("for ask in &asks"),
+            "with none, nothing is sent"
+        );
+        // Under the machine's key as it is now, not the ask's: a machine
+        // that came to share a device code since is found all the same.
+        assert!(stop.contains("send_stop(app, &key, &ask.call, By::Person)"));
+        assert!(!stop.contains("send_stop(app, &ask.key"));
+        assert!(
+            !stop.contains("audit_room_stop("),
+            "a stop sent is no arrival"
+        );
+        // Every ask the assistant sends is its turn's, recorded once it went
+        // out; a person's box asks for itself and is no turn's.
+        let ask = body_of(code, "fn ask(");
+        let sent = ask.find("send_ask(app, prepared)").expect("it is sent");
+        let recorded = ask.find(".ask_sent(&key, &call)").expect("and recorded");
+        assert!(
+            sent < recorded,
+            "only an ask that went out is the turn's to stop"
+        );
+        assert!(!body_of(code, "fn ask_person(").contains("ask_sent("));
+    }
+
+    /// 0.21.0: a stop wakes nothing and is kept nowhere, and reaches the
+    /// audit in ONE case — the turn of the ask it named was braked (a review
+    /// finding: every ignored stop wrote a row, and one machine could turn
+    /// the 2,000-row file over in an afternoon; an ask refused before it
+    /// starts has its row where it is refused, in `agent`). It is good by the
+    /// receiver's clock alone, and must name an ask of a direct message. And
+    /// no switch is read on the way to an ask. (Read from this file as text:
+    /// running them needs the app.)
+    #[test]
+    fn a_stop_brakes_and_audits_only_the_turn_of_its_ask_and_wakes_nothing() {
+        let source = include_str!("agent_dm.rs");
+        let without_comments = |text: &str| {
+            text.lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let (before, arm_and_rest) = source
+            .split_once("Role::Stop =>")
+            .expect("the arm that reads a stop");
+        assert!(!before.contains("Role::Stop =>"), "one arm, not two");
+        let arm = arm_and_rest
+            .split("Role::Reply | Role::NotTaken =>")
+            .next()
+            .expect("the asks' arms follow");
+        let arm = without_comments(arm);
+        assert_eq!(arm.matches("stopped_from(").count(), 1, "{arm}");
+        // The one function it calls: from its own line to the end of it.
+        let start = source
+            .find("fn stopped_from(")
+            .expect("the function the arm calls");
+        let end = start + source[start..].find("\n}\n").expect("it ends") + 2;
+        let body = without_comments(&source[start..end]);
+        assert!(
+            body.contains(".stopped_from("),
+            "it brakes — or remembers — by the assistant's word"
+        );
+        assert_eq!(
+            body.matches("audit_room_stop(").count(),
+            1,
+            "one way to a row: {body}"
+        );
+        let written = body
+            .split("StopArrival::Braked =>")
+            .nth(1)
+            .expect("the case that is audited");
+        assert!(
+            written
+                .trim_start()
+                .starts_with("crate::agent::audit_room_stop("),
+            "only a stop that braked a turn is written: {written}"
+        );
+        assert!(
+            body.contains("stop_fresh(message.ts_ms, now)"),
+            "by the receiver's clock alone: {body}"
+        );
+        assert!(
+            !body.contains("message.good_ms"),
+            "the frame's own figure is not what decides: {body}"
+        );
+        assert!(
+            body.contains("message.for_call.as_deref().is_some_and(is_a_stop_s_call)"),
+            "and it must name an ask of a direct message, by an id as this module writes them: {body}"
+        );
+        for wake in [
+            "deliver",
+            "send_reply",
+            "send_ask",
+            "prepare_ask",
+            "remember_",
+            "record_",
+            "refuse",
+            "admit(",
+            "push_bounded",
+            "Ctrl::",
+        ] {
+            assert!(!body.contains(wake), "a stop must not {wake}");
+            assert!(!arm.contains(wake), "a stop must not {wake}");
+        }
+        // 0.21.0: no switch stands on the way to an ask — every computer of
+        // an account takes the others' asks.
+        let code = source
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("the tests are at the end of the file");
+        for gone in [
+            "takes_remote_instructions",
+            "INSTRUCTIONS_OFF_REPLY",
+            "room_agent_instructions",
+        ] {
+            assert!(
+                !code.contains(gone),
+                "{gone} is still read on the way to an ask"
+            );
+        }
+    }
+
     /// An ask is one for ten minutes and a minute's grace (clocks differ);
     /// one older, or from further ahead than five minutes, is not.
     #[test]
@@ -1380,6 +2226,18 @@ mod tests {
         assert!(is_dm_call("agentdm-1730000000000-7"));
         assert!(!is_dm_call("fleet-42"));
         assert!(!is_dm_call(""));
+        // The task a stop names must be an id as this module writes them —
+        // the rule every incoming call id already passes ([`is_call`]): a
+        // longer-than-one id, or one with what an id never holds, names no
+        // ask (a second security review: the field is a stranger's to fill,
+        // and it sits in the stop's memory). The bare prefix is a well-formed
+        // id of nobody's: it is taken here and matches no turn.
+        assert!(is_a_stop_s_call("agentdm-1730000000000-7"));
+        assert!(is_a_stop_s_call("agentdm-"));
+        assert!(!is_a_stop_s_call(&format!("agentdm-{}", "1".repeat(64))));
+        assert!(!is_a_stop_s_call("agentdm-1-2\n"));
+        assert!(!is_a_stop_s_call("agentdm-1-2 x"));
+        assert!(!is_a_stop_s_call("fleet-42"));
         // ADR-019 step 4 (a security review finding): an ask that came over
         // a direct message must carry one of these.
         assert!(carries_its_own_id(&message(

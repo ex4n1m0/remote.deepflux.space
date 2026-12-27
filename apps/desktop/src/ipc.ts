@@ -121,18 +121,23 @@ export const api = {
   // ADR-013 P2 account directory: the website account's machines — the
   // rail's machine list (ADR-020: the pairing list is gone).
   accountDirectoryMachines: (): Promise<AccountMachine[]> => invoke("account_directory_machines"),
-
-  // ADR-020 "Agent Listens": the person's per-machine switch on THIS machine
-  // — whether prompts to its assistant may reach that machine's agent. Both
-  // return the installations that listen now, so the window needs no event.
-  agentListenList: (): Promise<string[]> => invoke("agent_listen_list"),
-  agentListenSet: (key: string, on: boolean): Promise<string[]> =>
-    invoke("agent_listen_set", { key, on }),
+  // 0.21.0 (the owner, 2026-12-26): take a computer out of the account from
+  // its own page — and it can be added again as soon as someone signs in on
+  // it. `target` is its installation id, as the update order's is. It
+  // resolves once the account server took it, or rejects with the server's
+  // sentence, which the page shows.
+  accountRemoveMachine: (target: string): Promise<void> => invoke("account_remove_machine", { target }),
 
   // In-app assistant (ADR-005). ADR-020: no configure call — the model key
   // and the model are the account server's, and the app never sees them.
+  // 0.21.0 (the owner: every chat window has a Stop): `agentStop` ends the
+  // turn that is running on THIS machine; `agentRemoteStop` ends the task
+  // this window handed ANOTHER computer — `peer` is that machine's key, the
+  // one its chat goes by.
   agentStatus: (): Promise<AssistantStatus> => invoke("agent_status"),
   agentSend: (text: string): Promise<void> => invoke("agent_send", { args: { text } }),
+  agentStop: (): Promise<void> => invoke("agent_stop"),
+  agentRemoteStop: (peer: string): Promise<void> => invoke("agent_remote_stop", { peer }),
   agentReset: (): Promise<void> => invoke("agent_reset"),
   agentConfirm: (id: number, allow: boolean): Promise<void> =>
     invoke("agent_confirm", { id, allow }),

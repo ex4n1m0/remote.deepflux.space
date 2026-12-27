@@ -23,7 +23,7 @@ import {
   waitingForAnswer,
 } from "../components/AgentChat";
 import { machineTalk, TALK_WAITING } from "../components/machineTalk";
-import { isOfMachine, withLine } from "../hooks/useChat";
+import { isOfMachine, useChat, withLine } from "../hooks/useChat";
 import { api } from "../ipc";
 import type { ChatBinding } from "../hooks/useChat";
 import type { ChatLine } from "../ipc";
@@ -77,9 +77,12 @@ vi.mock("../ipc", () => ({
     agentStatus: vi.fn(async () => {
       throw new Error("no bridge");
     }),
-    // ADR-020 "Agent Listens": no machine listens unless a test says so.
-    agentListenList: vi.fn(async () => []),
-    agentListenSet: vi.fn(async () => []),
+    // 0.21.0: the verbs this release added — Stop here, Stop on another
+    // computer, Remove a computer, and the reset a sign-out is followed by.
+    agentStop: vi.fn(async () => {}),
+    agentRemoteStop: vi.fn(async () => {}),
+    agentReset: vi.fn(async () => {}),
+    accountRemoveMachine: vi.fn(async () => {}),
     accountDirectoryMachines: vi.fn(async () => {
       throw new Error("no bridge");
     }),
@@ -91,7 +94,7 @@ vi.mock("../ipc", () => ({
     }),
     roomsSend: vi.fn(async () => {}),
     roomsRotate: vi.fn(async () => {}),
-    chatHistory: vi.fn(async () => []),
+    chatHistory: vi.fn(async (_code: string): Promise<ChatLine[]> => []),
     chatSend: vi.fn(async () => {}),
     swarmStatus: vi.fn(),
     accountLogin: vi.fn(async () => {}),
@@ -168,6 +171,13 @@ const roomJoined = room({
  * are needed). */
 const installBridge = () => mockIPC(() => null, { shouldMockEvents: true });
 
+/** The agent box on LAPTOP's REAL thread (useChat) — the one hook, as the
+ *  app holds it — for the tests of what that thread remembers. */
+function LiveBox() {
+  const chat = useChat(laptop.signaling_device_id);
+  return <AgentChat name="LAPTOP" chat={chat} />;
+}
+
 beforeEach(() => {
   vi.mocked(api.swarmStatus).mockReset().mockResolvedValue(joined);
   vi.mocked(api.roomsState).mockReset().mockRejectedValue(new Error("no bridge"));
@@ -176,14 +186,21 @@ beforeEach(() => {
   vi.mocked(api.accountLogin).mockReset().mockResolvedValue(undefined);
   vi.mocked(api.accountSignup).mockReset().mockResolvedValue(undefined);
   vi.mocked(api.accountLogout).mockReset().mockResolvedValue(undefined);
+  // 0.21.0: the machine's talk and its Stop start clean in every test —
+  // no history, no stop of the one before.
+  vi.mocked(api.chatHistory).mockReset().mockResolvedValue([]);
+  vi.mocked(api.chatSend).mockReset().mockResolvedValue(undefined);
+  vi.mocked(api.agentRemoteStop).mockReset().mockResolvedValue(undefined);
   installBridge();
 });
 
 afterEach(() => {
   cleanup();
   listeners.clear();
+  // A test that fakes the clock puts it back itself; a test that got stuck
+  // mid-way must not leave it faked for the ones after.
+  vi.useRealTimers();
 });
-
 
 const self: AccountMachine = {
   installation_id: "7Qz2yBhrVbYhAKYbSGGtQpEAxaY1eLoRgu8w1qWqBnFM1",
@@ -223,6 +240,11 @@ describe("AgentChat — a message that could not be sent", () => {
     sending: false,
     send,
     refresh: vi.fn(async () => {}),
+    stop: vi.fn(async () => {}),
+    stopState: "idle" as const,
+    stopLost: false,
+    cleared: new Set<number>(),
+    clearView: vi.fn(),
   });
   const type = (text: string) => {
     const input = screen.getByLabelText("Instruction for their agent") as HTMLInputElement;
@@ -326,6 +348,179 @@ describe("a machine's page in the app (ADR-019 step 3)", () => {
     await screen.findByText(/not answering/);
     // The failure leaves the button as it was: another press is possible.
     expect(screen.getByRole("button", { name: "Screenshot" })).toBeTruthy();
+  });
+
+  it("each pane's head carries Clear and Stop (0.21.0, the owner: every chat window has both)", async () => {
+    await roomApp();
+    const heads = [...document.querySelectorAll(".private-conversation header, .agent-box header")];
+    expect(heads).toHaveLength(2);
+    expect(heads.map((head) => [...head.querySelectorAll("button")].map((button) => button.textContent))).toEqual([
+      ["Clear", "Stop"],
+      ["Clear", "Stop"],
+    ]);
+    // …and nothing else on the page grew: the head's own presses are the
+    // three it had, and Remove.
+    expect(
+      within(document.querySelector(".machine-head") as HTMLElement)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual(["Screenshot", "Remove"]);
+  });
+
+  it("Stop on a machine's page reaches agent_remote_stop with THAT machine's key, from either pane — and both say \"stopping…\" until their answer lands (0.21.0)", async () => {
+    vi.mocked(api.agentRemoteStop).mockClear();
+    await roomApp();
+    const privatePane = () => screen.getByLabelText("Private chat with LAPTOP");
+    const boxStop = () => within(agentBox()!).getByRole("button", { name: /^Stop$|stopping/ }) as HTMLButtonElement;
+    const personStop = () => within(privatePane()).getByRole("button", { name: /^Stop$|stopping/ }) as HTMLButtonElement;
+    // Nothing asked of that machine: nothing to stop, in either pane.
+    expect(boxStop().disabled).toBe(true);
+    expect(personStop().disabled).toBe(true);
+    // An ask goes out — the direct message to their agent…
+    const input = within(agentBox()!).getByLabelText("Instruction for their agent");
+    fireEvent.change(input, { target: { value: "empty the recycle bin" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(api.chatSend).toHaveBeenCalledWith("11275e319b21a48c", "empty the recycle bin", true));
+    expect(screen.getByText(WAITING_ANSWER)).toBeTruthy();
+    expect(boxStop().disabled).toBe(false);
+    expect(personStop().disabled).toBe(false);
+    // …and Stop, pressed in the PRIVATE chat, ends THAT task: one call, by
+    // the machine's key — the one its chat goes by.
+    fireEvent.click(personStop());
+    await waitFor(() => expect(api.agentRemoteStop).toHaveBeenCalledWith("11275e319b21a48c"));
+    expect(vi.mocked(api.agentRemoteStop).mock.calls).toHaveLength(1);
+    expect(vi.mocked(api.agentRemoteStop).mock.calls[0]!.length).toBe(1);
+    // The task is still running: both panes say it is stopping, and
+    // neither offers a second press.
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "stopping…" })).toHaveLength(2));
+    for (const button of screen.getAllByRole("button", { name: "stopping…" })) {
+      expect((button as HTMLButtonElement).disabled).toBe(true);
+    }
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(within(agentBox()!).queryByRole("alert")).toBeNull();
+    // Their answer lands: the word goes with the wait.
+    const peer = laptop.signaling_device_id!.toLowerCase();
+    act(() => emit("engine://chat", { peer, id: 701, ts_ms: 3, sender: "agent", body: "done: freed 3 GB" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "stopping…" })).toBeNull());
+    expect(screen.queryByText(WAITING_ANSWER)).toBeNull();
+    expect(within(agentBox()!).getByText("done: freed 3 GB")).toBeTruthy();
+    expect(boxStop().disabled).toBe(true);
+    expect(api.agentRemoteStop).toHaveBeenCalledTimes(1);
+  });
+
+  it("a Stop the backend refuses is never \"stopping…\": on its way the press only waits, and then the pane that pressed says the backend's sentence (0.21.0)", async () => {
+    let refuse!: (e: unknown) => void;
+    vi.mocked(api.agentRemoteStop).mockReset().mockImplementation(
+      () => new Promise<void>((_resolve, reject) => { refuse = reject; }),
+    );
+    await roomApp();
+    const personStop = () =>
+      within(screen.getByLabelText("Private chat with LAPTOP")).getByRole("button", { name: "Stop" }) as HTMLButtonElement;
+    const boxStop = () => within(agentBox()!).getByRole("button", { name: "Stop" }) as HTMLButtonElement;
+    const input = within(agentBox()!).getByLabelText("Instruction for their agent");
+    fireEvent.change(input, { target: { value: "open Notepad" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(screen.getByText(WAITING_ANSWER)).toBeTruthy());
+    fireEvent.click(boxStop());
+    await waitFor(() => expect(api.agentRemoteStop).toHaveBeenCalledTimes(1));
+    // On its way: neither pane offers a press — and neither says it is
+    // stopping, for the backend has not taken it.
+    expect(screen.queryByRole("button", { name: "stopping…" })).toBeNull();
+    expect(boxStop().disabled).toBe(true);
+    expect(personStop().disabled).toBe(true);
+    // The backend's own sentence — a machine with nothing of ours to stop.
+    await act(async () => { refuse(new Error("LAPTOP is not running a task of yours")); });
+    expect((await within(agentBox()!).findByRole("alert")).textContent).toBe(
+      "LAPTOP is not running a task of yours",
+    );
+    expect(screen.queryByRole("button", { name: "stopping…" })).toBeNull();
+    expect(screen.queryByText(/did not answer/)).toBeNull();
+    expect(screen.getByText(WAITING_ANSWER)).toBeTruthy();
+    // The press is back, in both panes — the ask is still awaited.
+    expect(boxStop().disabled).toBe(false);
+    expect(personStop().disabled).toBe(false);
+  });
+
+  it("a stop the backend took, and that machine answers nothing: \"stopping…\" ends by itself, and one line in each pane says \"LAPTOP did not answer the stop.\" (0.21.0)", async () => {
+    let settle!: () => void;
+    vi.mocked(api.agentRemoteStop).mockReset().mockImplementation(
+      () => new Promise<void>((resolve) => { settle = resolve; }),
+    );
+    await roomApp();
+    const personStop = () =>
+      within(screen.getByLabelText("Private chat with LAPTOP")).getByRole("button", { name: /^Stop$|stopping/ }) as HTMLButtonElement;
+    const boxStop = () => within(agentBox()!).getByRole("button", { name: /^Stop$|stopping/ }) as HTMLButtonElement;
+    const input = within(agentBox()!).getByLabelText("Instruction for their agent");
+    fireEvent.change(input, { target: { value: "open Notepad" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(screen.getByText(WAITING_ANSWER)).toBeTruthy());
+    fireEvent.click(boxStop());
+    await waitFor(() => expect(api.agentRemoteStop).toHaveBeenCalledTimes(1));
+    // The app is up and the ask is out under the real clock; from here only
+    // the stop's own clock runs (it is armed when the backend takes the
+    // stop). It keeps step with the real one, so nothing else in the app
+    // is held up — and the test jumps it ahead.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    try {
+      await act(async () => { settle(); });
+      await waitFor(() => expect(screen.getAllByRole("button", { name: "stopping…" })).toHaveLength(2));
+      // Two minutes on, and that machine has said nothing: still stopping —
+      // the stop and its answer can both travel by the mailbox.
+      act(() => { vi.advanceTimersByTime(120_000); });
+      expect(screen.getAllByRole("button", { name: "stopping…" })).toHaveLength(2);
+      expect(screen.queryByText(/did not answer/)).toBeNull();
+      // Half a minute more, past STOP_REACH_MS: the word is gone by itself,
+      // Stop can be pressed again (the ask is still awaited), and each pane
+      // says it in one line.
+      act(() => { vi.advanceTimersByTime(31_000); });
+      expect(screen.queryByRole("button", { name: "stopping…" })).toBeNull();
+      expect(screen.getAllByText("LAPTOP did not answer the stop.")).toHaveLength(2);
+      expect(within(screen.getByLabelText("Private chat with LAPTOP")).getByText("LAPTOP did not answer the stop.")).toBeTruthy();
+      expect(within(agentBox()!).getByText("LAPTOP did not answer the stop.")).toBeTruthy();
+      expect(screen.getByText(WAITING_ANSWER)).toBeTruthy();
+      expect(boxStop().textContent).toBe("Stop");
+      expect(boxStop().disabled).toBe(false);
+      expect(personStop().disabled).toBe(false);
+      expect(api.agentRemoteStop).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a Clear outlives a switch of computer — pick LAPTOP, Clear, pick PHONE, pick LAPTOP: still empty (0.21.0)", async () => {
+    const phonePeer = "21175e319b21a48d";
+    const phone: AccountMachine = {
+      ...laptop,
+      installation_id: "Ph0nePh0nePh0nePh0nePh0nePh0nePh0nePh0nePh0n",
+      label: "PHONE",
+      signaling_device_id: phonePeer,
+    };
+    // LAPTOP's stored history, the same ids every time it is read.
+    vi.mocked(api.chatHistory).mockReset().mockImplementation(async (code) =>
+      code === laptop.signaling_device_id
+        ? [
+            { id: 901, ts_ms: 1, sender: "user", body: "hi mom" },
+            { id: 902, ts_ms: 2, sender: "to-agent", body: "clean temp files" },
+          ]
+        : [],
+    );
+    await accountApp(roomJoined, [self, laptop, phone]);
+    const pane = () => screen.getByLabelText("Private chat with LAPTOP");
+    const log = () => pane().querySelector(".conversation-log")?.textContent;
+    expect(within(pane()).getByText("hi mom")).toBeTruthy();
+    fireEvent.click(within(pane()).getByRole("button", { name: "Clear" }));
+    expect(log()).toBe("Nothing yet — say hello to the person at LAPTOP.");
+    // Another computer, and back: the history is read again in full…
+    fireEvent.click(within(rail()).getByRole("button", { name: "PHONE" }));
+    await screen.findByRole("heading", { name: "PHONE" });
+    fireEvent.click(within(rail()).getByRole("button", { name: "LAPTOP" }));
+    await screen.findByRole("heading", { name: "LAPTOP" });
+    expect(api.chatHistory).toHaveBeenCalledTimes(3);
+    // …and the Clear still stands: the memory is the machine's, not the pane's.
+    expect(within(pane()).queryByText("hi mom")).toBeNull();
+    expect(log()).toBe("Nothing yet — say hello to the person at LAPTOP.");
+    // …while the box beside it, never cleared, shows its own lines again.
+    expect(within(agentBox()!).getByText("clean temp files")).toBeTruthy();
   });
 
   it("typing in that box reaches chat_send with the agent flag — the direct message", async () => {
@@ -484,7 +679,17 @@ describe("the agent box names who each line is from (ADR-019 step 4)", () => {
     { id: 5, ts_ms: 5, sender: "peer-user", body: "open Notepad" },
     { id: 6, ts_ms: 6, sender: "agent", body: "opened it" },
   ];
-  const chat = { lines, sending: false, send: vi.fn(async () => {}), refresh: vi.fn(async () => {}) };
+  const chat = {
+    lines,
+    sending: false,
+    send: vi.fn(async () => {}),
+    refresh: vi.fn(async () => {}),
+    stop: vi.fn(async () => {}),
+    stopState: "idle" as const,
+    stopLost: false,
+    cleared: new Set<number>(),
+    clearView: vi.fn(),
+  };
 
   it("the assistants' exchange is the box's, each line said to be whose it is", () => {
     const { container } = render(<AgentChat name="STUDY-PC" chat={chat} />);
@@ -530,6 +735,11 @@ describe("the agent box names who each line is from (ADR-019 step 4)", () => {
       sending: false,
       send: vi.fn(async () => {}),
       refresh: vi.fn(async () => {}),
+      stop: vi.fn(async () => {}),
+      stopState: "idle" as const,
+      stopLost: false,
+      cleared: new Set<number>(),
+      clearView: vi.fn(),
     };
     const { container } = render(<AgentChat name="STUDY-PC" chat={closed} />);
     expect([...container.querySelectorAll(".chat-who")].map((who) => who.textContent)).toEqual([
@@ -549,6 +759,11 @@ describe("the box says while this machine waits for an answer (ADR-019 step 4)",
     sending: false,
     send: vi.fn(async () => {}),
     refresh: vi.fn(async () => {}),
+    stop: vi.fn(async () => {}),
+    stopState: "idle" as const,
+    stopLost: false,
+    cleared: new Set<number>(),
+    clearView: vi.fn(),
   });
 
   it("from this machine's own ask until their agent's answer", () => {
@@ -580,6 +795,48 @@ describe("the box says while this machine waits for an answer (ADR-019 step 4)",
       <AgentChat name="STUDY-PC" chat={box([ask, line(2, "peer-agent", "done: freed 2 GB")])} />,
     );
     expect(screen.queryByText(WAITING_ANSWER)).toBeNull();
+  });
+});
+
+/** 0.21.0 (the owner: every chat window has a Clear and a Stop). The Stop
+ *  the two panes of a machine share, and their Clear beside each other, are
+ *  private-chat.test's; these are the box's own Clear — on the REAL thread
+ *  (useChat keeps the memory of what was cleared), as the app shows it. */
+describe("the agent box's Clear (0.21.0)", () => {
+  const line = (id: number, sender: string, body: string): ChatLine => ({ id, ts_ms: id, sender, body });
+  const peer = laptop.signaling_device_id!;
+  const pane = () => screen.getByLabelText("Agent on the remote machine");
+  const ask = line(1, "to-agent", "clean temp files");
+  /** The box on LAPTOP's real thread, its history what the test says. */
+  const open = async (history: ChatLine[]) => {
+    vi.mocked(api.chatHistory).mockReset().mockResolvedValue(history);
+    vi.mocked(api.chatSend).mockReset().mockResolvedValue(undefined);
+    render(<LiveBox />);
+    await screen.findByText(history[0]!.body);
+  };
+
+  it("empties the box's view alone — no verb spent, the history not read again — and a line that arrives afterwards shows", async () => {
+    await open([ask, line(2, "peer-agent", "done: freed 3 GB")]);
+    fireEvent.click(within(pane()).getByRole("button", { name: "Clear" }));
+    expect(pane().querySelector(".conversation-log")?.textContent).toBe("Tell LAPTOP's agent what to do.");
+    // The view only: nothing was sent, nothing stopped, nothing read again.
+    expect(api.chatSend).not.toHaveBeenCalled();
+    expect(api.agentRemoteStop).not.toHaveBeenCalled();
+    expect(api.chatHistory).toHaveBeenCalledTimes(1);
+    // Nothing left to clear: the press waits.
+    expect((within(pane()).getByRole("button", { name: "Clear" }) as HTMLButtonElement).disabled).toBe(true);
+    // A line arrives: it shows — alone.
+    act(() => emit("engine://chat", { peer, id: 3, ts_ms: 3, sender: "agent", body: "anything else?" }));
+    await waitFor(() => expect(pane().querySelectorAll(".chat-msg")).toHaveLength(1));
+    expect(within(pane()).getByText("anything else?")).toBeTruthy();
+  });
+
+  it("a Clear hides the ask — and the box still says it waits, with Stop to press: the wait is the thread's, not the view's", async () => {
+    await open([ask]);
+    fireEvent.click(within(pane()).getByRole("button", { name: "Clear" }));
+    expect(within(pane()).queryByText("clean temp files")).toBeNull();
+    expect(screen.getByText(WAITING_ANSWER)).toBeTruthy();
+    expect((within(pane()).getByRole("button", { name: "Stop" }) as HTMLButtonElement).disabled).toBe(false);
   });
 });
 

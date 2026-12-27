@@ -11,6 +11,7 @@ import { HumanRoomConversation } from "../components/HumanRoomConversation";
 import { EMOJI_CATEGORIES } from "../components/emojiCategories";
 import { RECENT_MAX, rememberRecent, validEmoji } from "../components/chatEmoji";
 import type { HumanRoomState } from "../types";
+import type { AssistantBinding } from "../hooks/useAssistant";
 import type { HumanRoomsBinding } from "../hooks/useHumanRooms";
 
 const hosting: HumanRoomState = {
@@ -38,6 +39,21 @@ const binding = (over: Partial<HumanRoomsBinding> = {}): HumanRoomsBinding => ({
   clearMessages: vi.fn(),
   ...over,
 });
+
+/** 0.21.0: the pane's head has a Stop for this machine's own Arzak, so the
+ *  pane takes its binding. Idle here — the Stop's own tests are in
+ *  human-rooms.test. */
+const assistant: AssistantBinding = {
+  messages: [],
+  status: { configured: true, busy: false },
+  busy: false,
+  stopping: false,
+  confirm: null,
+  answerConfirm: vi.fn(async () => {}),
+  send: vi.fn(async () => {}),
+  stop: vi.fn(async () => {}),
+  reset: vi.fn(async () => {}),
+};
 
 afterEach(cleanup);
 
@@ -136,7 +152,7 @@ describe("the recents", () => {
 
 describe("the picker in the composer", () => {
   it("opens from its button over the log, by groups, a button for every glyph; its button is marked open", () => {
-    render(<HumanRoomConversation rooms={binding()} onClose={() => {}} />);
+    render(<HumanRoomConversation assistant={assistant} rooms={binding()} onClose={() => {}} />);
     expect(emojiButton().getAttribute("aria-expanded")).toBe("false");
     expect(panel()).toBeNull();
     fireEvent.click(emojiButton());
@@ -149,7 +165,7 @@ describe("the picker in the composer", () => {
   });
 
   it("puts the glyph where the caret is, over a selection too, and stays open for the next one", () => {
-    render(<HumanRoomConversation rooms={binding()} onClose={() => {}} />);
+    render(<HumanRoomConversation assistant={assistant} rooms={binding()} onClose={() => {}} />);
     const input = message();
     fireEvent.change(input, { target: { value: "abcd" } });
     input.setSelectionRange(1, 3);
@@ -173,7 +189,7 @@ describe("the picker in the composer", () => {
   });
 
   it("closes on Escape, on a press outside, and on its own button — which is not a press outside", () => {
-    render(<HumanRoomConversation rooms={binding()} onClose={() => {}} />);
+    render(<HumanRoomConversation assistant={assistant} rooms={binding()} onClose={() => {}} />);
     fireEvent.click(emojiButton());
     fireEvent.keyDown(document, { key: "Escape" });
     expect(panel()).toBeNull();
@@ -192,7 +208,7 @@ describe("the picker in the composer", () => {
 
   it("its listeners come off the document with the pane", () => {
     const removed = vi.spyOn(document, "removeEventListener");
-    const { unmount } = render(<HumanRoomConversation rooms={binding()} onClose={() => {}} />);
+    const { unmount } = render(<HumanRoomConversation assistant={assistant} rooms={binding()} onClose={() => {}} />);
     fireEvent.click(emojiButton());
     unmount();
     const types = removed.mock.calls.map(([type]) => type);
@@ -202,22 +218,22 @@ describe("the picker in the composer", () => {
 
   it("goes with the composer when the chat is no longer ready — nothing can be put in a field that cannot send", () => {
     const dropped = { ...hosting, room: null, status: "searching" };
-    const { rerender } = render(<HumanRoomConversation rooms={binding()} onClose={() => {}} />);
+    const { rerender } = render(<HumanRoomConversation assistant={assistant} rooms={binding()} onClose={() => {}} />);
     fireEvent.click(emojiButton());
     expect(panel()).not.toBeNull();
-    rerender(<HumanRoomConversation rooms={binding({ state: dropped })} onClose={() => {}} />);
+    rerender(<HumanRoomConversation assistant={assistant} rooms={binding({ state: dropped })} onClose={() => {}} />);
     expect(panel()).toBeNull();
     expect(emojiButton().getAttribute("aria-expanded")).toBe("false");
     expect(message()).toHaveProperty("disabled", true);
     // Ready again: closed, until asked for.
-    rerender(<HumanRoomConversation rooms={binding()} onClose={() => {}} />);
+    rerender(<HumanRoomConversation assistant={assistant} rooms={binding()} onClose={() => {}} />);
     expect(panel()).toBeNull();
     expect(emojiButton()).toHaveProperty("disabled", false);
   });
 
   it("an emoji rides an ordinary line: Send hands the words and the glyph to the room, nothing else", async () => {
     const send = vi.fn(async (_text: string) => {});
-    render(<HumanRoomConversation rooms={binding({ send })} onClose={() => {}} />);
+    render(<HumanRoomConversation assistant={assistant} rooms={binding({ send })} onClose={() => {}} />);
     const input = message();
     fireEvent.change(input, { target: { value: "hi " } });
     input.setSelectionRange(3, 3);
@@ -230,7 +246,7 @@ describe("the picker in the composer", () => {
 
   it("waits with the composer until the room is ready", () => {
     render(
-      <HumanRoomConversation rooms={binding({ state: { ...hosting, room: null, status: "searching" } })} onClose={() => {}} />,
+      <HumanRoomConversation assistant={assistant} rooms={binding({ state: { ...hosting, room: null, status: "searching" } })} onClose={() => {}} />,
     );
     expect(emojiButton()).toHaveProperty("disabled", true);
     expect(screen.getByRole("button", { name: "Share a file" })).toHaveProperty("disabled", true);

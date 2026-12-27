@@ -85,8 +85,9 @@ describe("SettingsPanel", () => {
     expect(screen.queryByLabelText(/Default viewer scale/)).toBeNull();
     // No screen is shared any more, so the switch is not shown…
     expect(screen.queryByLabelText(/Let family/)).toBeNull();
-    // …and the receiver-side task switches are the hidden safety (ADR-020):
-    // the visible switch is the sender-side "Agent Listens" in the rail.
+  // …and the receiver-side task switches are the hidden safety (ADR-020):
+  // the sender-side "Agent Listens" switch that stood for it in the rail
+  // went in 0.21.0 (the owner), and nothing replaced it here.
     expect(screen.queryByLabelText(/Take tasks from the other machines/)).toBeNull();
     expect(screen.queryByLabelText(/Also take tasks left in this machine's inbox/)).toBeNull();
     // …and nothing is left to choose from a list.

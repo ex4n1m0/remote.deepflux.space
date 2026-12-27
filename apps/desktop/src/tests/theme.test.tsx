@@ -204,7 +204,9 @@ describe("the stylesheet's two themes", () => {
 
   /** The dark theme, every value: the colors the window always had. Held
    *  on 2026-12-20 against the stylesheet from before the themes existed,
-   *  token by token and declaration by declaration. */
+   *  token by token and declaration by declaration. (0.21.0: the four
+   *  switch-pill tokens went with the rail's "on"/"off" switch — nothing
+   *  reads them any more.) */
   const DARK = {
     "--bg": "#0b1120",
     "--panel": "#111a2e",
@@ -219,10 +221,6 @@ describe("the stylesheet's two themes", () => {
     "--progress": "#818cf8",
     "--primary": "#38bdf8",
     "--on-primary": "#06283a",
-    "--pill-on": "#34d399",
-    "--on-pill-on": "#06281c",
-    "--pill-off": "#f87171",
-    "--on-pill-off": "#3b0d0d",
     "--own-bg": "#1d4ed833",
     "--own-line": "#1d4ed866",
     "--error-bg": "#7f1d1d80",
@@ -251,10 +249,6 @@ describe("the stylesheet's two themes", () => {
     "--progress": "var(--text)",
     "--primary": "var(--text)",
     "--on-primary": "var(--bg)",
-    "--pill-on": "#34d399",
-    "--on-pill-on": "#06281c",
-    "--pill-off": "#f87171",
-    "--on-pill-off": "#3b0d0d",
     "--own-bg": "color-mix(in srgb, var(--muted) 14%, var(--bg))",
     "--own-line": "var(--line)",
     "--error-bg": "color-mix(in srgb, var(--bad) 8%, var(--bg))",
@@ -347,6 +341,15 @@ describe("the stylesheet's two themes", () => {
     expect(valueOf(light, "--primary")).toBe("var(--text)");
     expect(valueOf(light, "--on-primary")).toBe("var(--bg)");
     expect(light).toMatch(/color-scheme:\s*light/);
+  });
+
+  it("the rail's online sign is the status color, and the switch's rules are gone with the switch (0.21.0)", () => {
+    // Green while the account saw the computer inside the window; outside
+    // it the dot keeps its own grey (`.dot` reads --muted) — no second color.
+    expect(rules).toMatch(/\.rail-box \.dot\.on \{\s*background: var\(--good\);\s*\}/);
+    expect(rules).not.toMatch(/\.rail-box \.dot\.off/);
+    expect(rules).not.toMatch(/\.rail-switch/);
+    expect(rules).not.toMatch(/--pill-/);
   });
 
   it("what only the light theme needs is keyed to it — the dark theme's rules are untouched", () => {
