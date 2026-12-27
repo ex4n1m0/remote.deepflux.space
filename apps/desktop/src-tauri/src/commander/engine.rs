@@ -1700,6 +1700,27 @@ mod tests {
         )
     }
 
+    /// A settled job whose thread is gone too. A job's state is set a
+    /// moment before its thread writes the last record and exits, and
+    /// `Resume` does nothing while the thread is still there: a test that
+    /// acted in that moment resumed nothing, or read the record before its
+    /// last write (two races that showed in full runs on 2026-12-27, each
+    /// passing alone). A test that acts on a settled job — resumes it,
+    /// drops the engine, reads its record, removes it — waits here first.
+    fn settled_and_gone(engine: &Engine, id: &str) -> Job {
+        let job = wait_for(engine, id, settled);
+        let ctl = Arc::clone(&engine.slot(id).expect("the slot").ctl);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while ctl.running.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "the thread did not stop: {job:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        engine.job(id).expect("the job")
+    }
+
     /// The record's path word (ADR-027): the words this app knows read
     /// back as themselves, a record from before the field reads as none,
     /// and a word from a record of another time — "tunnel" — reads as
@@ -2050,7 +2071,7 @@ mod tests {
             .expect("the job");
         wait_for(&engine, &id, |job| job.done_bytes > 0);
         engine.action(&id, JobAction::Pause).expect("pause");
-        let paused = wait_for(&engine, &id, settled);
+        let paused = settled_and_gone(&engine, &id);
         assert_eq!(paused.state, JobState::Paused, "{paused:?}");
         assert!(dir.exists(&format!("to{SEP}big.bin.deeparzak-{id}.part")));
         // The app was closed and opened: a new engine, the same folder.
@@ -2485,7 +2506,7 @@ mod tests {
             .expect("the job");
         wait_for(&engine, &id, |job| job.state == JobState::Waiting);
         engine.action(&id, JobAction::Pause).expect("pause");
-        assert_eq!(wait_for(&engine, &id, settled).state, JobState::Paused);
+        assert_eq!(settled_and_gone(&engine, &id).state, JobState::Paused);
         engine.action(&id, JobAction::Resume).expect("resume");
         let again = wait_for(&engine, &id, |job| {
             job.state == JobState::Waiting || settled(job)
@@ -2855,7 +2876,7 @@ mod tests {
                 dir.path("to"),
             ))
             .expect("the job");
-        wait_for(&engine, &id, settled);
+        settled_and_gone(&engine, &id);
         let record = std::fs::read(jobs.dir.join(format!("{id}.json"))).expect("the record");
         std::fs::write(jobs.dir.join(format!("{id}.json.tmp")), &record).expect("the temporary");
         let foreign = String::from_utf8(record.clone())
@@ -2901,7 +2922,7 @@ mod tests {
             .expect("the job");
         wait_for(&engine, &id, |job| job.done_bytes > 0);
         engine.action(&id, JobAction::Pause).expect("pause");
-        wait_for(&engine, &id, settled);
+        settled_and_gone(&engine, &id);
         assert!(dir.exists(&format!("to{SEP}big.bin.deeparzak-{id}.part")));
         engine.action(&id, JobAction::Remove).expect("remove");
         assert!(engine.jobs().is_empty());
@@ -2940,7 +2961,7 @@ mod tests {
             job.done_files == 1 && job.done_bytes > 5
         });
         engine.action(&id, JobAction::Pause).expect("pause");
-        wait_for(&engine, &id, settled);
+        settled_and_gone(&engine, &id);
         drop(engine);
         let engine = make_engine(jobs.dir.clone(), Some(src as Arc<dyn Endpoint>), None);
         let loaded = engine.job(&id).expect("still there");
