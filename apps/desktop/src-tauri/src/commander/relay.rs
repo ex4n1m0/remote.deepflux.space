@@ -103,18 +103,22 @@ impl Default for Patience {
 const USER_AGENT: &str = "deeparzak-commander";
 
 /// The account server's ticket-signing keys this app trusts, by key id:
-/// the public halves only. (ADR-025, "Deployment" — key id 1, made for
-/// the 0.17.0 release on 2026-12-21; the private half lives only in the
-/// account server's environment.) Never a key of zero bytes: against
-/// such a "key" a signature made of zeros passes the curve's ordinary
-/// check for about one ticket in four, so [`Ticket::verify`] refuses one
-/// first.
+/// the public halves only. (ADR-025, "Deployment"; ADR-033.) Key id 2,
+/// made on the account server's own machine on 2026-12-27: key id 1 (the
+/// 0.17.0 release, 2026-12-21) had its private half only in the account
+/// server's retired Vercel environment, which gives no stored secret back
+/// — nothing can sign with key id 1 any more, so this app no longer
+/// trusts it. The private half of key id 2 lives only in the account
+/// server's environment on that machine. Never a key of zero bytes:
+/// against such a "key" a signature made of zeros passes the curve's
+/// ordinary check for about one ticket in four, so [`Ticket::verify`]
+/// refuses one first.
 pub const TICKET_KEYS: &[(u8, [u8; 32])] = &[(
-    1,
+    2,
     [
-        0xe7, 0x9e, 0x3e, 0x6e, 0x63, 0x84, 0x13, 0x69, 0xf6, 0xe4, 0x3c, 0x06, 0xf9, 0x34, 0x18,
-        0xd8, 0x19, 0x88, 0x94, 0x37, 0x15, 0xa7, 0x72, 0x4d, 0x9b, 0x31, 0xa1, 0xe2, 0x79, 0xd2,
-        0x77, 0xb6,
+        0x25, 0x8f, 0x4c, 0x2d, 0x19, 0x3e, 0x17, 0x94, 0x51, 0x52, 0x44, 0x6a, 0xe6, 0x06, 0xee,
+        0x9f, 0x91, 0xb3, 0x19, 0x64, 0xbb, 0x27, 0x6b, 0xf2, 0x29, 0x11, 0x31, 0x1b, 0x03, 0x58,
+        0x22, 0xff,
     ],
 )];
 
@@ -2012,6 +2016,20 @@ mod tests {
         assert!(
             TICKET_KEYS.iter().all(|(_, key)| *key != [0u8; 32]),
             "never a zero key in the app's list"
+        );
+        // And each is one this app can check with, under its own id: a key
+        // of the curve (one mis-copied byte can make one that is not).
+        let mut ids: Vec<u8> = TICKET_KEYS.iter().map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        assert!(
+            ids.windows(2).all(|pair| pair[0] != pair[1]),
+            "no id twice in the app's list"
+        );
+        assert!(
+            TICKET_KEYS
+                .iter()
+                .all(|(_, key)| VerifyingKey::from_bytes(key).is_ok()),
+            "every key in the app's list is a key of the curve"
         );
     }
 
