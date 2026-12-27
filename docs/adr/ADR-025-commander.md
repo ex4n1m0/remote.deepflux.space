@@ -548,6 +548,9 @@ end; and a slow uplink tore every large file down at the liveness line.
   the temp file deleted) with `RELAY_TICKET_KEY_ID=1` and
   `RELAY_URL=https://relay.deepflux.space`; the public half is in the
   relay's environment and in the app's `TICKET_KEYS`.
+  *Retired on 2026-12-27 (ADR-033): the account server left Vercel, this
+  key's private half could not be carried over, and the app trusts key
+  id 2 since release 0.22.1.*
 - **The account server**: tracker `8f8a554` (the relay service and the
   ticket route), deployed as production `tracker-7mmz5by34`; the route
   answers 401 `unsigned_request` live (503 would have said "not
