@@ -300,6 +300,48 @@ and run for the first time at the first real removal. The test machine
 could not be used: the second computer was off, and this computer runs the
 owner's own app.
 
-## Release record
+## The release record (0.21.0)
 
-_To be written at the release._
+Released 2026-12-27, 09:31 (+08:00), on the owner's word "Release".
+
+* **App repo, `feat/deepclaw`:** `3e184b9` (the feature, 46 files),
+  `3f62883` (the mailbox check every 60 s — another session's change of
+  2026-12-26, shipped uncommitted inside 0.19.1 and 0.20.0; the owner chose
+  to commit it with this release, so the installer and the pushed source
+  agree), `c6ffa70` (`release 0.21.0`), the tag `v0.21.0` on it.
+* **Installer `Deeparzak-0.21.0-x64-setup.exe`: 7,495,901 bytes, sha256
+  `fb1b51a83576257124e90f6dd931afb7e68bc195027696fb1d76526ffd9d3457`**
+  — built locally with `deeparzak-installer-build.sh` from the working
+  tree, whose compiled sources (`crates`, `apps/desktop`, `Cargo.toml`,
+  `Cargo.lock`) are identical to the tag's. Before anything was
+  published: the built program's version resource reads 0.21.0 and it
+  carries the new stop sentences; the window bundle carries the stop's
+  answer sentence, Sign out and the 150 s wait.
+* **Tracker:** `181291c` (the remove route, revoke's order, the landing's
+  sentences) and `1c03ada` (the manifest) on the release line. **Production
+  `tracker-93mu1h2tn-timedivision.vercel.app`**, aliased to
+  `remote.deepflux.space` and `modelswarm.deepflux.space`. **Rollback
+  point: `tracker-f5eltw3ct-timedivision.vercel.app`** (0.20.0) — `npx
+  vercel rollback tracker-f5eltw3ct-timedivision.vercel.app --scope
+  timedivision`. A 0.21.0 app works on it; only Remove would refuse, its
+  route being absent there. The deploy's own log: 17 migrations, every one
+  skipped as already applied.
+* **Verified from production:** `latest.json` byte-identical to the
+  committed file (2,770 bytes); one whole download at the manifest's own
+  address, 7,495,901 bytes, hash and size equal to the manifest's; the
+  landing names 0.21.0, its installer, size and hash, the Stop and Sign
+  out sentences, and no longer 0.20.0; the 0.19.1 installer a 404 on both
+  of its paths, the 0.20.0 one still served; the remove route refuses an
+  unsigned request with 401, as the update route does (a 404 before the
+  deploy).
+* **Gates on the released tree:** window type check and lint clean,
+  vitest 451/451; Rust format and lint clean, `cargo test --workspace`
+  713/0 (45 ignored) — one more than the feature: the test that this
+  build is new enough to be stopped, which fails a release that forgets
+  the version; tracker type check clean, vitest 530 passed (19 Postgres
+  ones skipped without the database), `next build` clean.
+* **Not verified:** everything the list above the record names — a stop
+  between two real computers, the remove and revoke statements on the
+  production database — and the owner's own screen after the in-app
+  update. On a computer still below 0.21.0 the Stop button says what
+  version it needs and sends nothing.
