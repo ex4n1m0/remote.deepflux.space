@@ -20,7 +20,11 @@
 //! - **Who may send:** a person at this machine, in the private chat pane
 //!   (`chat_send`, the person's arm). `key` is that machine's own (its
 //!   device code, or its installation id while it shares no screen), and
-//!   only a machine of this room: the same identities an ask trusts.
+//!   only a machine of this room: the same identities an ask trusts. Since
+//!   0.22.0 (the website client) also a BROWSER of this room — the owner on
+//!   the website, by its peer id: the same identity an ask trusts, read
+//!   off the account's list by the one rule for both
+//!   ([`crate::account_directory::AccountDirectory::talker_of_chat`]).
 //! - **A frame proves its machine, not the hand at it:** the seal and the
 //!   room's proven identity name the machine a line came from — whether a
 //!   person or that machine's agent typed it, nothing here can tell. The
@@ -36,13 +40,15 @@
 //!   line on both machines.
 //! - **The conversation** is the machine's existing one, under its key:
 //!   the private chat's lines live beside the agent's in one file, each
-//!   pane showing its own.
+//!   pane showing its own. A browser's is its own, under its peer id in
+//!   lower case.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
+use crate::account_directory::Talker;
 use crate::commands::AppServices;
 use crate::human_chat::Ctrl;
 
@@ -227,26 +233,58 @@ pub(crate) fn is_ours(body: &str) -> bool {
 
 /// A person's line to the person at the machine `key` addresses (the
 /// owner's design of 2026-12-26): the private chat's send, from its pane
-/// (`chat_send`, the person's arm). The line is kept in the conversation
-/// and told to the window BEFORE it goes out — the far machine's person
-/// may answer at once, and this machine's own line is already where
-/// theirs lands beside. One that never goes out is closed there by the
-/// honest "was not sent" line ([`not_sent`]): nothing is queued for later
-/// than [`WAIT`].
+/// (`chat_send`, the person's arm). Since 0.22.0 (the website client) also
+/// to a BROWSER of this room, by its peer id — the owner at the website.
+/// The line is kept in the conversation and told to the window BEFORE it
+/// goes out — the far person may answer at once, and this machine's own
+/// line is already where theirs lands beside. One that never goes out is
+/// closed there by the honest "was not sent" line ([`not_sent`]): nothing
+/// is queued for later than [`WAIT`].
 pub(crate) fn send_person(app: &AppHandle, key: &str, text: &str) -> Result<(), String> {
     let services = app.state::<AppServices>();
     let directory = &services.account_directory;
-    let Some(machine) = directory.machine_by_key(key) else {
-        return Err(format!("{} is not a machine of this room", shown(key)));
+    // Who the line goes to, and under what key it is kept: a machine of
+    // this room by its own key — and the chat identity it proves is its —
+    // or a browser of it by its peer id, which must still be one of this
+    // room's when the line is typed. A key that names neither is nobody's.
+    let (key, peer, why) = match (directory.machine_by_key(key), directory.browser_by_key(key)) {
+        (Some(machine), _) => {
+            let key = machine.key();
+            let peer = directory.chat_peer_of(&key);
+            (
+                key,
+                peer,
+                "that machine has not joined this room's chat yet — try again in a minute",
+            )
+        }
+        (None, Some(browser)) => {
+            let peer = browser.peer.clone();
+            let listed = directory.room().and_then(|room| {
+                matches!(
+                    directory.talker_of_chat(&room, &peer),
+                    Some(Talker::Browser(_))
+                )
+                .then(|| peer.clone())
+            });
+            (
+                browser.key(),
+                listed,
+                "that browser is not one of this room's list as this computer last read it — it may \
+                 have signed out of the website, or the list is out of date; try again in a minute",
+            )
+        }
+        (None, None) => {
+            return Err(format!(
+                "{} is not a machine or a browser of this room",
+                shown(key)
+            ));
+        }
     };
-    let key = machine.key();
     if !chat_is_up(&services.human_chat.current().status) {
         return Err("this machine's room chat is not up yet — try again in a minute".to_owned());
     }
-    let Some(peer) = directory.chat_peer_of(&key) else {
-        return Err(
-            "that machine has not joined this room's chat yet — try again in a minute".to_owned(),
-        );
+    let Some(peer) = peer else {
+        return Err(why.to_owned());
     };
     let id = new_line_id();
     let text = clipped(text);
@@ -274,10 +312,11 @@ pub(crate) fn send_person(app: &AppHandle, key: &str, text: &str) -> Result<(), 
 
 /// A person's direct line arrived from the chat identity `peer` (the node
 /// already made sure it is this pair's conversation, and that the
-/// identity is the proven one of a machine of this room — the same gate
-/// an ask passes). It wakes nothing: kept in the conversation with that
-/// machine as the person's and told to the window, so the private chat's
-/// pane shows the line on both machines.
+/// identity is one this machine talks to — the same gate an ask passes).
+/// It wakes nothing: kept in the conversation with that machine — or, since
+/// 0.22.0 (the website client), with that browser — as the person's and
+/// told to the window, so the private chat's pane shows the line on both
+/// sides.
 pub(crate) fn received(app: AppHandle, peer: String, body: String) {
     // One line at a time: the kept-before check and the record it guards
     // are one act — a frame the hub delivers again races its first
@@ -297,19 +336,22 @@ pub(crate) fn received(app: AppHandle, peer: String, body: String) {
         eprintln!("[human-dm] a direct message with no list of this room — ignored");
         return;
     };
-    let Some(machine) = directory.machine_of_chat(&room, &peer) else {
+    // One rule for who talks, read off the account's list: a proven machine
+    // of this room, or a listed browser of it.
+    let Some(talker) = directory.talker_of_chat(&room, &peer) else {
         eprintln!(
-            "[human-dm] a direct message from an identity that is not one proven machine of this room — ignored"
+            "[human-dm] a direct message from an identity that is neither a proven machine nor a listed browser of this room — ignored"
         );
         return;
     };
-    // The machine's key — its device code, or its installation id while it
-    // shares no screen: what it is known by here, whatever it shares. The
-    // rate bound comes before the history is even read: a machine sending
-    // past it costs nothing here but the count itself.
-    let key = machine.key();
+    // What the one who talks is known by here — a machine's key (its device
+    // code, or its installation id while it shares no screen), or a
+    // browser's: its peer id in lower case. The rate bound comes before the
+    // history is even read: one sending past it costs nothing here but the
+    // count itself.
+    let key = talker.key();
     if !within_rate(&key, now_ms()) {
-        eprintln!("[human-dm] a machine's person lines came too often — dropped");
+        eprintln!("[human-dm] one sender's person lines came too often — dropped");
         return;
     }
     // A frame the hub delivers again is not the person's line twice: the
@@ -326,6 +368,11 @@ pub(crate) fn received(app: AppHandle, peer: String, body: String) {
 /// the private chat's own).
 pub(crate) const NOT_SENT_NO_CONVERSATION: &str = "that machine was not reached while the line \
  waited for it — is that machine online, and in this room's chat?";
+/// 0.22.0 (the website client): the same case for a BROWSER, in its own
+/// word — a browser is no machine, and has no screen to be online on; what
+/// closes is its tab.
+pub(crate) const NOT_SENT_NO_CONVERSATION_BROWSER: &str = "that browser was not reached while the \
+ line waited for it — is its tab still open on the website?";
 /// This machine's chat is not running (the ask path's own case, in the
 /// private chat's words): it starts by itself, so the thing to do is to
 /// try the line again.
@@ -343,7 +390,21 @@ pub(crate) const NOT_SENT_LEFT: &str = "this machine left the room's chat before
 /// it was for, under the line's id — nobody waits for ever for what did
 /// not go out, and the pane it was typed in says so.
 pub(crate) fn not_sent(app: &AppHandle, key: &str, call: &str, reason: &str) {
-    crate::chat::record_unsent_person(app, key, reason, call);
+    crate::chat::record_unsent_person(app, key, unsent_reason(key, reason), call);
+}
+
+/// [`not_sent`]'s one choice, as a function: the sentence is the sender's
+/// own, except that the one naming a machine says "browser" when the line
+/// was for one (0.22.0) — a browser's conversation is kept under its peer
+/// id ([`crate::chat::is_browser_stem`]), and "is that machine online"
+/// would send the person looking for a machine that is not there.
+fn unsent_reason<'a>(key: &str, reason: &'a str) -> &'a str {
+    match reason {
+        NOT_SENT_NO_CONVERSATION if crate::chat::is_browser_stem(key) => {
+            NOT_SENT_NO_CONVERSATION_BROWSER
+        }
+        _ => reason,
+    }
 }
 
 #[cfg(test)]
@@ -370,6 +431,31 @@ mod tests {
             })
         );
         assert!(is_ours(&packed));
+        // 0.22.0 (the website client): the exact bytes — the website client
+        // packs and reads this very line, and its own test pins the same
+        // string. Rust is the source of truth.
+        assert_eq!(
+            packed,
+            r#"{"kind":"DeepMulti-human-v1","id":"humandm-1-0","text":"hi mom"}"#
+        );
+        assert_eq!(
+            unpack(r#"{"kind":"DeepMulti-human-v1","id":"humandm-9","text":"x"}"#),
+            Some(Wire {
+                id: "humandm-9".to_owned(),
+                text: "x".to_owned()
+            }),
+            "and what it sends, this build reads as it packed it"
+        );
+        // Text the JSON must escape — a quote, a newline, a character
+        // outside ASCII — is written as serde writes it and reads back whole.
+        let tricky = pack(&Wire {
+            id: "humandm-1760000000000-1".to_owned(),
+            text: "say \"hi\"\n— ça va?".to_owned(),
+        });
+        assert_eq!(
+            tricky,
+            r#"{"kind":"DeepMulti-human-v1","id":"humandm-1760000000000-1","text":"say \"hi\"\n— ça va?"}"#
+        );
         // Not ours: not JSON, the agent's kind, no id, an id of another
         // shape. Every one of them is nobody's here — left to whoever's
         // it is, dropped if it is nobody's.
@@ -381,6 +467,13 @@ mod tests {
             "{\"kind\":\"DeepMulti-human-v1\",\"id\":\"\",\"text\":\"x\"}",
             "{\"kind\":\"DeepMulti-human-v1\",\"id\":\"has space\",\"text\":\"x\"}",
             "{\"kind\":\"DeepMulti-human-v1\",\"text\":\"no id\"}",
+            // 0.22.0 (the website client): the website's own list of what is
+            // nobody's, to the line.
+            "{\"kind\":\"DeepMulti-human-v1\",\"id\":\"agentdm-1-0\",\"text\":\"x\"}",
+            "{\"kind\":\"DeepMulti-human-v1\",\"id\":\"humandm-\",\"text\":\"x\"}",
+            "{\"kind\":\"DeepMulti-human-v1\",\"id\":\"humandm/1\",\"text\":\"x\"}",
+            "{\"kind\":\"DeepMulti-human-v1\",\"id\":\"humandm-1-0\"}",
+            "{\"kind\":\"DeepMulti-human-v1\",\"id\":\"humandm-1-0\",\"text\":7}",
         ] {
             assert_eq!(unpack(body), None, "{body}");
             assert!(!is_ours(body), "{body}");
@@ -495,10 +588,11 @@ mod tests {
         );
         assert!(closed.body.starts_with(crate::chat::NOT_SENT_PREFIX));
         assert_ne!(closed.sender, crate::chat::ASK_NOT_SENT);
-        // …and the four sentences are the private chat's own words, each
-        // naming the line, never the agent.
+        // …and the sentences are the private chat's own words, each naming
+        // the line, never the agent.
         for reason in [
             NOT_SENT_NO_CONVERSATION,
+            NOT_SENT_NO_CONVERSATION_BROWSER,
             NOT_SENT_NO_CHAT,
             NOT_SENT_CHAT_RESTARTED,
             NOT_SENT_LEFT,
@@ -508,6 +602,33 @@ mod tests {
                 crate::chat::imitates_a_refusal(&crate::chat::not_sent_body(reason)),
                 "the close reads as the one not-sent shape: {reason}"
             );
+        }
+    }
+
+    /// 0.22.0 (the website client): a line that was for a BROWSER closes in
+    /// the browser's own word where the machine's would ask after a machine
+    /// — and only in that one case; every other close is said as it was
+    /// given, for whoever the line was for.
+    #[test]
+    fn a_line_for_a_browser_closes_without_asking_after_a_machine() {
+        let browser = "12d3koowa4xop1jat3mhxwymkcepysv4ipvopmxwcz5ihydbfesb";
+        let machine = "11275e319b21a48c";
+        assert!(
+            crate::chat::is_browser_stem(browser) && !crate::chat::is_browser_stem(machine),
+            "the test's two keys are one of each kind"
+        );
+        assert_eq!(
+            unsent_reason(browser, NOT_SENT_NO_CONVERSATION),
+            NOT_SENT_NO_CONVERSATION_BROWSER
+        );
+        assert_eq!(
+            unsent_reason(machine, NOT_SENT_NO_CONVERSATION),
+            NOT_SENT_NO_CONVERSATION
+        );
+        assert!(NOT_SENT_NO_CONVERSATION_BROWSER.contains("browser"));
+        assert!(!NOT_SENT_NO_CONVERSATION_BROWSER.contains("machine"));
+        for reason in [NOT_SENT_NO_CHAT, NOT_SENT_CHAT_RESTARTED, NOT_SENT_LEFT] {
+            assert_eq!(unsent_reason(browser, reason), reason, "said as given");
         }
     }
 }

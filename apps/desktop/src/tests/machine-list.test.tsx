@@ -7,12 +7,24 @@
  *  computer inside the heartbeat window, grey outside it — and it is read
  *  in ONE place, `seenLately`. Components receive data via props and report
  *  via callbacks. (The switch these boxes carried went with them:
- *  agent-first.test holds what a box still is.) */
+ *  agent-first.test holds what a box still is.)
+ *
+ *  2026-12-27 (the website client): after the computers come the account's
+ *  browsers — the owner on the website, a private-chat partner and never a
+ *  machine — from a list of their own (`browserRows`), one tile each:
+ *  "‹name› · website". */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
-import { MachinesRail, machinesFromAccount, seenLately, type MachineRow } from "../components/MachinesRail";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  MachinesRail,
+  browserRows,
+  machinesFromAccount,
+  seenLately,
+  type BrowserRow,
+  type MachineRow,
+} from "../components/MachinesRail";
 import { ACCOUNT_ONLINE_WINDOW_MS } from "../types";
-import type { AccountMachine } from "../types";
+import type { AccountBrowser, AccountMachine } from "../types";
 
 afterEach(cleanup);
 
@@ -42,10 +54,10 @@ const row = (over: Partial<MachineRow> = {}): MachineRow => ({
 
 describe("seenLately — the one place the sign is read", () => {
   it("is online inside the heartbeat window — not on its edge, not outside it, never when never seen", () => {
-    expect(ACCOUNT_ONLINE_WINDOW_MS).toBe(120_000);
+    expect(ACCOUNT_ONLINE_WINDOW_MS).toBe(150_000);
     expect(seenLately(NOW, NOW)).toBe(true);
-    expect(seenLately(NOW - 119_999, NOW)).toBe(true);
-    expect(seenLately(NOW - 120_000, NOW)).toBe(false);
+    expect(seenLately(NOW - 149_999, NOW)).toBe(true);
+    expect(seenLately(NOW - 150_000, NOW)).toBe(false);
     expect(seenLately(null, NOW)).toBe(false);
   });
 });
@@ -75,7 +87,7 @@ describe("the rail's order (the owner, 2026-12-26)", () => {
 
   it("read again later, a computer that went quiet has moved down by itself — nothing is kept", () => {
     const phone = machine("PHONE", 10_000);
-    const laptop = machine("LAPTOP", 110_000);
+    const laptop = machine("LAPTOP", 140_000);
     const account = [phone, laptop];
     expect(machinesFromAccount(account, null, null, NOW).map((r) => r.name)).toEqual(["LAPTOP", "PHONE"]);
     // Twenty seconds on: the laptop's last sighting is past the window.
@@ -160,5 +172,199 @@ describe("MachinesRail — the sign (the switch's place)", () => {
       />,
     );
     expect(boxes().map((box) => box.querySelector(".rail-name")?.textContent)).toEqual(["First", "Second", "Third"]);
+  });
+});
+
+/** 2026-12-27 (the website client): the owner signed in on the website is a
+ *  browser of the account — a private-chat partner of this computer, and
+ *  never a machine. The rail draws them AFTER the machines' boxes, from a
+ *  list of their own (`browserRows`), one tile each: "‹name› · website". */
+describe("browserRows — the account's browsers as rail rows (2026-12-27)", () => {
+  /** Two peer ids of this chat, as the directory lists them: 52 characters,
+   *  and — like every peer id of an Ed25519 key — both beginning
+   *  "12D3KooW". */
+  const ALICE = "12D3KooWCvneWQs8ikxsnenK2WF3oX7vDeLsXC4y3YcceCm8qahf";
+  const OTHER = "12D3KooWRV4AtmcR2BqwjdNVvnkBYDu8Bq8SyNLga9c3nugk8i42";
+  /** A browser as the directory lists it — "<user> (browser)" — seen
+   *  `agoMs` before NOW (null: never). */
+  const browser = (name: string, agoMs: number | null, peer: string = ALICE): AccountBrowser => ({
+    peer,
+    name,
+    seen_at_ms: agoMs === null ? null : NOW - agoMs,
+  });
+  /** The browsers as rail rows, read at NOW. */
+  const rows = (browsers: AccountBrowser[], selectedKey: string | null = null) =>
+    browserRows(browsers, selectedKey, NOW);
+
+  it("is called \"‹name› · website\": the directory's own \" (browser)\" comes off — exactly that, and only at the end", () => {
+    expect(rows([browser("alice (browser)", 10_000)])[0].name).toBe("alice · website");
+    // A name that merely carries the word — in another case, inside the
+    // name, or with more after it — is the name, and stays whole.
+    expect(rows([browser("Tablet (Browser)", 1_000)])[0].name).toBe("Tablet (Browser) · website");
+    expect(rows([browser("my (browser) profile", 1_000)])[0].name).toBe("my (browser) profile · website");
+    // One ending: the last one comes off, and the one before it is still
+    // the name's to keep.
+    expect(rows([browser("bob (browser) (browser)", 1_000)])[0].name).toBe("bob (browser) · website");
+    // A name the directory wrote without it is shown as it is.
+    expect(rows([browser("alice", 1_000)])[0].name).toBe("alice · website");
+  });
+
+  it("two browsers with one name — two tabs of one account — each says the LAST six characters of its peer id", () => {
+    // Why the last six, and not the first: every peer id of this chat is
+    // the id of an Ed25519 key, and every one of those begins "12D3KooW" —
+    // so the first six characters are "12D3Ko" for every browser alike,
+    // and could tell none from another. The last six are the id's own.
+    expect([ALICE.slice(0, 6), OTHER.slice(0, 6)]).toEqual(["12D3Ko", "12D3Ko"]);
+    const [a, b] = rows([
+      browser("alice (browser)", 10_000, ALICE),
+      browser("alice (browser)", 20_000, OTHER),
+    ]);
+    expect(a.name).toBe("alice m8qahf · website");
+    expect(b.name).toBe("alice gk8i42 · website");
+    // One name as SHOWN: a listing that writes one of them without the
+    // directory's suffix says the same name, so both still say their id…
+    expect(
+      rows([browser("alice (browser)", 1_000, ALICE), browser("alice", 1_000, OTHER)]).map((r) => r.name),
+    ).toEqual(["alice m8qahf · website", "alice gk8i42 · website"]);
+    // …and a browser whose name is its own says nothing more, whoever else
+    // shares a name.
+    expect(
+      rows([
+        browser("alice (browser)", 1_000, ALICE),
+        browser("alice (browser)", 1_000, OTHER),
+        browser("bob (browser)", 1_000),
+      ]).map((r) => r.name),
+    ).toEqual(["alice m8qahf · website", "alice gk8i42 · website", "bob · website"]);
+  });
+
+  it("is addressed by its peer id, as the directory gives it — whole, and as cased", () => {
+    expect(rows([browser("alice (browser)", 1_000)])[0].key).toBe(ALICE);
+  });
+
+  it("online by the rail's one rule: seen inside the heartbeat window — not on its edge, not outside it, never when never seen", () => {
+    expect(ACCOUNT_ONLINE_WINDOW_MS).toBe(150_000);
+    const out = rows([
+      browser("a (browser)", 149_999),
+      browser("b (browser)", 150_000),
+      browser("c (browser)", 600_000),
+      browser("d (browser)", null),
+    ]);
+    expect(out.map((r) => r.online)).toEqual([true, false, false, false]);
+    // Read again later, with nothing kept: one that went quiet is offline
+    // by itself.
+    const tab = browser("a (browser)", 140_000);
+    expect(browserRows([tab], null, NOW)[0].online).toBe(true);
+    expect(browserRows([tab], null, NOW + 20_000)[0].online).toBe(false);
+  });
+
+  it("marks the picked browser — by its peer id — and only it", () => {
+    const out = rows([browser("a (browser)", 1_000, ALICE), browser("b (browser)", 1_000, OTHER)], OTHER);
+    expect(out.map((r) => r.active)).toEqual([false, true]);
+    // A machine's key picks no browser.
+    expect(rows([browser("a (browser)", 1_000, ALICE)], "11275e319b21a48c")[0].active).toBe(false);
+  });
+
+  it("keeps the directory's own order, and is no machine's row: nothing on it names an installation", () => {
+    const out = rows([browser("zed (browser)", 600_000), browser("amy (browser)", 1_000)]);
+    // Not the machines' order (online first, then by name): the owner asked
+    // that of computers.
+    expect(out.map((r) => r.name)).toEqual(["zed · website", "amy · website"]);
+    // A machine's row IS an installation of the account — what its Update
+    // and its Remove name. A browser's row has none, so neither can take it.
+    for (const r of out) expect("installation" in r).toBe(false);
+  });
+});
+
+describe("MachinesRail — the browsers' tiles, after the machines' (2026-12-27)", () => {
+  const THIS_PC: MachineRow = row({ key: "self", name: "This PC", installation: "self" });
+  const ALICE = "12D3KooWCvneWQs8ikxsnenK2WF3oX7vDeLsXC4y3YcceCm8qahf";
+  const OTHER = "12D3KooWRV4AtmcR2BqwjdNVvnkBYDu8Bq8SyNLga9c3nugk8i42";
+  const boxes = () => within(screen.getByRole("list")).getAllByRole("listitem");
+  const sign = (box: HTMLElement) => box.querySelector(".dot");
+  /** Two browsers as rail rows, read at NOW: one seen lately, one long
+   *  ago. */
+  const browsers = (selectedKey: string | null = null): BrowserRow[] =>
+    browserRows(
+      [
+        { peer: ALICE, name: "alice (browser)", seen_at_ms: NOW - 10_000 },
+        { peer: OTHER, name: "bob (browser)", seen_at_ms: NOW - 600_000 },
+      ],
+      selectedKey,
+      NOW,
+    );
+
+  it("one tile per browser, after the last machine — the same box: the sign, and a name that opens", () => {
+    const onPick = vi.fn();
+    render(
+      <MachinesRail
+        machines={[row({ key: "1", name: "LAPTOP" }), row({ key: "2", name: "PHONE" })]}
+        browsers={browsers()}
+        thisMachine={THIS_PC}
+        onPick={onPick}
+      />,
+    );
+    expect(boxes().map((box) => box.querySelector(".rail-name")?.textContent)).toEqual([
+      "This PC",
+      "LAPTOP",
+      "PHONE",
+      "alice · website",
+      "bob · website",
+    ]);
+    // The sign is read by the computer's own rule: on inside the window, off
+    // outside it — and an offline name is dimmed, as an offline computer's is.
+    expect(boxes().map((box) => sign(box)?.className)).toEqual([
+      "dot on",
+      "dot on",
+      "dot on",
+      "dot on",
+      "dot off",
+    ]);
+    expect(boxes()[4].querySelector(".rail-name")?.className).toBe("rail-name offline");
+    // The name is the tile's one control, and it opens by the peer id — as
+    // the directory gives it.
+    const alice = boxes()[3];
+    expect(within(alice).getAllByRole("button").map((button) => button.textContent)).toEqual(["alice · website"]);
+    fireEvent.click(within(alice).getByRole("button", { name: "alice · website" }));
+    expect(onPick).toHaveBeenCalledTimes(1);
+    expect(onPick).toHaveBeenCalledWith(ALICE);
+  });
+
+  it("the picked browser's box carries the accent edge, as a picked machine's does", () => {
+    render(
+      <MachinesRail
+        machines={[row({ key: "1", name: "LAPTOP" })]}
+        browsers={browsers(OTHER)}
+        thisMachine={THIS_PC}
+        onPick={vi.fn()}
+      />,
+    );
+    // This computer, the machine, then the two browsers — the last of them
+    // the picked one.
+    expect(boxes().map((box) => box.className)).toEqual([
+      "rail-box",
+      "rail-box",
+      "rail-box",
+      "rail-box active",
+    ]);
+    expect(boxes()[3].querySelector(".rail-name")?.textContent).toBe("bob · website");
+  });
+
+  it("a browser's tile never calls itself a machine", () => {
+    render(<MachinesRail machines={[]} browsers={browsers()} onPick={vi.fn()} />);
+    const button = within(boxes()[0]).getByRole("button");
+    // A machine's name says "Open this machine"; a browser's tile says what
+    // it is in its name alone — and nothing more.
+    expect(button.getAttribute("title") ?? "").not.toMatch(/machine/i);
+  });
+
+  it("with no browser listed, the rail is what it was — the machines, and nothing after them", () => {
+    const { rerender } = render(
+      <MachinesRail machines={[row({ key: "1", name: "LAPTOP" })]} thisMachine={THIS_PC} onPick={vi.fn()} />,
+    );
+    expect(screen.getByRole("list").textContent).toBe("This PCLAPTOP");
+    rerender(
+      <MachinesRail machines={[row({ key: "1", name: "LAPTOP" })]} browsers={[]} thisMachine={THIS_PC} onPick={vi.fn()} />,
+    );
+    expect(screen.getByRole("list").textContent).toBe("This PCLAPTOP");
   });
 });

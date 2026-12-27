@@ -73,12 +73,12 @@ describe("machinesFromAccount (the account's machines, one row each)", () => {
     expect(seen(null)).toMatchObject({ lastSeenAtMs: null, online: false });
   });
 
-  it("online is the last-seen flag: never seen reads offline, and the window is the heartbeat's two ticks", () => {
+  it("online is the last-seen flag: never seen reads offline, and the window is two heartbeats and one read of the list", () => {
     const seen = (lastSeenAtMs: number | null) =>
       rows([acct("inst-a", "aaaaaaaaaaaaaaaa", { last_seen_at_ms: lastSeenAtMs })])[0].online;
     expect(seen(null)).toBe(false);
-    expect(seen(NOW - 119_999)).toBe(true);
-    expect(seen(NOW - 120_000)).toBe(false);
+    expect(seen(NOW - 149_999)).toBe(true);
+    expect(seen(NOW - 150_000)).toBe(false);
   });
 
   it("marks the selected machine's row, by its key", () => {

@@ -110,7 +110,7 @@ export type ChatStopState =
 
 /** How long a stop the backend took has to reach that machine — and its
  *  answer to come back. Both can travel by the server's mailbox, which a
- *  machine empties every 30 s, so this is minutes, not seconds. A machine
+ *  machine empties every 60 s (0.22.0), so this is minutes, not seconds. A machine
  *  that went off answers nothing at all, and "stopping…" must not outlive
  *  this. */
 export const STOP_REACH_MS = 150_000;

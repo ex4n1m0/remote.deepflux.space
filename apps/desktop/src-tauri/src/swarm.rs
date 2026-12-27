@@ -58,9 +58,11 @@ const SEED_USER: &str = "swarm-device-seed";
 const SESSION_USER: &str = "swarm-session";
 
 /// Heartbeat cadence (liveness only — the tracker needs "machine is up").
-/// Account-directory poll cadence (the heartbeat rides every other tick —
-/// the P1 60 s liveness cadence is unchanged).
-const DIRECTORY_POLL_PERIOD: Duration = Duration::from_secs(30);
+/// The account-directory poll's too: one tick carries both. 0.22.0 (the
+/// owner's choice for the free plan): the poll went from 30 s to 60 s, and
+/// the heartbeat kept its P1 minute by riding every tick where it rode
+/// every other one.
+const DIRECTORY_POLL_PERIOD: Duration = Duration::from_secs(60);
 /// Per-request timeout + user agent for all enrollment calls.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const ENROLL_UA: &str = "modelswarm-enroll";
@@ -1094,6 +1096,25 @@ pub(crate) fn is_chat_peer_proof(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
+/// 0.22.0: a BROWSER's proof as the directory carries it (tracker migration
+/// 0018): an Ed25519 signature, URL-safe base64 without padding — 86
+/// characters. Another alphabet than a machine's chat proof, and one is
+/// never taken for the other.
+fn is_browser_proof(value: &str) -> bool {
+    value.len() == 86
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// An id of a room as the account server writes one: 32 lowercase hex.
+fn is_room_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 #[derive(Clone)]
 struct TrackerClient {
     base: String,
@@ -1497,9 +1518,31 @@ impl TrackerClient {
         // ADR-026: the server's word that it keeps update orders — the two
         // heartbeat fields that belong to them are said while it says so.
         let update_orders = value.get("updateOrders").and_then(|v| v.as_bool()) == Some(true);
+        // 0.22.0: the account's browsers. The server says with
+        // `browsersReadable: false` that it could not read its list — a
+        // second query, which must never take the directory down. That is
+        // not "every browser signed out": the poller keeps the list it had.
+        // Anything else replaces it — `true`, or no key at all on a server
+        // from before the browsers, whose list is empty.
+        let browsers = match value.get("browsersReadable").and_then(|v| v.as_bool()) {
+            Some(false) => None,
+            _ => match value.get("browsers") {
+                None => Some(Vec::new()),
+                Some(serde_json::Value::Array(rows)) => {
+                    Some(rows.iter().filter_map(read_browser).collect())
+                }
+                // Called readable, and not a list: no answer to replace a
+                // list by — it is kept, as an unreadable one is.
+                Some(_) => {
+                    eprintln!("swarm directory: browsers is not a list");
+                    None
+                }
+            },
+        };
         Ok(DirectoryRead {
             machines,
             update_orders,
+            browsers,
         })
     }
 }
@@ -1617,6 +1660,45 @@ struct DirectoryRead {
     machines: Vec<crate::account_directory::AccountMachineDto>,
     /// ADR-026: the account server said it keeps update orders.
     update_orders: bool,
+    /// 0.22.0: the account's browsers — `None` when the server said it
+    /// could not read its list (`browsersReadable: false`), and the poller
+    /// keeps the one it had. `Some`, even empty, is a real answer: a list
+    /// that was read, or no key at all on a server from before them.
+    browsers: Option<Vec<crate::account_directory::AccountBrowserDto>>,
+}
+
+/// 0.22.0: a browser in a directory row, read only while it is one — every
+/// field what it should be — or None: a bad row is skipped, for the
+/// machines list is worth more than any browser, and a browser is never
+/// dropped for what it is not. The row's `publicKeyB64` is not read at all:
+/// the peer id names the key, and the proof is checked against that
+/// ([`crate::account_directory::browser_owns`]). The one field that may be
+/// missing is the moment the website last saw the tab (a row written by
+/// hand has none); its name is taken as the wire takes a name
+/// ([`crate::commands::wire_safe_name`]).
+fn read_browser(row: &serde_json::Value) -> Option<crate::account_directory::AccountBrowserDto> {
+    let text = |key: &str| row.get(key).and_then(|v| v.as_str());
+    let peer = text("peerId").filter(|peer| is_chat_peer_id(peer))?;
+    let name = crate::commands::wire_safe_name(text("name").unwrap_or_default())?;
+    let room_id = text("roomId")
+        .filter(|room| is_room_id(room))
+        .map(str::to_owned);
+    let proof_ts_ms = row.get("proofTsMs").and_then(|v| v.as_u64());
+    let proof_sig_b64 = text("proofSigB64")
+        .filter(|sig| is_browser_proof(sig))
+        .map(str::to_owned);
+    // Without its room and its whole proof a row could never be anybody's:
+    // not a row.
+    (room_id.is_some() && proof_ts_ms.is_some() && proof_sig_b64.is_some()).then_some(
+        crate::account_directory::AccountBrowserDto {
+            peer: peer.to_owned(),
+            name,
+            seen_at_ms: row.get("seenAtMs").and_then(|v| v.as_u64()),
+            room_id,
+            proof_ts_ms,
+            proof_sig_b64,
+        },
+    )
 }
 
 /// An app version as the apps name theirs (ADR-026): two to four numbers,
@@ -1700,11 +1782,12 @@ struct HeartbeatReply {
     room_accepted: Option<bool>,
 }
 
-/// ADR-019: how many ticks (30 s each) the heartbeat goes out WITHOUT the
-/// room field after the tracker refused it, before it is tried again — a
-/// tracker rolled back and then forward must not leave the machines
-/// ungrouped until a restart.
-const ROOM_RETRY_TICKS: u32 = 20;
+/// ADR-019: how many ticks the heartbeat goes out WITHOUT the room field
+/// after the tracker refused it, before it is tried again — a tracker
+/// rolled back and then forward must not leave the machines ungrouped
+/// until a restart. Ten minutes' worth: twenty ticks while a tick was
+/// thirty seconds, ten now that it is a minute (0.22.0).
+const ROOM_RETRY_TICKS: u32 = 10;
 
 /// What the window is told about a room move the tracker did not take yet
 /// (ADR-019, 2026-11-30): the account server takes at most ten room moves per
@@ -1927,6 +2010,9 @@ pub fn account_logout(app: AppHandle) -> CmdResult<()> {
     app.state::<crate::commands::AppServices>()
         .account_directory
         .clear();
+    // 0.22.0: the browsers the account listed go with it — none of their
+    // evictions waits behind for the next account's chat.
+    browsers_reach_the_node(&app);
     // ADR-026: the update order came from the account this machine is
     // leaving — nothing more is done for it.
     app.state::<crate::commands::AppServices>()
@@ -2641,10 +2727,10 @@ fn complete_approved(
     }
 }
 
-/// Heartbeat every 60 s while Joined (every other 30 s tick), the account
-/// directory poll on each tick (ADR-013 P2 — the rail's discovery source
-/// and the host-side consent-membership cache, so its freshness bounds how
-/// long a freshly-added machine waits before first connect works).
+/// Heartbeat and account directory poll, every 60 s while Joined — one
+/// tick, both (ADR-013 P2 — the list is the rail's discovery source and the
+/// host-side consent-membership cache; 0.22.0: the poll went from 30 s to
+/// 60 s for the free plan, and the heartbeat kept its minute).
 /// 401/404 (or local expiry) moves to NeedsRejoin and clears the dead
 /// session; transient errors retry. Returns false (applying NeedsRejoin)
 /// when the thread could not spawn — a membership with no liveness
@@ -2657,9 +2743,9 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
             let app = worker_app;
             let client = TrackerClient::new();
             // The first tick runs at once — right after a sign-in the list
-            // must not wait a poll period — and is an even one, so the
-            // heartbeat that tells the account this machine is on goes out
-            // with the first directory read.
+            // must not wait a poll period — and carries the heartbeat that
+            // tells the account this machine is on, with the first
+            // directory read.
             let mut tick: u32 = 1;
             let mut first_tick = true;
             // ADR-019: (the account key, its room id) derived last, and the
@@ -2669,18 +2755,18 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
             // ADR-019 (2026-11-30): said once while the tracker leaves a room
             // move for later.
             let mut room_move_deferred = false;
-            // ADR-019 step 3: the chat identity said last, and the tick at
-            // which the tracker last refused the field (a tracker from before
-            // it refuses the WHOLE heartbeat — its schema is strict).
-            let mut chat_cache: Option<Option<(String, String)>> = None;
+            // ADR-019 step 3: the tick at which the tracker last refused the
+            // chat-identity field (a tracker from before it refuses the
+            // WHOLE heartbeat — its schema is strict).
             let mut chat_refused_at: Option<u32> = None;
             // 2026-12-20: the tick at which the tracker last refused this
-            // machine's name (said again later, not every tick), and whether
-            // the last tick owed it — a change sends the heartbeat at once.
+            // machine's name (said again later, not every tick).
             let mut name_refused_at: Option<u32> = None;
-            let mut name_owed_last = false;
             // ADR-019 step 3: this machine's chat identity becoming known or
-            // gone (human_chat) sends here; the tick then says it at once.
+            // gone (human_chat) sends here, and the tick then says it at
+            // once; 0.22.0: so does a direct message the chat node held for
+            // a sender its list does not name yet (human_chat) — the tick
+            // reads the list again.
             let (room_wake_tx, room_wake_rx) = std::sync::mpsc::channel::<()>();
             app.state::<crate::commands::AppServices>()
                 .swarm
@@ -2693,7 +2779,9 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                     first_tick = false;
                 } else {
                     // ADR-019 step 3: a chat identity said or gone wakes the
-                    // tick at once; anything else waits the poll period.
+                    // tick at once — 0.22.0: so does a direct message held
+                    // for a sender the list does not name yet; anything
+                    // else waits the poll period.
                     let _ = room_wake_rx.recv_timeout(DIRECTORY_POLL_PERIOD);
                 }
                 tick = tick.wrapping_add(1);
@@ -2800,23 +2888,23 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             None => RoomField::NoRoom,
                         }
                     };
-                // Heartbeat every other tick (60 s, the P1 cadence) — and at
-                // once when the account (so the room) changed. It goes out
+                // A heartbeat on EVERY tick (60 s, the P1 cadence) — and so
+                // at once when the account (so the room) changed, or when a
+                // wake brought the tick forward. 0.22.0: the tick was thirty
+                // seconds and the heartbeat rode every other one; the poll
+                // of the list went to sixty for the free plan, and the
+                // heartbeat kept its minute by riding each tick. It goes out
                 // BEFORE the directory read of its tick, so that read never
                 // follows a room the tracker has not heard yet: a machine
                 // that just signed in is in its room on the same tick.
                 // ADR-019 step 3: the chat identity goes out as soon as it is
                 // known (or gone), and then with every heartbeat; a tracker
                 // that refused it gets it again after a while ([`ROOM_RETRY_TICKS`]).
-                let chat_changed = chat_cache.as_ref() != Some(&chat);
-                chat_cache = Some(chat.clone());
                 let say_chat = chat.is_some()
                     && !chat_refused_at.is_some_and(|at| tick.wrapping_sub(at) < ROOM_RETRY_TICKS);
                 // 2026-12-20: a name the account server has not been told
                 // goes out at once (the tick a rename wakes), and then with
                 // every heartbeat until the directory reads it there.
-                let name_changed = contact.2 != name_owed_last;
-                name_owed_last = contact.2;
                 let say_name = contact.2
                     && !name_refused_at.is_some_and(|at| tick.wrapping_sub(at) < ROOM_RETRY_TICKS);
                 let say_room = !matches!(room_field, RoomField::Unreported);
@@ -2826,238 +2914,240 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                 // a heartbeat that carries them).
                 let services = app.state::<crate::commands::AppServices>();
                 let update_fields = services.swarm.update_fields.load(Ordering::Relaxed);
-                // ADR-026: a word on an order waiting to leave is a reason
-                // to heartbeat on its own — the wake that asks for one is
-                // answered whatever the tick, and the install, which gives
-                // its last word two seconds, is not left guessing.
-                let word_waiting = update_fields && services.update.report_pending().is_some();
-                if tick.is_multiple_of(2) || room_changed || chat_changed || name_changed || word_waiting {
-                    let (signaling, name, _) = &contact;
-                    let beat = |with_chat: bool, with_name: bool, room: RoomField<'_>| {
-                        let client = if with_chat {
-                            client.clone().with_chat_identity(
-                                chat.as_ref().map(|c| c.0.clone()),
-                                chat.as_ref().map(|c| c.1.clone()),
-                            )
-                        } else {
-                            client.clone()
-                        };
-                        let client = if with_name {
-                            client.with_name(Some(name.clone()))
-                        } else {
-                            client
-                        };
-                        // ADR-026: the app's version, and this machine's
-                        // word on its update order, go with every attempt —
-                        // said only to a server that said it keeps them. The
-                        // word is read per attempt, and the attempt that is
-                        // taken has said THAT word (it comes back with the
-                        // answer: a newer word said meanwhile stays).
-                        let (client, carried) = if update_fields {
-                            let carried = services.update.report_pending();
-                            (client.with_update_fields(carried.clone()), carried)
-                        } else {
-                            (client, None)
-                        };
-                        client
-                            .heartbeat_reply(
-                                &identity,
-                                &session_token,
-                                signaling.as_deref(),
-                                name,
-                                room,
-                            )
-                            .map(|reply| (reply, carried))
-                            .ok()
+                // ADR-026: a word on an order waiting to leave rides its
+                // own heartbeat — the wake that asks for one is answered by
+                // the very next tick, and the install, which gives its last
+                // word two seconds, is not left guessing. The word itself is
+                // read inside the beat, per attempt.
+                let (signaling, name, _) = &contact;
+                let beat = |with_chat: bool, with_name: bool, room: RoomField<'_>| {
+                    let client = if with_chat {
+                        client.clone().with_chat_identity(
+                            chat.as_ref().map(|c| c.0.clone()),
+                            chat.as_ref().map(|c| c.1.clone()),
+                        )
+                    } else {
+                        client.clone()
                     };
-                    // Until one is taken: each try says less than the one
-                    // before it ([`heartbeat_attempts`]). The one that was
-                    // taken says which fields the tracker is from before.
-                    let mut reply = None;
-                    let mut taken = (false, false, false);
-                    let mut carried = None;
-                    for attempt in heartbeat_attempts(say_chat, say_name, say_room) {
-                        let room = if attempt.2 {
-                            room_field
-                        } else {
-                            RoomField::Unreported
-                        };
-                        match beat(attempt.0, attempt.1, room) {
-                            Some((beat_reply, _)) if beat_reply.room_refused => {
-                                reply = Some(beat_reply)
-                            }
-                            Some((beat_reply, word)) => {
-                                reply = Some(beat_reply);
-                                carried = word;
-                                taken = attempt;
-                                break;
-                            }
-                            None => {
-                                reply = None;
-                                taken = attempt;
-                                break;
-                            }
+                    let client = if with_name {
+                        client.with_name(Some(name.clone()))
+                    } else {
+                        client
+                    };
+                    // ADR-026: the app's version, and this machine's
+                    // word on its update order, go with every attempt —
+                    // said only to a server that said it keeps them. The
+                    // word is read per attempt, and the attempt that is
+                    // taken has said THAT word (it comes back with the
+                    // answer: a newer word said meanwhile stays).
+                    let (client, carried) = if update_fields {
+                        let carried = services.update.report_pending();
+                        (client.with_update_fields(carried.clone()), carried)
+                    } else {
+                        (client, None)
+                    };
+                    client
+                        .heartbeat_reply(
+                            &identity,
+                            &session_token,
+                            signaling.as_deref(),
+                            name,
+                            room,
+                        )
+                        .map(|reply| (reply, carried))
+                        .ok()
+                };
+                // Until one is taken: each try says less than the one
+                // before it ([`heartbeat_attempts`]). The one that was
+                // taken says which fields the tracker is from before.
+                let mut reply = None;
+                let mut taken = (false, false, false);
+                let mut carried = None;
+                for attempt in heartbeat_attempts(say_chat, say_name, say_room) {
+                    let room = if attempt.2 {
+                        room_field
+                    } else {
+                        RoomField::Unreported
+                    };
+                    match beat(attempt.0, attempt.1, room) {
+                        Some((beat_reply, _)) if beat_reply.room_refused => {
+                            reply = Some(beat_reply)
+                        }
+                        Some((beat_reply, word)) => {
+                            reply = Some(beat_reply);
+                            carried = word;
+                            taken = attempt;
+                            break;
+                        }
+                        None => {
+                            reply = None;
+                            taken = attempt;
+                            break;
                         }
                     }
-                    let (no_name, no_chat, no_room) =
-                        fields_refused((say_chat, say_name, say_room), taken);
-                    if no_name {
+                }
+                let (no_name, no_chat, no_room) =
+                    fields_refused((say_chat, say_name, say_room), taken);
+                if no_name {
+                    eprintln!(
+                        "[swarm] the account server does not know the name field — the name is not said for the next few minutes"
+                    );
+                    name_refused_at = Some(tick);
+                }
+                if no_chat {
+                    chat_refused_at = Some(tick);
+                }
+                if no_room {
+                    eprintln!(
+                        "[swarm] the account server refused the room field — it has no \
+                         rooms; the room is not reported for the next few minutes"
+                    );
+                    room_refused_at = Some(tick);
+                }
+                // ADR-019 (2026-11-30): the tracker takes at most ten room
+                // moves per machine an hour and leaves one more for later.
+                // Every heartbeat asks again; the window hears it once,
+                // and once more when the move is taken.
+                match room_move_notice(
+                    reply.and_then(|reply| reply.room_accepted),
+                    room_move_deferred,
+                ) {
+                    RoomMoveNotice::None => {}
+                    RoomMoveNotice::Deferred => {
                         eprintln!(
-                            "[swarm] the account server does not know the name field — the name is not said for the next few minutes"
+                            "[swarm] the account server did not take this room change yet — room moves are limited; it is asked for again by itself"
                         );
-                        name_refused_at = Some(tick);
-                    }
-                    if no_chat {
-                        chat_refused_at = Some(tick);
-                    }
-                    if no_room {
-                        eprintln!(
-                            "[swarm] the account server refused the room field — it has no \
-                             rooms; the room is not reported for the next few minutes"
+                        room_move_deferred = true;
+                        let _ = app.emit(
+                            crate::commands::events::INFO,
+                            Some(json!({ "message": ROOM_MOVE_DEFERRED_TEXT })),
                         );
-                        room_refused_at = Some(tick);
                     }
-                    // ADR-019 (2026-11-30): the tracker takes at most ten room
-                    // moves per machine an hour and leaves one more for later.
-                    // Every heartbeat asks again; the window hears it once,
-                    // and once more when the move is taken.
-                    match room_move_notice(
-                        reply.and_then(|reply| reply.room_accepted),
-                        room_move_deferred,
-                    ) {
-                        RoomMoveNotice::None => {}
-                        RoomMoveNotice::Deferred => {
-                            eprintln!(
-                                "[swarm] the account server did not take this room change yet — room moves are limited; it is asked for again by itself"
-                            );
-                            room_move_deferred = true;
-                            let _ = app.emit(
-                                crate::commands::events::INFO,
-                                Some(json!({ "message": ROOM_MOVE_DEFERRED_TEXT })),
-                            );
-                        }
-                        RoomMoveNotice::Taken => {
-                            eprintln!("[swarm] the account server took the room change");
-                            room_move_deferred = false;
-                            let _ = app.emit(
-                                crate::commands::events::INFO,
-                                Some(json!({ "message": ROOM_MOVE_TAKEN_TEXT })),
-                            );
-                        }
-                    }
-                    // A chat that waited for this room starts now — on any
-                    // "taken" answer, whether or not this thread saw the
-                    // waiting (the hub answers a room only to a machine the
-                    // tracker has in it).
-                    if reply.and_then(|reply| reply.room_accepted) == Some(true)
-                        && crate::human_chat::room_is_deferred(&app)
-                    {
-                        crate::human_chat::join_account_room(&app);
-                    }
-                    let status = reply.as_ref().map(|reply| reply.status);
-                    // ADR-026: the heartbeat that carried the word on the
-                    // order was taken — THAT word is said. A refused or lost
-                    // one keeps the word for the next.
-                    if update_fields && status == Some(200) {
-                        services.update.report_sent(carried.as_ref());
-                    }
-                    // ADR-026: the bare heartbeat — the last try, every
-                    // other field dropped — refused with 400 while it still
-                    // carried the update fields: they are what the server
-                    // refused (a server rolled back to before them). They
-                    // are not said again until the server says it keeps
-                    // orders, which the next machines list settles.
-                    if update_fields && status == Some(400) && taken == (false, false, false) {
-                        eprintln!(
-                            "[swarm] the account server refused the update fields — they are not said \
-                             until its machines list says it keeps orders"
+                    RoomMoveNotice::Taken => {
+                        eprintln!("[swarm] the account server took the room change");
+                        room_move_deferred = false;
+                        let _ = app.emit(
+                            crate::commands::events::INFO,
+                            Some(json!({ "message": ROOM_MOVE_TAKEN_TEXT })),
                         );
-                        services
-                            .swarm
-                            .update_fields
-                            .store(false, Ordering::Relaxed);
                     }
-                    let decision = heartbeat_decision(status, session_expires, now_ms());
-                    match decision {
-                        HeartbeatDecision::Keep | HeartbeatDecision::Retry => {
-                            refresh_session_expiry(
-                                &app,
-                                cycle,
-                                &identity.installation_id(),
-                                &session_token,
-                                session_expires,
-                                reply.and_then(|reply| reply.session_expires_at_ms),
-                            );
-                            // A sign-out that did not reach the tracker is tried
-                            // again while the tracker is answering.
-                            finish_pending_logout();
+                }
+                // A chat that waited for this room starts now — on any
+                // "taken" answer, whether or not this thread saw the
+                // waiting (the hub answers a room only to a machine the
+                // tracker has in it).
+                if reply.and_then(|reply| reply.room_accepted) == Some(true)
+                    && crate::human_chat::room_is_deferred(&app)
+                {
+                    crate::human_chat::join_account_room(&app);
+                }
+                let status = reply.as_ref().map(|reply| reply.status);
+                // ADR-026: the heartbeat that carried the word on the
+                // order was taken — THAT word is said. A refused or lost
+                // one keeps the word for the next.
+                if update_fields && status == Some(200) {
+                    services.update.report_sent(carried.as_ref());
+                }
+                // ADR-026: the bare heartbeat — the last try, every
+                // other field dropped — refused with 400 while it still
+                // carried the update fields: they are what the server
+                // refused (a server rolled back to before them). They
+                // are not said again until the server says it keeps
+                // orders, which the next machines list settles.
+                if update_fields && status == Some(400) && taken == (false, false, false) {
+                    eprintln!(
+                        "[swarm] the account server refused the update fields — they are not said \
+                         until its machines list says it keeps orders"
+                    );
+                    services
+                        .swarm
+                        .update_fields
+                        .store(false, Ordering::Relaxed);
+                }
+                let decision = heartbeat_decision(status, session_expires, now_ms());
+                match decision {
+                    HeartbeatDecision::Keep | HeartbeatDecision::Retry => {
+                        refresh_session_expiry(
+                            &app,
+                            cycle,
+                            &identity.installation_id(),
+                            &session_token,
+                            session_expires,
+                            reply.and_then(|reply| reply.session_expires_at_ms),
+                        );
+                        // A sign-out that did not reach the tracker is tried
+                        // again while the tracker is answering.
+                        finish_pending_logout();
+                    }
+                    HeartbeatDecision::NeedsRejoin | HeartbeatDecision::Expired => {
+                        // A superseded thread (sign-out, new sign-in) must
+                        // not delete a newer session from the one credstore
+                        // slot, nor the trust of the account it belongs to.
+                        if !heartbeat_owns_account(&app, cycle, &session_token) {
+                            return;
                         }
-                        HeartbeatDecision::NeedsRejoin | HeartbeatDecision::Expired => {
-                            // A superseded thread (sign-out, new sign-in) must
-                            // not delete a newer session from the one credstore
-                            // slot, nor the trust of the account it belongs to.
-                            if !heartbeat_owns_account(&app, cycle, &session_token) {
-                                return;
-                            }
-                            clear_session(&crate::credstore::WindowsCredStore);
-                            // ADR-026: the account ended for this machine —
-                            // the order that came through it goes with it.
-                            app.state::<crate::commands::AppServices>()
-                                .update
-                                .order_let_go(&app, "the account ended for this computer");
+                        clear_session(&crate::credstore::WindowsCredStore);
+                        // ADR-026: the account ended for this machine —
+                        // the order that came through it goes with it.
+                        app.state::<crate::commands::AppServices>()
+                            .update
+                            .order_let_go(&app, "the account ended for this computer");
                             // Membership is gone: the directory cache dies with
                             // it (finding 2 — never leave a stale account view
                             // behind an exited poller).
                             app.state::<crate::commands::AppServices>()
                                 .account_directory
                                 .clear();
-                            // ADR-019: when the ACCOUNT really ended for this
-                            // machine, the trust made in it ends with it.
-                            if from_sign_in
-                                && heartbeat_ends_trust(
-                                    decision,
-                                    reply.is_some_and(|reply| reply.machine_gone),
-                                )
-                            {
-                                forget_account_trust(&app);
-                            }
-                            let reason = if matches!(decision, HeartbeatDecision::Expired) {
-                                "The account session on this computer ran out — sign in again."
-                                    .to_owned()
-                            } else {
-                                "This computer was removed from its account (or its session was \
-                                 revoked) — sign in again."
-                                    .to_owned()
-                            };
-                            eprintln!(
-                                "[swarm] the account ended for this computer ({:?}, tracker said \
-                                 gone: {})",
+                            // 0.22.0: every browser it listed goes out of the
+                            // chat node with it.
+                            browsers_reach_the_node(&app);
+                        // ADR-019: when the ACCOUNT really ended for this
+                        // machine, the trust made in it ends with it.
+                        if from_sign_in
+                            && heartbeat_ends_trust(
                                 decision,
-                                reply.is_some_and(|reply| reply.machine_gone)
-                            );
-                            if apply_state(
-                                &app,
-                                cycle,
-                                SwarmState::NeedsRejoin {
-                                    reason: reason.clone(),
-                                },
-                            ) {
-                                let _ = app.emit(
-                                    crate::commands::events::INFO,
-                                    Some(json!({ "message": reason })),
-                                );
-                            }
-                            return;
+                                reply.is_some_and(|reply| reply.machine_gone),
+                            )
+                        {
+                            forget_account_trust(&app);
                         }
+                        let reason = if matches!(decision, HeartbeatDecision::Expired) {
+                            "The account session on this computer ran out — sign in again."
+                                .to_owned()
+                        } else {
+                            "This computer was removed from its account (or its session was \
+                             revoked) — sign in again."
+                                .to_owned()
+                        };
+                        eprintln!(
+                            "[swarm] the account ended for this computer ({:?}, tracker said \
+                             gone: {})",
+                            decision,
+                            reply.is_some_and(|reply| reply.machine_gone)
+                        );
+                        if apply_state(
+                            &app,
+                            cycle,
+                            SwarmState::NeedsRejoin {
+                                reason: reason.clone(),
+                            },
+                        ) {
+                            let _ = app.emit(
+                                crate::commands::events::INFO,
+                                Some(json!({ "message": reason })),
+                            );
+                        }
+                        return;
                     }
                 }
-                // Directory every tick (30 s) — the discovery + membership
-                // snapshot. A successful poll also PRUNES armed account
-                // intents for machines no longer in the account (security
-                // review finding 3); a transport blip keeps the last
-                // snapshot; auth death (401/404) FAILS CLOSED — an empty
-                // cache means a revoked installation's proof immediately
-                // stops matching "same account" (finding 2).
+                // Directory every tick (60 s) — the discovery + membership
+                // snapshot, and the account's browsers with it (0.22.0). A
+                // successful poll also PRUNES armed account intents for
+                // machines no longer in the account (security review finding
+                // 3); a transport blip keeps the last snapshot; auth death
+                // (401/404) FAILS CLOSED — an empty cache means a revoked
+                // installation's proof immediately stops matching "same
+                // account" (finding 2).
                 match client.account_directory(&identity, &session_token) {
                     // ADR-019: an empty answer is a real one — this machine is in
                     // no room, so it is in no group: the snapshot empties and the
@@ -3073,8 +3163,11 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             .update_fields
                             .store(read.update_orders, Ordering::Relaxed);
                     }
-                    Ok(read) => {
-                        let machines = read.machines;
+                    Ok(DirectoryRead {
+                        machines,
+                        update_orders,
+                        browsers,
+                    }) => {
                         let own_row = machines
                             .iter()
                             .find(|machine| machine.installation_id == identity.installation_id())
@@ -3082,6 +3175,7 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                         let own_label = own_row.as_ref().and_then(|machine| machine.label.clone());
                         let present: Vec<String> =
                             machines.iter().map(|m| m.installation_id.clone()).collect();
+                        let read_browsers = browsers.is_some();
                         {
                             let services = app.state::<crate::commands::AppServices>();
                             // Security review, S4: a sign-out, leave or rekey
@@ -3096,10 +3190,21 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             services
                                 .swarm
                                 .update_fields
-                                .store(read.update_orders, Ordering::Relaxed);
-                            services
-                                .account_directory
-                                .update(&identity.installation_id(), machines.clone());
+                                .store(update_orders, Ordering::Relaxed);
+                            // 0.22.0: the browsers go in with the machines —
+                            // or stay as they were, age and all, when the
+                            // server said it could not read its list.
+                            match browsers {
+                                Some(browsers) => services.account_directory.update(
+                                    &identity.installation_id(),
+                                    machines.clone(),
+                                    browsers,
+                                ),
+                                None => services.account_directory.update_machines(
+                                    &identity.installation_id(),
+                                    machines.clone(),
+                                ),
+                            }
                         }
                         // ADR-026 (2026-12-22): every machine of an account
                         // is one owner's — an update order waiting on this
@@ -3154,6 +3259,20 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                         }
                         let _ = app
                             .emit(crate::commands::events::ACCOUNT_DIRECTORY, Some(machines));
+                        // 0.22.0: the browsers to the window — a list of their
+                        // own, never among the machines, and only when the
+                        // server's answer said something of them.
+                        if read_browsers {
+                            let browsers = app
+                                .state::<crate::commands::AppServices>()
+                                .account_directory
+                                .browsers();
+                            let _ = app.emit(
+                                crate::commands::events::ACCOUNT_BROWSERS,
+                                Some(browsers),
+                            );
+                        }
+                        browsers_reach_the_node(&app);
                     }
                     Err(Some(401)) | Err(Some(404)) => {
                         if !heartbeat_owns_account(&app, cycle, &session_token) {
@@ -3167,6 +3286,11 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
                             crate::commands::events::ACCOUNT_DIRECTORY,
                             Some(Vec::<crate::account_directory::AccountMachineDto>::new()),
                         );
+                        let _ = app.emit(
+                            crate::commands::events::ACCOUNT_BROWSERS,
+                            Some(Vec::<crate::account_directory::AccountBrowserDto>::new()),
+                        );
+                        browsers_reach_the_node(&app);
                     }
                     Err(_) => { /* transient: keep the last snapshot */ }
                 }
@@ -3195,12 +3319,32 @@ fn spawn_heartbeat(app: AppHandle, identity: SwarmIdentity, cycle: u64) -> bool 
 
 /// Wake the heartbeat loop for a tick at once — and nothing else changes.
 /// ADR-019 step 3: used when this machine's chat identity becomes known, or
-/// its chat node goes, so it is said — or no longer said — at once.
+/// its chat node goes, so it is said — or no longer said — at once. 0.22.0:
+/// and when the chat node holds a direct message for a sender this
+/// machine's list does not name — the list is usually just behind
+/// (`human_chat`), and the tick reads it again.
 pub(crate) fn wake_heartbeat(app: &AppHandle) {
     let services = app.state::<crate::commands::AppServices>();
     if let Some(wake) = services.swarm.room_wake.lock().expect("room wake").as_ref() {
         let _ = wake.send(());
     }
+}
+
+/// 0.22.0: the account's list was read or dropped — the chat node hears
+/// what follows from it. Every browser the list no longer names is put out
+/// of the room ([`crate::human_chat::evict`]), and what the node HELD for a
+/// sender its gates did not admit goes through them again
+/// ([`crate::human_chat::recheck`]): a browser seated a moment ago usually
+/// has its first line waiting there. The heartbeat thread, after each read,
+/// and wherever the list is cleared; with no node up, or nobody signed in,
+/// there is nothing to do — and the evictions are taken all the same, so
+/// none waits behind for a node that comes up under another list.
+fn browsers_reach_the_node(app: &AppHandle) {
+    let services = app.state::<crate::commands::AppServices>();
+    for peer in services.account_directory.take_evicted() {
+        crate::human_chat::evict(app, &peer);
+    }
+    crate::human_chat::recheck(app);
 }
 
 /// This installation's id — what its chat identity proves it belongs to
@@ -5432,6 +5576,149 @@ mod tests {
         assert_eq!(requests[0].method, "GET");
         assert_eq!(requests[0].path, "/api/v1/account/directory");
         assert_eq!(requests[0].header("x-msp-session"), Some(token.as_str()));
+    }
+
+    /// 0.22.0 (the website client): the directory carries the account's
+    /// browsers beside the machines — each row read only while it is one, a
+    /// bad row skipped — and it SAYS when it could not read them
+    /// (`browsersReadable: false`): that answer replaces nothing, for one
+    /// failed read must not put every browser out of the room. A server
+    /// from before the key, or one that says true, replaces the list with
+    /// what it has — nothing, where it has no key. The proof is read as the
+    /// gates check it: the website client's own known answer.
+    #[test]
+    fn the_directory_reads_the_browsers_and_says_when_it_could_not() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: std::sync::Arc<Mutex<Vec<CapturedRequest>>> = Default::default();
+        let sink = captured.clone();
+        let room = "ad5e4088e5e287fafde30a58e9515097";
+        let (peer, proof, key) = (
+            "12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB",
+            "cOnKe6Axjxa_wMfmcbN6te3hbl_w5u4DRhQX7K3CKDgWWL0lnmzoy3sl_ORqiv2uAn-TQmKJDeSLS_Ff6gRFBA",
+            "CAESIAOhB7_zzhC-HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+        );
+        assert!(is_chat_peer_id(peer) && is_room_id(room) && is_browser_proof(proof));
+        let machine = format!(
+            r#"{{"installationId":"{}","roomId":"{room}"}}"#,
+            "a".repeat(16)
+        );
+        let good = format!(
+            r#"{{"peerId":"{peer}","publicKeyB64":"{key}","name":"alice (browser)","roomId":"{room}","proofTsMs":1800000000000,"proofSigB64":"{proof}","seenAtMs":1800000001000}}"#
+        );
+        let never_seen = format!(
+            r#"{{"peerId":"{peer}","publicKeyB64":"{key}","name":"bob (browser)","roomId":"{room}","proofTsMs":1800000000000,"proofSigB64":"{proof}","seenAtMs":null}}"#
+        );
+        // The rows that are not one: an identity that is not a peer id; a
+        // blank name; a room the server does not write; a moment that is
+        // not a number, or is below zero; a proof in the MACHINE's alphabet;
+        // no proof at all; not even a row.
+        let bad = [
+            format!(r#"{{"peerId":"12D3KooW0","name":"x","roomId":"{room}","proofTsMs":1,"proofSigB64":"{proof}"}}"#),
+            format!(r#"{{"peerId":"{peer}","name":"   ","roomId":"{room}","proofTsMs":1,"proofSigB64":"{proof}"}}"#),
+            format!(r#"{{"peerId":"{peer}","name":"x","roomId":"{}","proofTsMs":1,"proofSigB64":"{proof}"}}"#, room.to_uppercase()),
+            format!(r#"{{"peerId":"{peer}","name":"x","roomId":"{room}","proofTsMs":"1800000000000","proofSigB64":"{proof}"}}"#),
+            format!(r#"{{"peerId":"{peer}","name":"x","roomId":"{room}","proofTsMs":-1,"proofSigB64":"{proof}"}}"#),
+            format!(r#"{{"peerId":"{peer}","name":"x","roomId":"{room}","proofTsMs":1,"proofSigB64":"{proof}=="}}"#),
+            format!(r#"{{"peerId":"{peer}","name":"x","roomId":"{room}","proofTsMs":1}}"#),
+            r#""not a row""#.to_owned(),
+        ]
+        .join(",");
+        let answers = [
+            // Read: two rows that are one, and eight that are not.
+            format!(
+                r#"{{"updateOrders":false,"browsersReadable":true,"machines":[{machine}],"browsers":[{good},{never_seen},{bad}]}}"#
+            ),
+            // Not read — the list is NOT replaced, whatever else it says.
+            format!(r#"{{"machines":[{machine}],"browsersReadable":false,"browsers":[]}}"#),
+            // A server from before the key: no list, and it replaces.
+            format!(r#"{{"machines":[{machine}]}}"#),
+            // The word is not the boolean false: it says nothing, and the
+            // absent key is an empty list, which replaces.
+            format!(r#"{{"machines":[{machine}],"browsersReadable":"false"}}"#),
+            // Called readable, and not a list: no answer to replace a list by.
+            format!(r#"{{"machines":[{machine}],"browsersReadable":true,"browsers":null}}"#),
+        ];
+        let answer_count = answers.len();
+        std::thread::spawn(move || {
+            for answer in &answers {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let request = serve_exchange(stream, Some(&http_response("200 OK", answer)));
+                sink.lock().unwrap_or_else(|p| p.into_inner()).push(request);
+            }
+        });
+        unsafe { std::env::set_var("DEEPFLUX_TRACKER_URL", format!("http://{addr}")) };
+        let identity = SwarmIdentity::load_or_create(&InMemorySessionStore::default()).unwrap();
+        let token = "t".repeat(64);
+        let client = TrackerClient::new();
+        let read = client.account_directory(&identity, &token).unwrap();
+        // Read, whole: the row as the gates read it.
+        assert!(!read.update_orders);
+        assert_eq!(
+            read.machines.len(),
+            1,
+            "a browser is never a row of the machines"
+        );
+        let browsers = read.browsers.as_deref().expect("the list was read");
+        assert_eq!(
+            browsers.len(),
+            2,
+            "two rows that are one; a bad row is skipped"
+        );
+        assert_eq!(browsers[0].peer, peer);
+        assert_eq!(browsers[0].name, "alice (browser)");
+        assert_eq!(browsers[0].seen_at_ms, Some(1_800_000_001_000));
+        assert_eq!(browsers[0].room_id.as_deref(), Some(room));
+        assert_eq!(browsers[0].proof_ts_ms, Some(1_800_000_000_000));
+        assert_eq!(browsers[0].proof_sig_b64.as_deref(), Some(proof));
+        assert!(
+            crate::account_directory::browser_owns(peer, room, 1_800_000_000_000, proof),
+            "and that proof is one the gates take"
+        );
+        assert_eq!(browsers[1].name, "bob (browser)");
+        assert_eq!(
+            browsers[1].seen_at_ms, None,
+            "never seen is a row all the same"
+        );
+        // Not read: nothing to replace the list with; the machines came.
+        let kept = client.account_directory(&identity, &token).unwrap();
+        assert_eq!(
+            kept.browsers, None,
+            "the server said it could not read them"
+        );
+        assert_eq!(kept.machines.len(), 1);
+        // A server from before the key: an empty list, a real answer.
+        let before = client.account_directory(&identity, &token).unwrap();
+        assert_eq!(before.browsers, Some(Vec::new()));
+        // A word that is not the boolean says nothing: the key is absent,
+        // and that is an empty list.
+        let not_false = client.account_directory(&identity, &token).unwrap();
+        assert_eq!(not_false.browsers, Some(Vec::new()));
+        // Said readable and not a list: kept, not replaced.
+        let not_a_list = client.account_directory(&identity, &token).unwrap();
+        assert_eq!(not_a_list.browsers, None);
+
+        unsafe { std::env::remove_var("DEEPFLUX_TRACKER_URL") };
+        let requests = recorded(&captured, answer_count);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.path == "/api/v1/account/directory")
+        );
+        // The two alphabets are never taken for one another.
+        assert!(!is_browser_proof(&format!("{}==", "A".repeat(86))));
+        assert!(!is_browser_proof(&format!("{}=", "A".repeat(85))));
+        assert!(!is_browser_proof(&format!("{}+", "A".repeat(85))));
+        assert!(!is_browser_proof("short"));
+        assert!(is_browser_proof(&format!("{}-_", "A".repeat(84))));
+        assert!(!is_chat_peer_proof(proof));
+        assert!(!is_room_id(&room.to_uppercase()));
+        assert!(!is_room_id(&room[..31]));
+        assert!(!is_room_id(&format!("{room}g")));
+        assert!(is_room_id("0123456789abcdef0123456789abcdef"));
     }
 
     /// ADR-026: an update order goes to that machine's own route, signed

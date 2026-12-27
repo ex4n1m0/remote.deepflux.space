@@ -79,6 +79,35 @@ members = [
     # Identity::load / public_key_of / proves for a shell that checks which
     # machine owns a chat identity. With no gate set, who may send is the
     # source's rule.
+    # (12) The browser client (rooms.rs + identity.rs + net.rs + hub.rs, the
+    # browser-client decisions D1-D15b, 2026-12-27): a browser answers only
+    # through the site mailbox, so the node asks the hub less, and takes a
+    # browser's Join and direct messages safely. JoinGate is asked about the
+    # voucher's key AND the guest id the Join claims (identity::peer_id_of) —
+    # a browser's chat key vouches its own Join. While a peer stays evicted
+    # (Rooms::evict, sent as Command::Evict) EVERY main-room envelope of it
+    # is ignored — chat, member list, rotation, clear, leave, key delivery,
+    # under its hand or sealed in its name — its direct conversations are
+    # forgotten, nothing is mailed to it and never a Leave; a Join of its
+    # that the gate admits again seats it again and ends that. A direct
+    # message from a sender the DM gate does not admit is HELD (16 a sender,
+    # 32 senders, 90 s) and replayed on Command::Recheck instead of dropped.
+    # The mailbox is drained on the room tick, FIRST in it — every
+    # 5 s while a listed browser is around (NodeConfig.browser_around), else
+    # the source's 60 s — and what a drained envelope makes is mailed in that
+    # same tick; a peer NodeConfig.mail_only_peer names is never dialled nor
+    # looked up. The hub bills every request, so: a member with nothing queued
+    # is looked up once a minute, not once a tick, and never while
+    # NodeConfig.peer_online says it is off; ONE dial attempt a tick a peer; a
+    # failed call is not repeated soon (a registration after five quick tries
+    # every 30 s; room reads 30 s, the founding write 60 s; a failed mailbox
+    # push 30 s, 60 s from the third in a row; a refused one (429) as soon as
+    # its Retry-After says, capped at five minutes — said by PushOutcome's
+    # kind, never by matching an error's text); the registration cycle is
+    # 240 s (HUB_REFRESH), a failed one coming back after its wait; a seated
+    # guest re-reads the room record every 120 s (GUEST_CHECK). With no hooks
+    # set, who may join and who may talk are the source's rules; the wire
+    # format, the admission proof and the crypto are untouched.
     # build.rs writes its per-clone secret to crates/secrets/ (gitignored).
     "crates/onlyhumans-core",
 ]

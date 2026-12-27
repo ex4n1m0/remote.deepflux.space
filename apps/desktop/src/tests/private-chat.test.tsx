@@ -13,6 +13,14 @@
  * machine's two panes has both in its head — Clear for THAT pane's view
  * alone, Stop for the task this window handed that machine.
  *
+ * 2026-12-27 (the website client): a BROWSER of the account — the owner on
+ * the website, a tile after the machines — opens the same pane as its
+ * website view: titled "‹name› · website", with Clear and no Stop, and the
+ * local Arzak staying on the right. A browser is never a machine: no
+ * Commander tab, no press on its head, no ask or stop to it. (This file's
+ * ipc mock names the browsers' verb and event only because these tests
+ * LIST browsers — the pane and the machines' tests need nothing of them.)
+ *
  * The doubles are the machine-talk.test ones (see the account-gate.test
  * note for why both the event-bus mock and Tauri's own test bridge are
  * needed). */
@@ -26,7 +34,7 @@ import { STOP_REACH_MS, useChat, withLine } from "../hooks/useChat";
 import { api } from "../ipc";
 import type { ChatBinding } from "../hooks/useChat";
 import type { ChatLine } from "../ipc";
-import type { AccountMachine, HumanRoomState, SwarmState } from "../types";
+import type { AccountBrowser, AccountMachine, HumanRoomState, SwarmState } from "../types";
 
 // A controllable event bus (the machine-talk.test doctrine): every listener
 // the hooks install lands here, kept by name, so a test can push state the
@@ -81,6 +89,11 @@ vi.mock("../ipc", () => ({
     accountDirectoryMachines: vi.fn(async () => {
       throw new Error("no bridge");
     }),
+    // 2026-12-27 (the website client): the account's browsers — the machines'
+    // own pull, for a list of their own.
+    accountDirectoryBrowsers: vi.fn(async () => {
+      throw new Error("no bridge");
+    }),
     updateState: vi.fn(async () => {
       throw new Error("no bridge");
     }),
@@ -115,6 +128,7 @@ vi.mock("../ipc", () => ({
   UPDATE_EVENT: "update://state",
   SWARM_EVENT: "swarm://state",
   ACCOUNT_DIRECTORY_EVENT: "app://account-directory",
+  ACCOUNT_BROWSERS_EVENT: "app://account-browsers",
   HUMAN_ROOM_STATE_EVENT: "human-chat://state",
   HUMAN_ROOM_MESSAGE_EVENT: "human-chat://message",
   HUMAN_ROOM_LOG_EVENT: "human-chat://log",
@@ -189,6 +203,17 @@ const phone: AccountMachine = {
   update_order: null,
 };
 
+/** 2026-12-27 (the website client): a browser of the account — the owner on
+ *  the website, named by the directory "<user> (browser)" and addressed by
+ *  a chat peer id (52 characters, as every id of an Ed25519 key). Seen just
+ *  now. In the window it is called "someone · website". */
+const site: AccountBrowser = {
+  peer: "12D3KooWCvneWQs8ikxsnenK2WF3oX7vDeLsXC4y3YcceCm8qahf",
+  name: "someone (browser)",
+  seen_at_ms: Date.now(),
+};
+const SITE_LABEL = "someone · website";
+
 /** Tauri's test bridge (see the account-gate.test note). */
 const installBridge = () => mockIPC(() => null, { shouldMockEvents: true });
 
@@ -196,6 +221,7 @@ beforeEach(() => {
   vi.mocked(api.swarmStatus).mockReset().mockResolvedValue(joined);
   vi.mocked(api.roomsState).mockReset().mockRejectedValue(new Error("no bridge"));
   vi.mocked(api.accountDirectoryMachines).mockReset().mockRejectedValue(new Error("no bridge"));
+  vi.mocked(api.accountDirectoryBrowsers).mockReset().mockRejectedValue(new Error("no bridge"));
   vi.mocked(api.chatHistory).mockReset().mockResolvedValue([]);
   vi.mocked(api.chatSend).mockReset().mockResolvedValue(undefined);
   installBridge();
@@ -216,10 +242,12 @@ describe("the app's views (the owner's design of 2026-12-26)", () => {
   const localArzak = () => document.querySelector("aside.assistant");
   const machineArzak = () => document.querySelector(".agent-box");
 
-  /** Signed in, the account's chat up, the account's machines listed. */
-  const openApp = async (machines: AccountMachine[] = [self, laptop]) => {
+  /** Signed in, the account's chat up, the account's machines listed — and
+   *  its browsers (none, unless a test lists them). */
+  const openApp = async (machines: AccountMachine[] = [self, laptop], browsers: AccountBrowser[] = []) => {
     vi.mocked(api.roomsState).mockResolvedValue(roomJoined);
     vi.mocked(api.accountDirectoryMachines).mockResolvedValue(machines);
+    vi.mocked(api.accountDirectoryBrowsers).mockResolvedValue(browsers);
     render(<App />);
     await screen.findByRole("heading", { name: "Only Humans Chat" });
   };
@@ -366,6 +394,101 @@ describe("the app's views (the owner's design of 2026-12-26)", () => {
     const arzak = screen.getByLabelText("Agent on the remote machine");
     expect(within(arzak).queryByText("hello dear")).toBeNull();
   });
+
+  // 2026-12-27 (the website client): the owner on the website is a browser
+  // of the account — a tile after the machines, a private pane of its own,
+  // and never a machine.
+  it("a browser's tile comes after the machines — pressed, the middle is the private chat with the owner at the website, its head the name and the sign only", async () => {
+    await openApp([self, laptop], [site]);
+    // After this computer and the machines: another list.
+    expect([...rail().querySelectorAll(".rail-name")].map((el) => el.textContent)).toEqual([
+      "ZRTZ3080",
+      "LAPTOP",
+      SITE_LABEL,
+    ]);
+    fireEvent.click(within(rail()).getByRole("button", { name: SITE_LABEL }));
+    const pane = await screen.findByLabelText(`Private chat with ${SITE_LABEL}`);
+    // Picked, like a machine: the accent edge.
+    expect(within(rail()).getByRole("button", { name: SITE_LABEL }).closest("li")?.className).toBe("rail-box active");
+    // The head: the label and the online mark — and NOT ONE press. A browser
+    // is no computer: no Screenshot, no Update, no Remove.
+    const head = document.querySelector(".machine-head") as HTMLElement;
+    expect(within(head).getByRole("heading").textContent).toBe(SITE_LABEL);
+    expect(within(head).getByText("online")).toBeTruthy();
+    expect(within(head).queryAllByRole("button")).toEqual([]);
+    // The middle under it: the private pane, titled by the same label.
+    expect(pane.querySelector("header .agent-box-title")?.textContent).toBe(SITE_LABEL);
+    expect(within(pane).getByText("Nothing yet — say hello to the person at the website.")).toBeTruthy();
+    // The right: the LOCAL Arzak, exactly as in the group view — a browser
+    // has no agent here to talk to.
+    expect(screen.getByRole("complementary", { name: "Arzak" })).toBeTruthy();
+    expect(screen.queryByLabelText("Agent on the remote machine")).toBeNull();
+    expect(screen.queryByText(/answers once this room's chat is up/)).toBeNull();
+    // And the group chat, as in a machine's view: hidden, not gone.
+    expect(groupPane()?.hasAttribute("hidden")).toBe(true);
+  });
+
+  it("a browser is never a machine: no Commander tab of its own", async () => {
+    await openApp([self, laptop], [site]);
+    expect(
+      within(screen.getByRole("tablist", { name: "Views" })).getAllByRole("tab").map((tab) => tab.textContent),
+    ).toEqual(["Arzak", "Commander · This PC", "Commander · LAPTOP"]);
+  });
+
+  it("a line typed there reaches chat_send by the browser's own peer id — and their line arrives as theirs", async () => {
+    await openApp([self, laptop], [site]);
+    fireEvent.click(within(rail()).getByRole("button", { name: SITE_LABEL }));
+    const pane = await screen.findByLabelText(`Private chat with ${SITE_LABEL}`);
+    const input = within(pane).getByLabelText("Private message") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "hi from the computer" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    // The browser's peer id, exactly as the directory gives it — made into
+    // nothing here — and person to person: never the agent's flag.
+    await waitFor(() => expect(api.chatSend).toHaveBeenCalledWith(site.peer, "hi from the computer", false));
+    expect(vi.mocked(api.chatSend).mock.calls.every((call) => call[2] === false)).toBe(true);
+    expect(within(pane).getAllByText("hi from the computer")).toHaveLength(1);
+    // Their line arrives under the same key (the backend says `user`; the
+    // window reads it as theirs), said by the label.
+    act(() =>
+      emit("engine://chat", { peer: site.peer.toLowerCase(), id: 701, ts_ms: 2, sender: "user", body: "hello dear" }),
+    );
+    const line = within(pane).getByText("hello dear").closest(".chat-msg") as HTMLElement;
+    expect(line.className).toBe("chat-msg incoming");
+    expect(line.querySelector(".chat-who")?.textContent).toBe(SITE_LABEL);
+    expect(api.agentRemoteStop).not.toHaveBeenCalled();
+  });
+
+  it("a picked browser that goes off the list: back to the group view — its tile gone, nothing picked", async () => {
+    await openApp([self, laptop], [site]);
+    fireEvent.click(within(rail()).getByRole("button", { name: SITE_LABEL }));
+    await screen.findByLabelText(`Private chat with ${SITE_LABEL}`);
+    await waitFor(() => expect(listeners.has("app://account-browsers")).toBe(true));
+    // The account's list no longer has it (the tab closed, the owner left
+    // the website): its view is nobody's to show.
+    act(() => emit("app://account-browsers", []));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Only Humans Chat" })).toBeTruthy());
+    expect(screen.queryByRole("button", { name: SITE_LABEL })).toBeNull();
+    expect(screen.queryByRole("heading", { name: SITE_LABEL })).toBeNull();
+    expect(document.querySelector(".private-conversation")).toBeNull();
+    expect([...rail().querySelectorAll(".rail-name")].map((el) => el.textContent)).toEqual(["ZRTZ3080", "LAPTOP"]);
+  });
+
+  it("the list is the push's too: a browser that comes on while the window is open shows by itself", async () => {
+    await openApp([self, laptop]);
+    expect(screen.queryByRole("button", { name: /website/ })).toBeNull();
+    await waitFor(() => expect(listeners.has("app://account-browsers")).toBe(true));
+    act(() => emit("app://account-browsers", [site]));
+    expect(await within(rail()).findByRole("button", { name: SITE_LABEL })).toBeTruthy();
+  });
+
+  it("a browser seen long ago is offline, as a computer is: its name dimmed, and its head says so", async () => {
+    await openApp([self, laptop], [{ ...site, seen_at_ms: Date.now() - 10 * 60_000 }]);
+    const tile = await within(rail()).findByRole("button", { name: SITE_LABEL });
+    expect(tile.className).toBe("rail-name offline");
+    fireEvent.click(tile);
+    await screen.findByLabelText(`Private chat with ${SITE_LABEL}`);
+    expect(screen.getByText("offline")).toBeTruthy();
+  });
 });
 
 describe("PrivateChat", () => {
@@ -483,6 +606,121 @@ describe("PrivateChat", () => {
     expect((screen.getByLabelText("Private message") as HTMLInputElement).value).toBe("😀😃");
     // …and the pane keeps the glyphs it picked last.
     expect(pane().querySelectorAll(".emoji-pop").length).toBe(1);
+  });
+});
+
+/** 2026-12-27 (the website client): the pane of a BROWSER of the account —
+ *  the owner on the website, its tile picked in the rail. The same pane (a
+ *  private chat, the same composer, the same Clear), titled by the
+ *  browser's label "‹name› · website" — as its tile and its head are — and
+ *  with no Stop: a browser runs no asks, so this window hands it no task
+ *  to end. */
+describe("PrivateChat — the website view (2026-12-27)", () => {
+  const LABEL = SITE_LABEL;
+  /** The browser's peer id, as the directory gives it — as cased. */
+  const PEER = site.peer;
+  const history: ChatLine[] = [
+    { id: 1, ts_ms: 1, sender: "user", body: "hi from the computer" },
+    { id: 2, ts_ms: 2, sender: "peer-user", body: "hello dear" },
+  ];
+  const binding = (over: Partial<ChatBinding> = {}): ChatBinding => ({
+    lines: [],
+    sending: false,
+    send: vi.fn(async () => {}),
+    refresh: vi.fn(async () => {}),
+    stop: vi.fn(async () => {}),
+    stopState: "idle" as const,
+    stopLost: false,
+    cleared: new Set<number>(),
+    clearView: vi.fn(),
+    ...over,
+  });
+  const pane = () => screen.getByLabelText(`Private chat with ${LABEL}`);
+  const title = () => pane().querySelector("header .agent-box-title")?.textContent;
+  const headButtons = () => [...pane().querySelectorAll("header button")].map((button) => button.textContent);
+
+  it("is titled by the browser's label, and an incoming line is theirs under the same — never \"the person at …\"", () => {
+    const { container } = render(
+      <PrivateChat name={LABEL} website chat={binding({ lines: history })} roomChatUp />,
+    );
+    expect(title()).toBe(LABEL);
+    expect([...container.querySelectorAll(".chat-who")].map((who) => who.textContent)).toEqual(["you", LABEL]);
+    // Arrivals come in, ours go out — as in a machine's pane.
+    expect([...container.querySelectorAll(".chat-msg")].map((m) => m.className)).toEqual([
+      "chat-msg outgoing",
+      "chat-msg incoming",
+    ]);
+  });
+
+  it("carries Clear, as every pane — and no Stop, nor a word of one: a browser runs no asks", () => {
+    const chat = binding({ lines: history });
+    render(<PrivateChat name={LABEL} website chat={chat} roomChatUp />);
+    expect(headButtons()).toEqual(["Clear"]);
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "stopping…" })).toBeNull();
+    // Clear is the Clear of every pane: THIS view alone, and no verb spent.
+    fireEvent.click(within(pane()).getByRole("button", { name: "Clear" }));
+    expect(chat.clearView).toHaveBeenCalledWith(history);
+    expect(chat.send).not.toHaveBeenCalled();
+    expect(chat.stop).not.toHaveBeenCalled();
+  });
+
+  it("whatever the thread holds — an ask awaited, a stop lost — the website view offers no Stop and says nothing of one", () => {
+    render(
+      <PrivateChat
+        name={LABEL}
+        website
+        chat={binding({
+          lines: [{ id: 1, ts_ms: 1, sender: "to-agent", body: "clean temp files" }],
+          stopState: "stopping",
+          stopLost: true,
+        })}
+        roomChatUp
+      />,
+    );
+    expect(headButtons()).toEqual(["Clear"]);
+    expect(screen.queryByRole("button", { name: /stop/i })).toBeNull();
+    expect(screen.queryByText(/did not answer the stop/)).toBeNull();
+  });
+
+  it("a line sends as the person's — to the browser's peer id, exactly as the directory gives it", async () => {
+    // On its REAL thread (useChat), keyed by the peer id as the rail gives it.
+    function Site() {
+      const chat = useChat(PEER);
+      return <PrivateChat name={LABEL} website chat={chat} roomChatUp />;
+    }
+    render(<Site />);
+    await waitFor(() => expect(api.chatHistory).toHaveBeenCalledWith(PEER));
+    const input = within(pane()).getByLabelText("Private message") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "hello there" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    // Person to person: no agent flag — and the key as cased, for the
+    // backend to pass through as it is.
+    await waitFor(() => expect(api.chatSend).toHaveBeenCalledWith(PEER, "hello there", false));
+    expect(within(pane()).getAllByText("hello there")).toHaveLength(1);
+    // Their line arrives under the same key (the backend says `user`; the
+    // window reads it as theirs)…
+    act(() => emit("engine://chat", { peer: PEER.toLowerCase(), id: 702, ts_ms: 2, sender: "user", body: "hello dear" }));
+    const line = within(pane()).getByText("hello dear").closest(".chat-msg") as HTMLElement;
+    expect(line.className).toBe("chat-msg incoming");
+    expect(line.querySelector(".chat-who")?.textContent).toBe(LABEL);
+    expect(api.agentRemoteStop).not.toHaveBeenCalled();
+  });
+
+  it("empty, it says hello to the person at the website; not up, it waits for them in the person's own words", () => {
+    const view = render(<PrivateChat name={LABEL} website chat={binding()} roomChatUp />);
+    expect(pane().querySelector(".conversation-log")?.textContent).toBe(
+      "Nothing yet — say hello to the person at the website.",
+    );
+    expect((within(pane()).getByLabelText("Private message") as HTMLInputElement).placeholder).toBe(`message ${LABEL}…`);
+    view.rerender(<PrivateChat name={LABEL} website chat={binding()} roomChatUp={false} />);
+    expect(
+      within(pane()).getByText(
+        "The person at the website is reachable once this room's chat is up — it starts by itself.",
+      ),
+    ).toBeTruthy();
+    // The pane of a browser never speaks of a machine.
+    expect(within(pane()).queryByText(/machine/)).toBeNull();
   });
 });
 
@@ -805,7 +1043,7 @@ describe("what the machine's thread keeps (useChat, 0.21.0)", () => {
     });
     expect(result.current.stopState).toBe("stopping");
     // Press Stop, emit nothing, advance two minutes: still stopping — the
-    // stop and its answer can both travel by the mailbox, emptied every 30 s.
+    // stop and its answer can both travel by the mailbox, emptied every 60 s.
     act(() => {
       vi.advanceTimersByTime(120_000);
     });

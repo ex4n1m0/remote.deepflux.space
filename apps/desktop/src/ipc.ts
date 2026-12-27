@@ -5,6 +5,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AccountBrowser,
   AccountMachine,
   CommanderJob,
   CommanderListing,
@@ -49,6 +50,10 @@ export const UPDATE_EVENT = "update://state";
 export const SWARM_EVENT = "swarm://state";
 /** ADR-013 P2 account directory snapshot push (payload: AccountMachine[]). */
 export const ACCOUNT_DIRECTORY_EVENT = "app://account-directory";
+/** 2026-12-27 (the website client): the account's browsers push (payload:
+ * AccountBrowser[]) — the owner's tabs, private-chat partners and never
+ * machines, whenever the list changes. */
+export const ACCOUNT_BROWSERS_EVENT = "app://account-browsers";
 
 /** ADR-013 D4/P3 human chat (humans-only E2E rooms): state snapshot push. */
 export const HUMAN_ROOM_STATE_EVENT = "human-chat://state";
@@ -121,6 +126,10 @@ export const api = {
   // ADR-013 P2 account directory: the website account's machines — the
   // rail's machine list (ADR-020: the pairing list is gone).
   accountDirectoryMachines: (): Promise<AccountMachine[]> => invoke("account_directory_machines"),
+  // 2026-12-27 (the website client): the account's browsers — the same bare
+  // list the machines command answers, and a list of their own: a browser
+  // is a private-chat partner, never a machine.
+  accountDirectoryBrowsers: (): Promise<AccountBrowser[]> => invoke("account_directory_browsers"),
   // 0.21.0 (the owner, 2026-12-26): take a computer out of the account from
   // its own page — and it can be added again as soon as someone signs in on
   // it. `target` is its installation id, as the update order's is. It

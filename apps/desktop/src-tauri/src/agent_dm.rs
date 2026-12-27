@@ -20,6 +20,17 @@
 //!   in the room — it already decides that for screen control — never about
 //!   who owns an identity. Nobody's, two machines', unproven, a list that is
 //!   not this room's, an empty or dropped list: nobody is answered.
+//! - **Since 0.22.0 (the website client): also a BROWSER of this room** —
+//!   the owner on the website, a chat identity the account's list names with
+//!   a proof it holds its own key. One rule for both
+//!   ([`crate::account_directory::AccountDirectory::talker_of_chat`]): the
+//!   proven identity of one machine or of one listed browser of this room,
+//!   and nobody else's. A browser's ask is read as a PERSON's, whatever it
+//!   says — a browser has no assistant — and runs as an ask from this room,
+//!   with the same restricted powers; its answer goes back the same way,
+//!   and only while it is still listed. This machine never asks a browser
+//!   and never stops one: every way OUT goes through the machines' own
+//!   lookup, so a browser's key names nobody there.
 //! - **Sharing is about the screen only** (ADR-019 step 4, the owner's
 //!   ruling of 2026-12-12): whether the machine that asks, or the one asked,
 //!   shares its screen does not matter. A machine that shares none is
@@ -68,6 +79,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
+use crate::account_directory::Talker;
 use crate::agent::tools::TurnOrigin;
 use crate::agent::{By, StopLanding};
 use crate::commands::AppServices;
@@ -281,10 +293,11 @@ pub(crate) fn unpack(body: &str) -> Option<Wire> {
 /// the frame carries, which is not read. As long as an ask's, because a stop
 /// names its ask ([`Wire::for_call`]) and is handled once: a late one brakes
 /// nothing else, and between two computers on different networks it travels
-/// by the server's mailbox — which a machine empties every thirty seconds —
-/// with its answer coming back the same way. (Good for a minute, with no
-/// tolerance for clocks that differ, a real share of stops was dropped as
-/// old on the way.)
+/// by the server's mailbox — which a machine empties every five seconds
+/// while a browser of the account is around, and once a minute otherwise
+/// (0.22.0) — with its answer coming back the same way. (Good for a
+/// minute, with no tolerance for clocks that differ, a real share of stops
+/// was dropped as old on the way.)
 pub(crate) fn stop_fresh(ts_ms: u64, now_ms: u64) -> bool {
     fresh(ts_ms, Some(ASK_MAX_AGE_MS), now_ms)
 }
@@ -341,6 +354,11 @@ struct State {
     /// times), for the stop's own rate — apart from the asks', so that a
     /// flood of stops takes no ask's allowance and no ask takes it.
     stopped: std::sync::Mutex<HashMap<String, VecDeque<u64>>>,
+    /// 0.22.0: the asks this machine took or refused from a LISTED BROWSER
+    /// — (call id, its chat identity), oldest first, bounded like the
+    /// others. An ask a browser made is answered only while the browser is
+    /// still one of this room's ([`send_reply`]).
+    browser_asks: AskList,
     counter: AtomicU64,
     /// Whether this machine's chat node is up: its identity is said in each
     /// heartbeat only while it is.
@@ -358,6 +376,7 @@ static STATE: std::sync::LazyLock<State> = std::sync::LazyLock::new(|| State {
     seen: std::sync::Mutex::new(VecDeque::new()),
     asked: std::sync::Mutex::new(HashMap::new()),
     stopped: std::sync::Mutex::new(HashMap::new()),
+    browser_asks: std::sync::Mutex::new(VecDeque::new()),
     counter: AtomicU64::new(0),
     node_up: AtomicBool::new(false),
     receiving: std::sync::Mutex::new(()),
@@ -585,12 +604,28 @@ pub(crate) fn gate(app: AppHandle, room_id: String) -> onlyhumans_core::rooms::D
 }
 
 /// [`gate`]'s rule, as a function: may the chat identity `peer` talk to this
-/// machine in a direct message — is it the proven chat identity of one
-/// machine of this room, code or no code.
+/// machine in a direct message — is it the proven chat identity of ONE
+/// machine of this room, code or no code; or (0.22.0) of one listed browser
+/// of it. One rule for every envelope of a direct conversation, whoever
+/// sits behind it.
 pub(crate) fn allowed(app: &AppHandle, room_id: &str, peer: &str) -> bool {
     app.state::<AppServices>()
         .account_directory
-        .machine_of_chat(room_id, peer)
+        .talker_of_chat(room_id, peer)
+        .is_some()
+}
+
+/// 0.22.0: does the one who asked still stand to be answered — is `key`
+/// still a machine of this room, or a listed browser of it, each proving
+/// its chat identity ([`crate::agent`]'s `still_stands` asks it when the
+/// ask's turn comes, minutes after the ask arrived)? `key` is the asker's,
+/// as this module knows an asker by: a machine's own, or a browser's peer
+/// id in lower case. False for one the account's list no longer names —
+/// nothing runs for it then — and for a key that names nobody.
+pub(crate) fn asker_stands(app: &AppHandle, key: &str) -> bool {
+    app.state::<AppServices>()
+        .account_directory
+        .talker_of_key(key)
         .is_some()
 }
 
@@ -1105,22 +1140,25 @@ fn stop_arrival(
 }
 
 /// 0.21.0: a `stop` arrived from the machine `key` (its label is `label`,
-/// what the person here is told). It reaches the assistant's brake and
-/// nothing else: it wakes no assistant, draws no reply and is kept in no
-/// conversation — the turn it ends says itself, in its own error, who
-/// stopped it. `message` is the stop as it was read. Only two stops leave a
+/// what the person here is told) — or, 0.22.0, from a browser of the
+/// account, by its peer id in lower case. It reaches the assistant's brake
+/// and nothing else: it wakes no assistant, draws no reply and is kept in
+/// no conversation — the turn it ends says itself, in its own error, who
+/// stopped it. `message` is the stop as it was read; `sender_id` is who
+/// sent it, for the rate — a machine's installation id, a browser's key.
+/// Only two stops leave a
 /// trace in the audit (a review finding of 0.21.0: every ignored one wrote a
 /// row, and one machine could turn the file over in an afternoon): one that
 /// braked a turn, here — and one whose ask is refused before it starts,
 /// when it comes up ([`crate::agent::still_stands`]).
-fn stopped_from(app: &AppHandle, key: &str, label: Option<&str>, machine_id: &str, message: &Wire) {
+fn stopped_from(app: &AppHandle, key: &str, label: Option<&str>, sender_id: &str, message: &Wire) {
     let now = now_ms();
     let services = app.state::<AppServices>();
-    // A label is the machine's own claim: short, on one line, nothing
-    // invisible — and with none, its key.
+    // A label is the sender's own claim — the directory's, for a browser:
+    // short, on one line, nothing invisible — and with none, its key.
     let name = machine_name(key, label);
     let arrival = stop_arrival(
-        stop_within_rate(machine_id, now),
+        stop_within_rate(sender_id, now),
         stop_fresh(message.ts_ms, now),
         message.for_call.as_deref().is_some_and(is_a_stop_s_call),
         // Whose turn runs is the assistant's to say — and to brake, in one
@@ -1297,26 +1335,35 @@ pub(crate) fn received(app: AppHandle, peer: String, body: String) {
         eprintln!("[agent-dm] a direct message with no list of this room — ignored");
         return;
     };
-    let Some(machine) = directory.machine_of_chat(&room, &peer) else {
+    let Some(talker) = directory.talker_of_chat(&room, &peer) else {
         eprintln!(
-            "[agent-dm] a direct message from an identity that is not one proven machine of this room — ignored"
+            "[agent-dm] a direct message from an identity that is neither a proven machine nor a listed browser of this room — ignored"
         );
         return;
     };
-    // The machine's key — its device code, or its installation id while it
-    // shares no screen: what it is known by here, whatever it shares.
-    let key = machine.key();
+    // What the one who talks is known by here: a machine's key — its device
+    // code, or its installation id while it shares no screen — or a
+    // browser's, its peer id in lower case. A browser has no assistant, so
+    // its ask is read as a person's, whatever `by` says; and no installation,
+    // so its key is its bucket for the rates — a machine's is its
+    // installation id, whatever key or chat identity it goes by.
+    let from_a_browser = matches!(talker, Talker::Browser(_));
+    let key = talker.key();
+    let by = if from_a_browser {
+        By::Person
+    } else {
+        message.by
+    };
+    let bucket = match &talker {
+        Talker::Machine(machine) => machine.installation_id.clone(),
+        Talker::Browser(_) => key.clone(),
+    };
+    let label = talker.name();
     match message.role {
         // 0.21.0: a stop reaches the assistant's brake and nothing else — it
         // wakes nothing, so it comes before everything below, which is all
         // about asks.
-        Role::Stop => stopped_from(
-            &app,
-            &key,
-            machine.label.as_deref(),
-            &machine.installation_id,
-            &message,
-        ),
+        Role::Stop => stopped_from(&app, &key, label, &bucket, &message),
         Role::Reply | Role::NotTaken => {
             // An answer is kept for the ask THIS machine made to the machine
             // that answers, and once — under the key the ask was made under:
@@ -1356,9 +1403,14 @@ pub(crate) fn received(app: AppHandle, peer: String, body: String) {
             }
             // The same ask again (it was re-sent), a machine that asks too
             // often, or one to take.
-            let admission = admit(&machine.installation_id, &peer, &message.call, now);
+            let admission = admit(&bucket, &peer, &message.call, now);
             if admission == Admission::Again {
                 return;
+            }
+            // 0.22.0: a browser's ask is remembered as one, so its answer —
+            // or its refusal — is sent only while the browser is listed.
+            if from_a_browser {
+                push_bounded(&STATE.browser_asks, &message.call, &peer);
             }
             if admission == Admission::TooBusy {
                 // Beyond the rate — such asks may come without end, so this
@@ -1367,7 +1419,7 @@ pub(crate) fn received(app: AppHandle, peer: String, body: String) {
                     &app,
                     &key,
                     Some(&message.call),
-                    Some(message.by),
+                    Some(by),
                     false,
                 );
                 return;
@@ -1383,7 +1435,7 @@ pub(crate) fn received(app: AppHandle, peer: String, body: String) {
             crate::chat::record_line(
                 &app,
                 &key,
-                if message.by == By::Assistant {
+                if by == By::Assistant {
                     crate::chat::ASK_BY_ASSISTANT
                 } else {
                     "user"
@@ -1395,10 +1447,10 @@ pub(crate) fn received(app: AppHandle, peer: String, body: String) {
             // runs later than ten minutes after that, whatever its stamp.
             let taken = services.assistant.deliver_room_ask(
                 &key,
-                machine.label.as_deref(),
+                label,
                 clipped(&message.text),
                 Some(&message.call),
-                message.by,
+                by,
                 crate::agent::AskWindow {
                     sent_at_ms: message.ts_ms,
                     good_ms: message.good_ms,
@@ -1408,13 +1460,7 @@ pub(crate) fn received(app: AppHandle, peer: String, body: String) {
             if !taken {
                 // Within the rate, over a direct message: answered every
                 // time, so the machine that asked is not left waiting.
-                crate::agent::send_not_taken_reply(
-                    &app,
-                    &key,
-                    Some(&message.call),
-                    Some(message.by),
-                    true,
-                );
+                crate::agent::send_not_taken_reply(&app, &key, Some(&message.call), Some(by), true);
             }
         }
     }
@@ -1422,13 +1468,29 @@ pub(crate) fn received(app: AppHandle, peer: String, body: String) {
 
 /// The answer to an ask that came over a direct message — the reply leg of
 /// [`crate::agent::send_agent_reply`]. False: the call was not one this
-/// machine took or refused, was answered already, or the chat is not up; the
+/// machine took or refused, was answered already, the chat is not up; or —
+/// 0.22.0 — the browser that asked is no longer one of this room's. The
 /// caller then does NOT answer another way.
 pub(crate) fn send_reply(app: &AppHandle, call: &str, text: &str) -> bool {
     let peer = take_from(&STATE.taken, call).or_else(|| take_from(&STATE.refused, call));
     let Some(peer) = peer else {
         return false;
     };
+    // 0.22.0: an ask a BROWSER made is answered only while the browser is
+    // still one of this room's — the list is read live, as it was when the
+    // ask arrived. (A machine's answer goes as it always did.)
+    if take_from(&STATE.browser_asks, call).is_some() {
+        let directory = &app.state::<AppServices>().account_directory;
+        let still_listed = directory
+            .room()
+            .is_some_and(|room| directory.browser_of_chat(&room, &peer).is_some());
+        if !still_listed {
+            eprintln!(
+                "[agent-dm] the answer is not sent: the browser that asked is no longer one of this room's"
+            );
+            return false;
+        }
+    }
     let services = app.state::<AppServices>();
     if !chat_is_up(&services.human_chat.current().status) {
         eprintln!("[agent-dm] the answer could not be sent: this machine's chat is not up");
@@ -1666,7 +1728,8 @@ mod tests {
     /// As long as an ask is, for a stop names its ask and is handled once;
     /// and it must be, for between two computers on different networks a
     /// stop travels by the server's mailbox, which a machine empties every
-    /// thirty seconds, and its answer comes back the same way.
+    /// five seconds while a browser of the account is around and once a
+    /// minute otherwise (0.22.0), and its answer comes back the same way.
     #[test]
     fn a_stop_is_good_for_as_long_as_the_ask_it_names_by_the_receivers_clock() {
         const {
@@ -2477,5 +2540,167 @@ mod tests {
         );
         assert_eq!(presence_in_chat(None, &members), None);
         assert_eq!(presence_in_chat(None, &[]), None);
+    }
+
+    /// 0.22.0 (the website client): what travels is one line of JSON in ONE
+    /// order, and the website client packs and reads these very bytes (its
+    /// `lib/browser/deepmulti.ts`; its tests pin the same lines). Rust is
+    /// the source of truth: each line here is the known answer the website's
+    /// tests assert, so the two sides cannot drift apart unnoticed.
+    #[test]
+    fn a_direct_message_travels_as_the_website_client_reads_it() {
+        assert_eq!(KIND, "DeepMulti-agent-v1");
+        assert_eq!(CALL_PREFIX, "agentdm-");
+        let wire =
+            |role: Role, call: &str, text: &str, ts_ms: u64, by: By, good_ms: Option<u64>| Wire {
+                role,
+                call: call.to_owned(),
+                text: text.to_owned(),
+                ts_ms,
+                by,
+                good_ms,
+                for_call: None,
+            };
+        // A plain ask, as a browser sends one: no `for_call` when there is
+        // none, and `good_ms` written null when there is none.
+        let plain = r#"{"kind":"DeepMulti-agent-v1","role":"ask","call":"agentdm-9","text":"x","ts_ms":1760000000000,"by":"person","good_ms":null}"#;
+        let plain_wire = wire(
+            Role::Ask,
+            "agentdm-9",
+            "x",
+            1_760_000_000_000,
+            By::Person,
+            None,
+        );
+        assert_eq!(pack(&plain_wire), plain);
+        assert_eq!(unpack(plain), Some(plain_wire));
+        // A person's ask, as a box sends it.
+        let ask = r#"{"kind":"DeepMulti-agent-v1","role":"ask","call":"agentdm-5-1","text":"open Notepad","ts_ms":7,"by":"person","good_ms":600000}"#;
+        let ask_wire = wire(
+            Role::Ask,
+            "agentdm-5-1",
+            "open Notepad",
+            7,
+            By::Person,
+            Some(600_000),
+        );
+        assert_eq!(pack(&ask_wire), ask);
+        assert_eq!(unpack(ask), Some(ask_wire));
+        // A stop, naming its ask — the field comes last, and only when there
+        // is one.
+        let stop_json = r#"{"kind":"DeepMulti-agent-v1","role":"stop","call":"agentdm-8-2","text":"","ts_ms":9,"by":"person","good_ms":60000,"for_call":"agentdm-5-1"}"#;
+        let stop_wire = Wire {
+            for_call: Some("agentdm-5-1".to_owned()),
+            ..wire(Role::Stop, "agentdm-8-2", "", 9, By::Person, Some(60_000))
+        };
+        assert_eq!(pack(&stop_wire), stop_json);
+        assert_eq!(unpack(stop_json), Some(stop_wire));
+        // The answer a machine writes back (`send_reply`): by a person's,
+        // no window of its own — and a newline in the text is JSON's escape.
+        let reply = r#"{"kind":"DeepMulti-agent-v1","role":"reply","call":"agentdm-1760000000000-3","text":"done\nall good","ts_ms":1760000000001,"by":"person","good_ms":null}"#;
+        let reply_wire = wire(
+            Role::Reply,
+            "agentdm-1760000000000-3",
+            "done\nall good",
+            1_760_000_000_001,
+            By::Person,
+            None,
+        );
+        assert_eq!(pack(&reply_wire), reply);
+        assert_eq!(unpack(reply), Some(reply_wire));
+        // By a machine's assistant, as it asks.
+        let theirs = r#"{"kind":"DeepMulti-agent-v1","role":"ask","call":"agentdm-1-1","text":"run that","ts_ms":1760000000000,"by":"assistant","good_ms":60000}"#;
+        let theirs_wire = wire(
+            Role::Ask,
+            "agentdm-1-1",
+            "run that",
+            1_760_000_000_000,
+            By::Assistant,
+            Some(60_000),
+        );
+        assert_eq!(pack(&theirs_wire), theirs);
+        assert_eq!(unpack(theirs), Some(theirs_wire));
+        // Every role, in the website client's own order, reads back whole.
+        for role in [Role::Ask, Role::Reply, Role::NotTaken, Role::Stop] {
+            let packed = pack(&wire(
+                role,
+                "agentdm-1-0",
+                "run this",
+                1_760_000_000_000,
+                By::Person,
+                None,
+            ));
+            assert!(
+                packed.starts_with("{\"kind\":\"DeepMulti-agent-v1\",\"role\":\""),
+                "{packed}"
+            );
+            let field = |name: &str| packed.find(name).expect("every field is written");
+            assert!(
+                field("\"kind\"") < field("\"role\"")
+                    && field("\"role\"") < field("\"call\"")
+                    && field("\"call\"") < field("\"text\"")
+                    && field("\"text\"") < field("\"ts_ms\"")
+                    && field("\"ts_ms\"") < field("\"by\"")
+                    && field("\"by\"") < field("\"good_ms\""),
+                "{packed}"
+            );
+        }
+    }
+
+    /// 0.22.0 (the website client): a browser is never the target of an ask
+    /// or a stop. Nothing this machine SENDS goes to one: an ask from a
+    /// person's box, the assistant's own ask, a stop, the stop of all one's
+    /// tasks — each goes through the machines' own lookup before anything
+    /// goes out, and the assistant's list of who may be asked is the
+    /// machines'; none of them names a browser's. And an ask that ARRIVES
+    /// from a browser is a person's, whatever it says. (Read as text:
+    /// running them needs the app.)
+    #[test]
+    fn no_ask_or_stop_of_this_machine_names_a_browser() {
+        let code = code_above_the_tests();
+        for (opening, lookup) in [
+            ("fn prepare_ask(", "machine_by_key("),
+            ("fn send_stop(", "machine_by_key("),
+            ("fn stop_tasks_of(", "machine_by_key("),
+            ("fn address_book(", "room_machines()"),
+        ] {
+            let body = body_of(code, opening);
+            assert!(
+                body.contains(lookup),
+                "{opening}: the machines' own lookup, {lookup}"
+            );
+            for never in [
+                "browser_by_key",
+                "browser_of_chat",
+                "browser_listed",
+                "talker_of_chat",
+                "talker_of_key",
+                "browsers()",
+            ] {
+                assert!(
+                    !body.contains(never),
+                    "{opening} must not name {never}: a browser is never asked, never stopped"
+                );
+            }
+        }
+        // The arrival: one rule for who talks, the browser's ask read as a
+        // person's, its key its bucket, and the ask remembered as a
+        // browser's — before any answer could go out for it.
+        let received = body_of(code, "fn received(");
+        assert!(received.contains(".talker_of_chat(&room, &peer)"));
+        assert!(received.contains("let by = if from_a_browser {"));
+        assert!(received.contains("push_bounded(&STATE.browser_asks, &message.call, &peer);"));
+        assert!(
+            received.find("push_bounded(&STATE.browser_asks").unwrap()
+                < received.find("send_not_taken_reply(").unwrap()
+                && received.find("push_bounded(&STATE.browser_asks").unwrap()
+                    < received.find(".deliver_room_ask(").unwrap(),
+            "remembered as a browser's before any answer goes out for it"
+        );
+        // The reply leg asks the list again for a browser's ask, and only
+        // for one.
+        let reply = body_of(code, "fn send_reply(");
+        assert!(reply.contains("take_from(&STATE.browser_asks, call).is_some()"));
+        assert!(reply.contains(".browser_of_chat(&room, &peer).is_some()"));
     }
 }

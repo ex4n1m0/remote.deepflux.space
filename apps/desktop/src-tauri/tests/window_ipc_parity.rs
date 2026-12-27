@@ -196,3 +196,123 @@ fn every_registered_command_is_reached_from_the_window() {
         unreachable.join(", ")
     );
 }
+
+/// 0.22.0 (the website client): the account's browsers, by NAME, on both
+/// sides. Their command and their event are the machines' siblings, and
+/// four things could still differ between the window and Rust with every
+/// test above green: the event's channel name, the command's name and its
+/// (lack of an) argument, the words of a row, and the bare array both
+/// sides call the list. Each is read where it is declared on either side,
+/// never restated here.
+#[test]
+fn the_browsers_are_named_the_same_on_both_sides() {
+    use remote_desktop_app_lib::account_directory::AccountBrowserDto;
+    use remote_desktop_app_lib::commands::events;
+    let window_src = manifest_dir().join("..").join("src");
+    let read = |folder: &std::path::Path, name: &str| {
+        let path = folder.join(name);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    };
+    let (ipc, types, hook) = (
+        read(&window_src, "ipc.ts"),
+        read(&window_src, "types.ts"),
+        read(&window_src.join("hooks"), "useAccountDirectory.ts"),
+    );
+
+    // The event: the window's constant IS Rust's channel name, byte for
+    // byte — the new one, and the machines' it is the sibling of.
+    for (rust_name, window_constant) in [
+        (events::ACCOUNT_BROWSERS, "ACCOUNT_BROWSERS_EVENT"),
+        (events::ACCOUNT_DIRECTORY, "ACCOUNT_DIRECTORY_EVENT"),
+    ] {
+        let line = ipc
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with(&format!("export const {window_constant} = ")))
+            .unwrap_or_else(|| panic!("ipc.ts no longer declares {window_constant}"));
+        assert!(
+            line.contains(&format!("\"{rust_name}\"")),
+            "{window_constant} must be Rust's {rust_name:?}: {line}"
+        );
+    }
+
+    // The command: invoked by its name with NO argument at all — and
+    // declared with none but the handle Tauri injects.
+    let call = "invoke(\"account_directory_browsers\"";
+    let at = ipc
+        .find(call)
+        .unwrap_or_else(|| panic!("ipc.ts does not invoke the browsers command"));
+    let after = ipc[at + call.len()..].trim_start();
+    let shown: String = after.chars().take(40).collect();
+    assert!(after.starts_with(')'), "no argument at all: {shown}");
+    let rust = read(&manifest_dir().join("src"), "commands.rs");
+    let opening = "fn account_directory_browsers(";
+    let at = rust
+        .find(opening)
+        .unwrap_or_else(|| panic!("commands.rs no longer declares the command"));
+    let takes: Vec<&str> = rust[at + opening.len()..]
+        .split(')')
+        .next()
+        .expect("the parameter list closes")
+        .split(',')
+        .map(|parameter| parameter.split(':').next().unwrap_or(parameter).trim())
+        .filter(|name| !name.is_empty() && *name != "app")
+        .collect();
+    assert!(
+        takes.is_empty(),
+        "the command takes nothing but the handle: {takes:?}"
+    );
+
+    // A row: the words the window's `AccountBrowser` reads are exactly the
+    // words Rust sends — and the moment may be missing on either side.
+    let row = serde_json::to_value(AccountBrowserDto {
+        peer: String::new(),
+        name: String::new(),
+        seen_at_ms: None,
+        room_id: None,
+        proof_ts_ms: None,
+        proof_sig_b64: None,
+    })
+    .expect("a row serializes");
+    let mut rust_words: Vec<String> = row
+        .as_object()
+        .expect("a row is an object")
+        .keys()
+        .cloned()
+        .collect();
+    rust_words.sort();
+    let opening = "export interface AccountBrowser {";
+    let at = types
+        .find(opening)
+        .unwrap_or_else(|| panic!("types.ts no longer declares AccountBrowser"));
+    let body = types[at + opening.len()..]
+        .split("\n}")
+        .next()
+        .expect("the interface closes");
+    let lines: Vec<&str> = body.lines().map(str::trim).collect();
+    // A row's words as a set, read on both sides: their order is nobody's
+    // to depend on.
+    let mut window_words: Vec<String> = lines
+        .iter()
+        .filter(|line| !line.is_empty() && !line.starts_with("//"))
+        .map(|line| line.split(':').next().unwrap_or(line).trim().to_owned())
+        .collect();
+    window_words.sort();
+    assert_eq!(window_words, rust_words, "the window's row and Rust's row");
+    assert!(
+        lines.contains(&"seen_at_ms: number | null;"),
+        "the moment may be missing: {body}"
+    );
+
+    // The list: a bare array on both sides — the command's answer, and the
+    // event's payload.
+    let answers = format!("invoke(\"{}\")", "account_directory_browsers");
+    assert!(
+        ipc.contains(&format!("(): Promise<AccountBrowser[]> => {answers}")),
+        "the command answers the bare array"
+    );
+    assert!(
+        hook.contains("listen<AccountBrowser[]>(ACCOUNT_BROWSERS_EVENT"),
+        "the event carries the bare array, and the window listens for it by the constant"
+    );
+}

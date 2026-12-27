@@ -11,8 +11,8 @@
 import type { MachineUpdateOrder } from "./types";
 
 /** How long an order may wait for its machine before the page says so. A
- * machine looks at the list every 30 s: two minutes without a word means
- * it is asleep, off, or not signed in. */
+ * machine looks at the list every 60 s (0.22.0): two minutes — two looks —
+ * without a word means it is asleep, off, or not signed in. */
 export const ORDER_WAIT_MS = 2 * 60_000;
 /** How long a machine's "taken / downloading / installing" may stand
  * before the page stops trusting it — the app may have been closed behind

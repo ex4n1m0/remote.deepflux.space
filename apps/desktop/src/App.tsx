@@ -15,7 +15,15 @@
  * account's own, so the app opens on the account's chat as soon as the
  * sign-in is through. The panes stay MOUNTED while hidden (the Commander
  * tab precedent): a switch of view never resets the group chat, its
- * draft, or the local Arzak. */
+ * draft, or the local Arzak.
+ *
+ * 2026-12-27 (the website client): after the machines the rail lists the
+ * account's browsers — the owner on the website, "‹name› · website". A
+ * pressed browser makes the middle its private pane, under a head of the
+ * name and the online sign only; the right stays the local Arzak, as in the
+ * group view. A browser is no computer and runs no agent here: it is in
+ * none of the machines' lists — no Commander tab, no Screenshot, Update or
+ * Remove — and no ask or stop goes to it. */
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { useApp } from "./hooks/useApp";
@@ -24,7 +32,7 @@ import { useChat } from "./hooks/useChat";
 import { useAccountDirectory } from "./hooks/useAccountDirectory";
 import { useSwarm } from "./hooks/useSwarm";
 import { useHumanRooms } from "./hooks/useHumanRooms";
-import { MachinesRail, machinesFromAccount, type MachineRow } from "./components/MachinesRail";
+import { MachinesRail, browserRows, machinesFromAccount, type MachineRow } from "./components/MachinesRail";
 import { HumanRoomConversation } from "./components/HumanRoomConversation";
 import { PrivateChat } from "./components/PrivateChat";
 import { filesBlockedBy as machinesBehindFiles } from "./components/chatShare";
@@ -58,7 +66,7 @@ export default function App() {
   // calls it.
   const { reset: resetAssistant } = assistant;
   // ADR-013 P2: the account directory (the website account's machines) —
-  // pulled at mount, pushed by the swarm heartbeat thread's 30 s poll.
+  // pulled at mount, pushed by the swarm heartbeat thread's 60 s poll.
   const accountDirectory = useAccountDirectory();
   // ADR-008 update flow: banner states + the user verbs. Declared with
   // the other hooks (never conditional); jsdom keeps state null.
@@ -162,6 +170,10 @@ export default function App() {
     accountDirectory.machines,
   );
   const machines = listed.filter((m) => !removal.removed.has(m.installation));
+  // 2026-12-27 (the website client): the account's browsers — the owner on
+  // the website — from a list of THEIR OWN, drawn after the machines. Never
+  // among them: nothing below that works by a machine is given these.
+  const browsers = browserRows(accountDirectory.browsers, selectedKey);
   // …and it is the rail's FIRST box (the owner's review of 2026-12-19: with
   // no other machine in the account the rail was an empty box). Its own row
   // of the directory by the same two signs, else the local device name; its
@@ -184,6 +196,9 @@ export default function App() {
         }
       : null;
   const selected = machines.find((m) => m.key === selectedKey) ?? null;
+  // The picked browser, when the picked key is one — a peer id, which no
+  // machine's row carries (2026-12-27).
+  const selectedBrowser = browsers.find((b) => b.key === selectedKey) ?? null;
   // ADR-026: the picked machine's own row of the account's list — its
   // version and its update order are there (a rail row keeps only what
   // addresses a machine) — and, from them, its Update press and the word
@@ -221,14 +236,19 @@ export default function App() {
   // the app opens on the group chat, and a machine's view is entered only
   // by a press. A picked machine that leaves the account is nobody's to
   // show: back to the group view, once the directory is in (before that
-  // the list is simply not in yet, not empty).
+  // the list is simply not in yet, not empty). A picked BROWSER that goes
+  // off its own list goes the same way (2026-12-27).
   useEffect(() => {
     if (!accountDirectory.loaded) return;
-    if (selectedKey !== null && !machines.some((m) => m.key === selectedKey)) {
+    if (
+      selectedKey !== null &&
+      !machines.some((m) => m.key === selectedKey) &&
+      !browsers.some((b) => b.key === selectedKey)
+    ) {
       setSelectedKey(null);
       setHumanRoomOpen(true);
     }
-  }, [accountDirectory.loaded, machines, selectedKey]);
+  }, [accountDirectory.loaded, machines, browsers, selectedKey]);
 
   // ADR-019 step 3: what the picked machine's page carries. A machine of
   // this account answers its agent box — a direct message over the
@@ -408,6 +428,7 @@ export default function App() {
       >
         <MachinesRail
           machines={machines}
+          browsers={browsers}
           thisMachine={thisMachine}
           humanRoomActive={roomViewOpen}
           onOpenHumanRoom={() => setHumanRoomOpen(true)}
@@ -433,12 +454,38 @@ export default function App() {
             />
           </div>
           {/* The machine view: the picked machine's head (exactly as it
-           * always was) and the private chat with the person at it — or,
+           * always was) and the private chat with the person at it — or a
+           * picked browser's (2026-12-27): its head, the name and the sign
+           * only, and the private chat with the owner at the website — or,
            * with nothing picked, the one line that says to pick (the app
            * opens on the group chat; Close with nothing picked lands
            * here). */}
           <div className="pane-slot" hidden={roomViewOpen}>
-            {selected ? (
+            {selectedBrowser ? (
+              <>
+                {/* A browser's head: the name and the online mark, and not
+                 * one press — it is no computer, so there is nothing here
+                 * to screenshot, update or remove. */}
+                <div className="machine-head">
+                  <div className="machine-title">
+                    <h2>{selectedBrowser.name}</h2>
+                    <p className="muted machine-meta">
+                      <span className={`dot ${selectedBrowser.online ? "on" : "off"}`} aria-hidden="true" />
+                      <span>{selectedBrowser.online ? "online" : "offline"}</span>
+                    </p>
+                  </div>
+                </div>
+                {/* Its private pane — the same pane as a machine's person's,
+                 * keyed by the browser. */}
+                <PrivateChat
+                  key={selectedBrowser.key}
+                  name={selectedBrowser.name}
+                  website
+                  chat={chat}
+                  roomChatUp={roomChatUp}
+                />
+              </>
+            ) : selected ? (
               <>
                 <div className="machine-head">
                   <div className="machine-title">

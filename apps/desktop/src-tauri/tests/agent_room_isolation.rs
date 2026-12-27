@@ -281,6 +281,12 @@ fn the_agent_layer_reaches_a_direct_message_only_through_its_module() {
             // and nothing more: how long an ask may be good for, which is how
             // long the agent layer remembers a stop that came before its
             // ask's turn (`STOP_REMEMBERED_MS`), so the two cannot drift.
+            // 0.22.0 (the website client) adds `asker_stands`: whether the
+            // one who asked — a machine of the room, or by now a browser of
+            // the account — still stands to be answered, asked again when an
+            // admitted ask's turn comes (`still_stands`). It answers yes or
+            // no and carries nothing; the browsers are `agent_dm`'s to know
+            // (the test below keeps it that way).
             // Every spelling counts, an import's among them (a security
             // review of step 4): `use crate::agent_dm` or an alias would hide
             // what follows from a search for the path.
@@ -311,6 +317,7 @@ fn the_agent_layer_reaches_a_direct_message_only_through_its_module() {
                         | "Address"
                         | "send_stop"
                         | "GOOD_FOR_ASK"
+                        | "asker_stands"
                 ) {
                     violations.push(format!(
                         "{}:{}: agent_dm::{name}",
@@ -404,5 +411,48 @@ fn the_person_direct_message_module_wakes_no_agent_and_touches_no_room() {
         violations.is_empty(),
         "a person's direct line wakes no agent and is never carried into or out of a \
          room; found:\n{violations:#?}"
+    );
+}
+
+/// 0.22.0 (the website client) — a BROWSER of the account is never the
+/// agent layer's to address: it is a private-chat partner of the person,
+/// never a computer, so no tool may ask one, stop one, or read the list of
+/// them. The layer reaches the account's browsers through ONE name,
+/// `agent_dm::asker_stands` (the allowlist above), and by nothing else:
+/// here no tool, no prompt path and no helper of the layer's own may name
+/// the browsers' list, a browser's key, or the one rule for who talks. A
+/// comment may explain. (`address_book` is `agent_dm`'s and stays the
+/// machines' alone — the direct-message module's own test reads it.)
+#[test]
+fn the_agent_layer_never_names_a_browser_of_the_account() {
+    const OF_THE_BROWSERS: &[&str] = &[
+        "AccountBrowser",
+        "browser_by_key",
+        "browser_of_chat",
+        "browser_listed",
+        "talker_of_chat",
+        "talker_of_key",
+        "any_browser_around",
+        "browsers()",
+    ];
+    let mut violations = Vec::new();
+    for path in agent_layer_files() {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for (lineno, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue; // a comment may explain
+            }
+            for token in OF_THE_BROWSERS {
+                if line.contains(token) {
+                    violations.push(format!("{}:{}: {token}", path.display(), lineno + 1));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "a browser of the account is never the agent layer's to address; found:\n{violations:#?}"
     );
 }

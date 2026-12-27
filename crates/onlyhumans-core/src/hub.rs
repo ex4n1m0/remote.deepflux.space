@@ -82,6 +82,43 @@ fn drain_canonical(peer: &str, ts_ms: u64) -> Vec<u8> {
     v
 }
 
+/// Pin deviation #12 (D13c, DeepMulti, the browser client): how the hub
+/// took a mailbox push — said by kind, not as an error text. A refusal for
+/// asking too often is not a failure; it is only after a failure that the
+/// node's run loop leaves the hub alone for a while (net.rs, its mailbox
+/// handoff).
+#[derive(Debug)]
+pub enum PushOutcome {
+    /// Stored.
+    Pushed,
+    /// Refused for asking too often (429) — which is not a failure. Ask
+    /// again no sooner than the hub said: `retry_after_ms` is its
+    /// Retry-After in milliseconds, at most [`RETRY_AFTER_MAX_MS`]; `None`
+    /// when it sent none, or sent the header's date form (not read: the
+    /// hub sends no Retry-After today, and the next tick is soon enough).
+    Throttled { retry_after_ms: Option<u64> },
+    /// Anything else that went wrong: the hub's own error, or no answer.
+    Failed { error: anyhow::Error },
+}
+
+/// Pin deviation #12 (D13c): the longest wait a Retry-After may ask for —
+/// the browser client's own bound (its `RETRY_AFTER_MAX_MS`). A proxy's
+/// own header (an hour, a maintenance window) must not park a node.
+pub const RETRY_AFTER_MAX_MS: u64 = 5 * 60 * 1000;
+
+/// Retry-After's delay-seconds form, in milliseconds and capped; `None`
+/// for no header, its date form, or nonsense.
+fn retry_after_ms(header: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
+    let text = header?.to_str().ok()?.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // More digits than a u64 of seconds holds is a wait longer than any:
+    // the cap.
+    let seconds = text.parse().unwrap_or(u64::MAX);
+    Some(seconds.saturating_mul(1000).min(RETRY_AFTER_MAX_MS))
+}
+
 /// Full recipient-side verification of a drained item: the signature must
 /// verify under the included libp2p public key, and that key must derive
 /// exactly the claimed sender peer id. Returns the verified sender.
@@ -264,8 +301,8 @@ impl HubClient {
             .send()
             .await?;
         if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            // We beat at most every ~120s; a 429 means a beat landed <30s
-            // ago, so the site still counts us.
+            // We beat at most every ~240s (net.rs: HUB_REFRESH); a 429
+            // means a beat landed <30s ago, so the site still counts us.
             return Ok(0);
         }
         if !resp.status().is_success() {
@@ -299,42 +336,78 @@ impl HubClient {
     /// SENDER to one push every 4 s and caps a push at 16 items — callers
     /// pass at most 16 envelopes and at most one batch per few seconds).
     /// Items are signed by us; peers drain them on their next hub cycle.
+    ///
+    /// Pin deviation #12 (D13c): the answer is said by kind
+    /// ([`PushOutcome`]), not as an error text — a refusal for asking too
+    /// often is not a failure, and the caller leaves the hub alone for a
+    /// while only after a failure.
     pub async fn mail_push_many(
         &self,
         id: &Identity,
         items: &[(String, crate::rooms::Envelope)],
-    ) -> anyhow::Result<()> {
+    ) -> PushOutcome {
         assert!(items.len() <= 16, "the hub caps a mail push at 16 items");
-        let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-        let pub_b64 = crate::crypto::base64_encode(&id.public_key_bytes());
-        let from = id.id_string();
-        let mut out = Vec::with_capacity(items.len());
-        for (to, env) in items {
-            let env_json = serde_json::to_string(env)?;
-            let sig = id.sign(&mail_canonical(&from, to, ts_ms, &env_json))?;
-            out.push(MailItem {
-                to: to.clone(),
-                from: from.clone(),
-                public_key_b64: pub_b64.clone(),
-                env_json,
-                ts_ms,
-                sig_b64: crate::crypto::base64_encode(&sig),
-            });
-        }
-        let resp = self
+        let out = match self.mail_items(id, items) {
+            Ok(out) => out,
+            Err(error) => return PushOutcome::Failed { error },
+        };
+        let resp = match self
             .http
             .post(format!("{}/api/hub/inbox", self.base))
             .json(&serde_json::json!({ "items": out }))
             .send()
-            .await?;
-        if !resp.status().is_success() {
-            anyhow::bail!(
-                "mail push failed: {} {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
-            );
+            .await
+        {
+            Ok(resp) => resp,
+            Err(error) => {
+                return PushOutcome::Failed {
+                    error: error.into(),
+                };
+            }
+        };
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return PushOutcome::Throttled {
+                retry_after_ms: retry_after_ms(resp.headers().get(reqwest::header::RETRY_AFTER)),
+            };
         }
-        Ok(())
+        if !resp.status().is_success() {
+            let status = resp.status();
+            return PushOutcome::Failed {
+                error: anyhow::anyhow!(
+                    "mail push failed: {} {}",
+                    status,
+                    resp.text().await.unwrap_or_default()
+                ),
+            };
+        }
+        PushOutcome::Pushed
+    }
+
+    /// The signed items of one push (everything in it that can fail before
+    /// anything is sent).
+    fn mail_items(
+        &self,
+        id: &Identity,
+        items: &[(String, crate::rooms::Envelope)],
+    ) -> anyhow::Result<Vec<MailItem>> {
+        let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        let pub_b64 = crate::crypto::base64_encode(&id.public_key_bytes());
+        let from = id.id_string();
+        items
+            .iter()
+            .map(|(to, env)| {
+                let env_json = serde_json::to_string(env)?;
+                let sig = id.sign(&mail_canonical(&from, to, ts_ms, &env_json))?;
+                Ok(MailItem {
+                    to: to.clone(),
+                    from: from.clone(),
+                    public_key_b64: pub_b64.clone(),
+                    env_json,
+                    ts_ms,
+                    sig_b64: crate::crypto::base64_encode(&sig),
+                })
+            })
+            .collect()
     }
 
     /// Drain our mailbox (requires our signature, so only we can read it).
@@ -584,6 +657,30 @@ mod mail_tests {
             assert!(j.contains(f), "missing {f} in {j}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Pin deviation #12 (D13c): Retry-After is read in its delay-seconds
+    /// form and capped; the date form and nonsense are none.
+    #[test]
+    fn retry_after_is_read_in_seconds_and_capped() {
+        use reqwest::header::HeaderValue;
+        let ms = |text: &str| retry_after_ms(Some(&HeaderValue::from_str(text).unwrap()));
+        assert_eq!(ms("4"), Some(4_000));
+        assert_eq!(ms(" 30 "), Some(30_000));
+        assert_eq!(ms("300"), Some(300_000), "the bound itself");
+        assert_eq!(ms("3600"), Some(300_000), "an hour is cut to the bound");
+        assert_eq!(
+            ms("99999999999999999999"),
+            Some(300_000),
+            "no overflow past the bound"
+        );
+        assert_eq!(
+            ms("Wed, 21 Oct 2015 07:28:00 GMT"),
+            None,
+            "the date form is not read"
+        );
+        assert_eq!(ms("-1"), None);
+        assert_eq!(retry_after_ms(None), None);
     }
 
     /// Pin deviation #8: the room routes carry the shell's headers, and the

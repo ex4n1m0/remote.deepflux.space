@@ -318,6 +318,9 @@ pub fn run() {
             // of another computer.
             commands::agent_remote_stop,
             commands::account_directory_machines,
+            // 0.22.0 (the website client): the account's browsers — a list
+            // of their own beside the machines'.
+            commands::account_directory_browsers,
             swarm::swarm_status,
             // ADR-019: the account sign-in, sign-up and sign-out.
             swarm::account_login,

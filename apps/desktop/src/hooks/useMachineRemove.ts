@@ -8,7 +8,7 @@
  *
  *  On success the row leaves this window's list at once: its installation
  *  is held out of the rows here until the account's list agrees (the
- *  heartbeat's poll, every 30 s). ONE list that still names it is borne —
+ *  heartbeat's poll, every 60 s). ONE list that still names it is borne —
  *  the row does not pop back; a SECOND is believed, and the row returns
  *  (it signed in again inside the poll interval, or was never taken out);
  *  a list without it confirms the removal. Like the Update press beside it

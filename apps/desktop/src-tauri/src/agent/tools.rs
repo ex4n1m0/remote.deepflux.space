@@ -162,7 +162,7 @@ pub fn tool_specs() -> Vec<Value> {
     vec![
         f(
             "machines_list",
-            "The first row, with `this_machine`: true, is the computer you are running on — never a target of chat_send or fleet_run; when an instruction is for every or all computers, do THIS computer's part here with your own tools. Then the other computers of this account — each with its `key` (what the other tools take as `code`: its connection code, or its id when it shares no screen), `name`, `in_chat` (true: in the account's chat now and answerable; false: known, not in the chat; null: cannot be asked yet), `online` (the account server saw it within the last 120 s — an offline computer cannot be reached, and is left out of an instruction for all computers) and `code` (null = shares no screen: its agent still answers). Then the pairings older builds left that are not of this account.",
+            "The first row, with `this_machine`: true, is the computer you are running on — never a target of chat_send or fleet_run; when an instruction is for every or all computers, do THIS computer's part here with your own tools. Then the other computers of this account — each with its `key` (what the other tools take as `code`: its connection code, or its id when it shares no screen), `name`, `in_chat` (true: in the account's chat now and answerable; false: known, not in the chat; null: cannot be asked yet), `online` (the account server saw it within the last 150 s — an offline computer cannot be reached, and is left out of an instruction for all computers) and `code` (null = shares no screen: its agent still answers). Then the pairings older builds left that are not of this account.",
             no_props(),
         ),
         f(
@@ -3447,10 +3447,12 @@ fn machine_key(app: &AppHandle, raw: &str) -> String {
 /// How lately the account server must have seen a computer for it to count
 /// as online — the ONE figure, everywhere the agent reads "online" (0.21.0;
 /// the assistant's list said 90 s while the window's said 120). The account
-/// heartbeat comes every 60 s; longer silence than two of them means off.
+/// heartbeat comes every 60 s, and since 0.22.0 the list that carries its
+/// stamp is read every 60 s too: a healthy computer's stamp can be two
+/// minutes old. Longer silence than two and a half heartbeats means off.
 /// The window's own `ACCOUNT_ONLINE_WINDOW_MS` (types.ts) is this number:
 /// `online_is_the_windows_figure_too` holds the two together.
-pub(crate) const ACCOUNT_ONLINE_WINDOW_MS: u64 = 120_000;
+pub(crate) const ACCOUNT_ONLINE_WINDOW_MS: u64 = 150_000;
 
 /// Whether a computer last seen by the account server at `last_seen_at_ms`
 /// is online at `now_ms` ([`ACCOUNT_ONLINE_WINDOW_MS`]). One the server
@@ -4235,7 +4237,7 @@ struct NotSent {
 const NOT_IN_ITS_CHAT: &str = "in this room, but not in its chat yet — try again in a minute";
 /// 0.21.0: the row of a computer a call for every computer leaves out.
 const OFFLINE_LEFT_OUT: &str =
-    "offline — the account server has not seen it in the last 120 s, so nothing was sent to it";
+    "offline — the account server has not seen it in the last 150 s, so nothing was sent to it";
 
 /// What the machine's conversation says of our ask (pure core): its answer,
 /// or the line that says the ask never went out. Anything else — an older
@@ -7299,7 +7301,7 @@ mod tests {
 
     /// 0.21.0 (the owner: an order for every computer is for the ones that
     /// are online). A fleet that named no machines asks every OTHER computer
-    /// of the account that the account server saw within 120 s — and leaves
+    /// of the account that the account server saw within 150 s — and leaves
     /// an offline one out, with a row that says so. Every computer may be
     /// asked: no switch stands between them.
     #[test]
@@ -7332,7 +7334,7 @@ mod tests {
             )),
             None
         );
-        // Exactly 120 s: offline, left out — and said so.
+        // Exactly 150 s: offline, left out — and said so.
         assert_eq!(
             why(fleet_unsent(
                 &machine("c", Some(now - ACCOUNT_ONLINE_WINDOW_MS), Some("peer-1")),
@@ -7352,20 +7354,20 @@ mod tests {
             Some(("unreachable", NOT_IN_ITS_CHAT.to_owned()))
         );
         const {
-            assert!(ACCOUNT_ONLINE_WINDOW_MS == 120_000);
+            assert!(ACCOUNT_ONLINE_WINDOW_MS == 150_000);
         }
-        assert!(OFFLINE_LEFT_OUT.contains("120 s"));
+        assert!(OFFLINE_LEFT_OUT.contains("150 s"));
         // The rule the rows and the list share: inside the window is online,
         // the window's edge is not, and a clock that stepped back reads a
         // machine seen "later" as online rather than refusing it.
         assert!(online(Some(now), now));
-        assert!(online(Some(now - 119_999), now));
-        assert!(!online(Some(now - 120_000), now));
+        assert!(online(Some(now - 149_999), now));
+        assert!(!online(Some(now - 150_000), now));
         assert!(!online(None, now));
         assert!(online(Some(now + 5_000), now));
     }
 
-    /// …and 120 s is the one figure: the window's list says "online" by the
+    /// …and 150 s is the one figure: the window's list says "online" by the
     /// same number (read from its source as text — it is the window's own
     /// constant), and nothing in the agent's code speaks of another. (The
     /// code above the tests: this test's own words name the old figure.)
@@ -7373,7 +7375,7 @@ mod tests {
     fn online_is_the_windows_figure_too() {
         let window = include_str!("../../../src/types.ts");
         assert!(
-            window.contains("ACCOUNT_ONLINE_WINDOW_MS = 120_000"),
+            window.contains("ACCOUNT_ONLINE_WINDOW_MS = 150_000"),
             "the window's online window moved: keep the agent's with it"
         );
         let agent = code_above_the_tests();
@@ -7381,7 +7383,7 @@ mod tests {
             !agent.contains("90_000"),
             "the assistant's old online window is still spoken of"
         );
-        assert_eq!(ACCOUNT_ONLINE_WINDOW_MS, 120_000);
+        assert_eq!(ACCOUNT_ONLINE_WINDOW_MS, 150_000);
     }
 
     /// 0.21.0: no tool keeps a machine for a stop any more — a stop is sent
@@ -7434,7 +7436,7 @@ mod tests {
         };
         let now = 1_760_000_000_000;
         let mut book: Vec<_> = (0..40)
-            .map(|n| machine(&format!("off-{n}"), Some(now - 120_001)))
+            .map(|n| machine(&format!("off-{n}"), Some(now - 150_001)))
             .collect();
         book.extend((0..40).map(|n| machine(&format!("on-{n}"), Some(now))));
         // The first computers of the list are offline: each gets its row and
@@ -7758,7 +7760,7 @@ mod tests {
             "never a target of chat_send or fleet_run",
             "do THIS computer's part here with your own tools",
             "`online`",
-            "within the last 120 s",
+            "within the last 150 s",
             "an offline computer cannot be reached, and is left out",
         ] {
             assert!(

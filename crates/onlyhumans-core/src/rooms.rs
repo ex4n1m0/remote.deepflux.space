@@ -18,7 +18,8 @@ use crate::crypto::{self, Key, RoomCrypto, RoomId, Sealed};
 use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Envelope {
@@ -115,9 +116,17 @@ pub fn join_voucher_message(room_id_hex: &str, guest_id: &str, guest_nonce_b64: 
 }
 
 /// Pin deviation #9: the host asks whether a device (its public key)
-/// is a machine of the room. The shell knows: it derives the
-/// installation from the key and looks it up in the account's list.
-pub type JoinGate = std::sync::Arc<dyn Fn(&[u8; 32]) -> bool + Send + Sync>;
+/// is a machine of the room. The shell knows: it derives the installation
+/// from the key and looks it up in the account's list.
+///
+/// Pin deviation #12 (DeepMulti, the browser client): the gate also hears
+/// which guest the Join claims to be (`guest_id`). A browser's chat key IS
+/// its identity and vouches its own Join, so the shell admits one only when
+/// [`crate::identity::peer_id_of`] of the key is that guest and the guest is
+/// a listed browser of this room — and for every join the voucher's key must
+/// belong to the guest it vouches, which the source never compared: a listed
+/// key could vouch a join under another guest id.
+pub type JoinGate = std::sync::Arc<dyn Fn(&[u8; 32], &str) -> bool + Send + Sync>;
 
 /// Pin deviation #11 (DeepMulti, ADR-019 step 3): whether the chat identity
 /// `peer` may talk to this node in a DIRECT message at all. The shell
@@ -126,9 +135,29 @@ pub type JoinGate = std::sync::Arc<dyn Fn(&[u8; 32]) -> bool + Send + Sync>;
 /// nothing at all.
 pub type DmGate = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// Pin deviation #12: told, on the node's own task, each time a direct-message
+/// envelope of an identity the DM gate does not admit is HELD rather than
+/// dropped ([`Rooms::replay_held`]) — with that chat identity, base58. The
+/// shell reads its directory again when it hears this: the sender is usually
+/// one its list has not caught up with yet. It must not block.
+pub type DmHeld = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Pin deviation #11: the largest direct-message frame this node opens, as
 /// base64 (the shell sends at most 8 KiB of text in one).
 pub const DM_FRAME_MAX_B64: usize = 64 * 1024;
+
+/// Pin deviation #12: how long a held direct-message envelope waits for its
+/// sender to be admitted, from the moment it arrived.
+pub const DM_HOLD: Duration = Duration::from_secs(90);
+/// Pin deviation #12: at most this many envelopes are held for one sender —
+/// its oldest gives way.
+pub const DM_HELD_PER_PEER: usize = 16;
+/// Pin deviation #12: … and for at most this many senders — the oldest
+/// envelope held gives way, whoever sent it.
+pub const DM_HELD_PEERS: usize = 32;
+/// Pin deviation #12: … and at most this many evicted senders are remembered;
+/// the longest-ago eviction gives way.
+pub const EVICTED_MAX: usize = 64;
 
 /// Pin deviation #9: the voucher for a Join this node is about to send —
 /// (room id hex, this node's peer id, the Join's nonce).
@@ -190,6 +219,15 @@ pub struct DmRoom {
     seen_seq: u64,
 }
 
+/// Pin deviation #12: a direct-message envelope that arrived from an
+/// identity the DM gate did not admit, kept for [`Rooms::replay_held`] in
+/// the order everything was held.
+struct HeldDm {
+    from: PeerId,
+    envelope: Envelope,
+    at: Instant,
+}
+
 pub struct Rooms {
     gk: Key,
     my_id: String,
@@ -219,6 +257,14 @@ pub struct Rooms {
     /// Pin deviation #11: with a gate, only a chat identity the shell
     /// allows may talk to this node in a direct message.
     dm_gate: Option<DmGate>,
+    /// Pin deviation #12: the chat identities the shell evicted, oldest
+    /// first — no longer of the room by its list ([`Rooms::evict`]). Their
+    /// later chat frames are dropped; bounded at [`EVICTED_MAX`].
+    evicted: VecDeque<String>,
+    /// Pin deviation #12: direct-message envelopes held for senders the
+    /// DM gate did not admit when they arrived ([`Rooms::replay_held`]).
+    held: Vec<HeldDm>,
+    dm_held: Option<DmHeld>,
 }
 
 #[derive(Debug, Clone)]
@@ -332,12 +378,15 @@ impl Rooms {
             join_gate: None,
             voucher_signer: None,
             dm_gate: None,
+            evicted: VecDeque::new(),
+            held: Vec::new(),
+            dm_held: None,
         }
     }
 
     /// Pin deviation #9: who may join us (`gate` — the host asks the shell
-    /// about the device behind a voucher) and how our own Joins are
-    /// vouched (`signer`).
+    /// about the device behind a voucher, and (pin deviation #12) the guest
+    /// it claims to be) and how our own Joins are vouched (`signer`).
     pub fn set_join_hooks(&mut self, gate: Option<JoinGate>, signer: Option<VoucherSigner>) {
         self.join_gate = gate;
         self.voucher_signer = signer;
@@ -346,6 +395,12 @@ impl Rooms {
     /// Pin deviation #11: who may talk to this node in a direct message.
     pub fn set_dm_gate(&mut self, gate: Option<DmGate>) {
         self.dm_gate = gate;
+    }
+
+    /// Pin deviation #12: who is told that a direct-message envelope was
+    /// held ([`DmHeld`]).
+    pub fn set_dm_held_hook(&mut self, hook: Option<DmHeld>) {
+        self.dm_held = hook;
     }
 
     /// Pin deviation #11: may this chat identity talk to us in a direct
@@ -368,7 +423,8 @@ impl Rooms {
 
     /// Pin deviation #9: does this Join carry a voucher the gate allows?
     /// The signature is checked over the join's own room, guest and
-    /// nonce, so a voucher cannot be moved to another join.
+    /// nonce, so a voucher cannot be moved to another join. Pin deviation
+    /// #12: the gate is asked about the key AND the guest the join claims.
     fn voucher_allows(
         gate: &JoinGate,
         voucher: Option<&JoinVoucher>,
@@ -395,7 +451,7 @@ impl Rooms {
         public_key.verify(
             &join_voucher_message(room_id_hex, guest_id, guest_nonce_b64),
             &signature,
-        ) && gate(&device_key)
+        ) && gate(&device_key, guest_id)
     }
 
     /// Record the host a Join envelope is being sent to (gates the first
@@ -692,6 +748,17 @@ impl Rooms {
     /// Process an incoming envelope from `from`.
     pub fn handle(&mut self, from: PeerId, env: Envelope) -> Vec<RoomEvent> {
         let mut out = Vec::new();
+        // Pin deviation #12 (D8): while a peer stays evicted, EVERY
+        // main-room envelope of it is ignored — a chat frame, a member
+        // list, a rotation, a clear, a leaving, a key delivery — under its
+        // own hand or sealed in its name. The room key is shared: whoever
+        // holds it may seal any of these, and its seat is gone, so nothing
+        // of it moves the room any more. A Join is the gate's to answer
+        // (what the gate admits again is seated again, and that ends the
+        // eviction), and a direct message the DM gate's.
+        if self.is_evicted_speaking_in_main_room(&from, &env) {
+            return out;
+        }
         match env {
             Envelope::Join {
                 room_id_hex,
@@ -857,7 +924,9 @@ impl Rooms {
                         st.crypto = RoomCrypto::from_delivered(room_id, key);
                         st.crypto.epoch = epoch.max(1);
                     }
-                    st.members = sanitize_members(members, &self.my_id);
+                    let members = sanitize_members(members, &self.my_id);
+                    seat_again(&mut self.evicted, &members);
+                    st.members = members;
                     out.push(RoomEvent::MembersChanged {
                         room_id_hex: room_id_hex.clone(),
                         members: self.members(),
@@ -896,8 +965,12 @@ impl Rooms {
                 match self.open_frame(&frame, crypto::kinds::MEMBERS) {
                     Ok((body, _, _)) => match serde_json::from_slice::<MembersPayload>(&body) {
                         Ok(p) => {
+                            let members = sanitize_members(p.members, &self.my_id);
+                            // Pin deviation #12: a peer the host's list names
+                            // again is seated again.
+                            seat_again(&mut self.evicted, &members);
                             if let Some(st) = self.room.as_mut() {
-                                st.members = sanitize_members(p.members, &self.my_id);
+                                st.members = members;
                             }
                             out.push(RoomEvent::MembersChanged {
                                 room_id_hex: room_hex,
@@ -915,6 +988,16 @@ impl Rooms {
                 // Pin deviation #11: a direct message from an identity the
                 // shell does not allow is not looked at — and not answered.
                 if is_dm && !self.dm_allowed(&from) {
+                    // Pin deviation #12: HELD, not dropped, when it is a frame
+                    // of THIS pair's conversation within the bound — the
+                    // sender is usually one the shell's list has not caught up
+                    // with yet ([`Rooms::replay_held`]). Anything else is
+                    // dropped as before.
+                    if room_hex == self.dm_hex(&from.to_string())
+                        && frame.ct_b64.len() <= DM_FRAME_MAX_B64
+                    {
+                        self.hold(from, Envelope::Chat { frame });
+                    }
                     return out;
                 }
                 // Pin deviation #11: a direct message is bounded (the codec
@@ -1005,7 +1088,25 @@ impl Rooms {
                 // Pin deviation #11: only from an identity the shell allows,
                 // and only for the two-party room of THIS node and the sender
                 // — the source took any id from any holder of the room key.
-                if !self.dm_allowed(&from) || room_id_hex != self.dm_hex(&from.to_string()) {
+                let ours = room_id_hex == self.dm_hex(&from.to_string());
+                if !self.dm_allowed(&from) {
+                    // Pin deviation #12: HELD, not dropped, when it is this
+                    // pair's invite and its seal opens under the GK — all an
+                    // invite checks short of sitting down with it, so nothing
+                    // is kept that would only be refused later.
+                    // ([`Rooms::replay_held`]; the rest is dropped as before.)
+                    if ours && invite_opens(&self.gk, &self.my_id, &room_id_hex, &key_ct_b64) {
+                        self.hold(
+                            from,
+                            Envelope::DmInvite {
+                                room_id_hex,
+                                key_ct_b64,
+                            },
+                        );
+                    }
+                    return out;
+                }
+                if !ours {
                     return out;
                 }
                 let ct = match crypto::base64_decode(&key_ct_b64) {
@@ -1135,7 +1236,7 @@ impl Rooms {
             Envelope::Error { message } => {
                 // Pin deviation #9: the host we asked does not have us in
                 // its list of the room YET (the app reads that list every
-                // thirty seconds) — or never will. Counted, so the join
+                // sixty seconds) — or never will. Counted, so the join
                 // flow sends the Join again sooner instead of after the
                 // whole cadence. Only the host we asked counts: a refusal
                 // from anyone else is not an answer to our Join.
@@ -1148,6 +1249,18 @@ impl Rooms {
                 // party. The source re-sealed the key for whoever asked by
                 // name, so any member of the room could obtain the key of
                 // two other machines' private conversation.
+                // Pin deviation #12: the party asks for the conversation
+                // before this node's list has it — HELD, not dropped, and
+                // answered once it is listed ([`Rooms::replay_held`]). What
+                // follows in this arm is about our own join, which this is
+                // not.
+                if let Some(hex) = message.strip_prefix("unknown-room:")
+                    && hex == self.dm_hex(&from.to_string())
+                    && !self.dm_allowed(&from)
+                {
+                    self.hold(from, Envelope::Error { message });
+                    return out;
+                }
                 // Pin deviation #11: for the conversation of THIS node and
                 // the sender, from an identity the shell allows. Held: the
                 // key goes to the conversation's own party only (the source
@@ -1225,9 +1338,13 @@ impl Rooms {
         let key = *st.crypto.room_key();
         let room_id: RoomId = st.crypto.room_id;
         let epoch = st.crypto.epoch;
+        let guest_id = guest.to_string();
+        // Pin deviation #12: seated again — an eviction is not a ban. The
+        // gate that let this join through read the shell's live list.
+        self.evicted.retain(|peer| peer != &guest_id);
         let members: Vec<MemberInfo> = {
             let st = self.room.as_mut().unwrap();
-            st.members.insert(guest.to_string(), sanitize_name(name));
+            st.members.insert(guest_id, sanitize_name(name));
             self.members()
         };
         let ct = crypto::seal_room_key(&self.gk, &room_id, epoch, &guest.to_string(), &key);
@@ -1339,6 +1456,173 @@ impl Rooms {
         st.seen_seq.insert(sender.clone(), seq);
         Ok((body, epoch, sender))
     }
+
+    /// Pin deviation #12: did the shell evict `peer` ([`Rooms::evict`])?
+    fn is_evicted(&self, peer: &PeerId) -> bool {
+        self.evicted.iter().any(|p| p == &peer.to_string())
+    }
+
+    /// The same, by the base58 text of an id — a sealed frame names its
+    /// sealer as text.
+    fn is_evicted_id(&self, peer: &str) -> bool {
+        self.evicted.iter().any(|p| p == peer)
+    }
+
+    /// Pin deviation #12 (D8): is this a MAIN-ROOM envelope of an evicted
+    /// peer — sent by it, or a frame sealed in its name? Not a Join (the
+    /// gate's to answer), not a direct message (the DM gate's), and not
+    /// what carries no room (an Ack, an answer).
+    fn is_evicted_speaking_in_main_room(&self, from: &PeerId, env: &Envelope) -> bool {
+        let here = self.room_hex.as_str();
+        let (in_main_room, sealed_by) = match env {
+            Envelope::Members { frame }
+            | Envelope::Chat { frame }
+            | Envelope::Rotate { frame }
+            | Envelope::Clear { frame } => (frame.room_id_hex == here, Some(frame.sender.as_str())),
+            Envelope::KeyDelivery { room_id_hex, .. } | Envelope::Leave { room_id_hex } => {
+                (room_id_hex == here, None)
+            }
+            Envelope::Join { .. }
+            | Envelope::DmInvite { .. }
+            | Envelope::Ack
+            | Envelope::Error { .. } => return false,
+        };
+        in_main_room
+            && (self.is_evicted(from) || sealed_by.is_some_and(|name| self.is_evicted_id(name)))
+    }
+
+    /// Pin deviation #12 (DeepMulti, the browser client): `peer` is no
+    /// longer one of the room's — the shell's list of the room no longer
+    /// has it. From now on every MAIN-ROOM envelope of it is ignored
+    /// ([`Rooms::handle`]), its direct conversations with this node are
+    /// forgotten, and it leaves the member list; when this node hosts, the
+    /// others are told, so that no computer mails it again. What comes back
+    /// is for the OTHERS and for this node's own UI: nothing is addressed
+    /// to the peer, and never a Leave — a browser retires its room key when
+    /// it is unseated and refuses that key afterwards, so a Leave mailed in
+    /// its name would only kill a conversation it may re-open. Evicting a
+    /// peer that was no member still remembers it. What ends an eviction is
+    /// admission: a Join of the peer's that the gate lets through seats it
+    /// again (`admit`), as the host's list naming it does (`seat_again`).
+    pub fn evict(&mut self, peer: PeerId) -> Vec<RoomEvent> {
+        let id = peer.to_string();
+        if !self.evicted.contains(&id) {
+            if self.evicted.len() >= EVICTED_MAX {
+                self.evicted.pop_front();
+            }
+            self.evicted.push_back(id);
+        }
+        self.dms.retain(|_, dm| dm.peer != peer);
+        let mut out = Vec::new();
+        let left = self
+            .room
+            .as_mut()
+            .is_some_and(|st| st.members.remove(&peer.to_string()).is_some());
+        if left {
+            // The host's broadcast; a guest's own list is the host's to tell.
+            out.extend(self.broadcast_members());
+            out.push(RoomEvent::MembersChanged {
+                room_id_hex: self.room_hex.clone(),
+                members: self.members(),
+            });
+        }
+        out
+    }
+
+    /// Pin deviation #12: how many direct-message envelopes are held right
+    /// now, for senders the DM gate did not admit.
+    pub fn held_count(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Pin deviation #12: put the held envelopes through the DM gate again,
+    /// as of `now`. Those held longer than [`DM_HOLD`] are dropped, whoever
+    /// sent them. The rest are handled exactly as if they had arrived now,
+    /// in the order they did — but only from a sender the gate admits NOW;
+    /// the others are kept for the rest of their time. What comes back is,
+    /// per envelope handled, its sender and what handling it made (nothing
+    /// is returned for an envelope that was itself dropped: the sender is
+    /// admitted by now, so it is answered as anyone's is).
+    pub fn replay_held(&mut self, now: Instant) -> Vec<(PeerId, Vec<RoomEvent>)> {
+        self.held.retain(|held| !held_expired(held, now));
+        let mut out = Vec::new();
+        for held in std::mem::take(&mut self.held) {
+            if self.dm_allowed(&held.from) {
+                out.push((held.from, self.handle(held.from, held.envelope)));
+            } else {
+                self.held.push(held);
+            }
+        }
+        out
+    }
+
+    /// Pin deviation #12: keep a direct-message envelope of a sender the
+    /// DM gate does not admit, for [`Rooms::replay_held`], instead of
+    /// dropping it as the source does: the sender is usually one the
+    /// shell's list has not caught up with yet (a browser seated a moment
+    /// ago), and its first line must not be lost to that. Nothing older than
+    /// [`DM_HOLD`] is kept, nor more than [`DM_HELD_PER_PEER`] for one
+    /// sender or [`DM_HELD_PEERS`] senders — the oldest goes first. The
+    /// shell is told ([`DmHeld`]), once per envelope.
+    fn hold(&mut self, from: PeerId, envelope: Envelope) {
+        let now = Instant::now();
+        self.held.retain(|held| !held_expired(held, now));
+        // This sender's oldest gives way first …
+        while self.held.iter().filter(|held| held.from == from).count() >= DM_HELD_PER_PEER
+            && let Some(oldest) = self.held.iter().position(|held| held.from == from)
+        {
+            self.held.remove(oldest);
+        }
+        // … and a NEW sender costs the oldest envelope held, whoever sent it.
+        if self.held.iter().all(|held| held.from != from) {
+            while self.held_senders() >= DM_HELD_PEERS {
+                self.held.remove(0);
+            }
+        }
+        self.held.push(HeldDm {
+            from,
+            envelope,
+            at: now,
+        });
+        if let Some(tell) = self.dm_held.as_ref() {
+            tell(&from.to_string());
+        }
+    }
+
+    /// Pin deviation #12: how many senders have an envelope held.
+    fn held_senders(&self) -> usize {
+        self.held
+            .iter()
+            .map(|held| held.from)
+            .collect::<HashSet<_>>()
+            .len()
+    }
+}
+
+/// Pin deviation #12: a peer the host's list names is seated again — an
+/// eviction ends when the host seats the peer, as it does when a browser
+/// that was unlisted comes back and joins.
+fn seat_again(evicted: &mut VecDeque<String>, members: &HashMap<String, String>) {
+    evicted.retain(|peer| !members.contains_key(peer));
+}
+
+/// Pin deviation #12: does this invite's seal open for `my_id` under the
+/// GK? (DM deliveries pin epoch 1.) What is checked of an invite before it
+/// is held for a sender the shell does not admit yet — so that nothing is
+/// kept that would only be refused later.
+fn invite_opens(gk: &Key, my_id: &str, room_id_hex: &str, key_ct_b64: &str) -> bool {
+    let (Ok(ct), Ok(room_id)) = (crypto::base64_decode(key_ct_b64), hex::decode(room_id_hex))
+    else {
+        return false;
+    };
+    let Ok(room_id) = <[u8; 16]>::try_from(room_id.as_slice()) else {
+        return false;
+    };
+    crypto::open_room_key(gk, &room_id, 1, my_id, &ct).is_ok()
+}
+
+fn held_expired(held: &HeldDm, now: Instant) -> bool {
+    now.saturating_duration_since(held.at) >= DM_HOLD
 }
 
 /// Keep the list sane: dedup, always include ourselves, parseable peers
@@ -1704,7 +1988,8 @@ mod seal_tests {
         use libp2p::identity::ed25519::Keypair;
         let device = Keypair::generate();
         let allowed = device.public().to_bytes();
-        let gate: JoinGate = std::sync::Arc::new(move |key: &[u8; 32]| key == &allowed);
+        let gate: JoinGate =
+            std::sync::Arc::new(move |key: &[u8; 32], _guest_id: &str| key == &allowed);
         let mut rooms = Rooms::new(gk(), "host-id".into(), "host".into());
         rooms.set_join_hooks(Some(gate), None);
         let outsider = Keypair::generate();
@@ -2313,5 +2598,221 @@ mod dm_tests {
             crypto::kinds::CHAT,
             b"?",
         )
+    }
+}
+
+/// Pin deviation #12 (DeepMulti, the browser client): a peer the shell's
+/// list of the room no longer has, and a direct message that arrives before
+/// the list has its sender. What only this module can see — the clock the
+/// held envelopes were stamped with, and the bounds' very edges;
+/// tests/browser_peer.rs has what a caller sees.
+#[cfg(test)]
+mod evict_hold_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn gk() -> Key {
+        [5u8; 32]
+    }
+
+    /// `me`, told by the gate which chat identities may talk to it in a
+    /// direct message: the ones in `admitted` at the moment of asking.
+    fn node(admitted: &Arc<Mutex<Vec<PeerId>>>) -> (PeerId, Rooms) {
+        let me = PeerId::random();
+        let admitted = admitted.clone();
+        let mut rooms = Rooms::new(gk(), me.to_string(), "me".into());
+        rooms.set_dm_gate(Some(Arc::new(move |peer: &str| {
+            admitted
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|allowed| allowed.to_string() == peer)
+        })));
+        (me, rooms)
+    }
+
+    /// The pair's invite, sealed for `me` under the GK.
+    fn invite(gk: &Key, me: &PeerId, from: &PeerId) -> Envelope {
+        let hex = Rooms::new(*gk, me.to_string(), String::new()).dm_hex(&from.to_string());
+        let room_id: RoomId = hex::decode(&hex).unwrap().try_into().unwrap();
+        Envelope::DmInvite {
+            key_ct_b64: crypto::base64_encode(&crypto::seal_room_key(
+                gk,
+                &room_id,
+                1,
+                &me.to_string(),
+                &[9u8; 32],
+            )),
+            room_id_hex: hex,
+        }
+    }
+
+    /// `pal`'s conversation with `me`, opened by `pal` and taken by `me`
+    /// while `pal` is admitted — so that frames under it open at `me` as
+    /// soon as `me` lets `pal` talk again.
+    fn open_pair(
+        me: &PeerId,
+        rooms: &mut Rooms,
+        theirs: &mut Rooms,
+        pal: PeerId,
+        admitted: &Arc<Mutex<Vec<PeerId>>>,
+    ) -> String {
+        admitted.lock().unwrap().push(pal);
+        let (hex, envelope) = theirs.open_dm(*me);
+        assert!(
+            matches!(
+                rooms.handle(pal, envelope).as_slice(),
+                [RoomEvent::RoomReady { host, .. }] if *host == pal
+            ),
+            "the invite of an admitted pair is taken"
+        );
+        admitted.lock().unwrap().clear();
+        hex
+    }
+
+    fn bodies(replayed: &[(PeerId, Vec<RoomEvent>)]) -> Vec<Vec<u8>> {
+        replayed
+            .iter()
+            .flat_map(|(_, events)| events.iter())
+            .filter_map(|event| match event {
+                RoomEvent::Message { body, .. } => Some(body.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_eviction_is_remembered_up_to_the_bound_and_once_per_peer() {
+        let mut rooms = Rooms::new(gk(), PeerId::random().to_string(), "me".into());
+        let peers: Vec<PeerId> = (0..EVICTED_MAX + 1).map(|_| PeerId::random()).collect();
+        for peer in &peers {
+            assert!(
+                rooms.evict(*peer).is_empty(),
+                "no member yet: nothing to tell"
+            );
+        }
+        assert_eq!(rooms.evicted.len(), EVICTED_MAX);
+        assert!(
+            !rooms.is_evicted(&peers[0]),
+            "the longest-ago eviction gives way"
+        );
+        assert!(rooms.is_evicted(&peers[1]));
+        // Again: one entry, in its place — not a fresh one at the back.
+        rooms.evict(peers[1]);
+        assert_eq!(rooms.evicted.len(), EVICTED_MAX);
+        assert_eq!(rooms.evicted.front(), Some(&peers[1].to_string()));
+    }
+
+    #[test]
+    fn a_held_envelope_expires_on_its_own_clock() {
+        let admitted = Arc::new(Mutex::new(Vec::new()));
+        let (me, mut mine) = node(&admitted);
+        let pal = PeerId::random();
+        let mut theirs = Rooms::new(gk(), pal.to_string(), "pal".into());
+        let hex = open_pair(&me, &mut mine, &mut theirs, pal, &admitted);
+        // Two lines while `pal` is not admitted: both held …
+        for text in ["one", "two"] {
+            let frame = theirs.seal_chat(&hex, text.as_bytes()).unwrap();
+            assert!(mine.handle(pal, Envelope::Chat { frame }).is_empty());
+        }
+        assert_eq!(mine.held_count(), 2);
+        // … the first is already past its time when `pal` is listed again:
+        // it is dropped, and only the second is answered.
+        mine.held[0].at = Instant::now().checked_sub(DM_HOLD).unwrap();
+        admitted.lock().unwrap().push(pal);
+        assert_eq!(bodies(&mine.replay_held(Instant::now())), [b"two".to_vec()]);
+        assert_eq!(mine.held_count(), 0);
+    }
+
+    #[test]
+    fn what_expired_is_dropped_when_the_next_envelope_is_held() {
+        let admitted = Arc::new(Mutex::new(Vec::new()));
+        let (me, mut mine) = node(&admitted);
+        let old = PeerId::random();
+        assert!(mine.handle(old, invite(&gk(), &me, &old)).is_empty());
+        assert_eq!(mine.held_count(), 1);
+        mine.held[0].at = Instant::now()
+            .checked_sub(DM_HOLD + Duration::from_secs(1))
+            .unwrap();
+        let new = PeerId::random();
+        assert!(mine.handle(new, invite(&gk(), &me, &new)).is_empty());
+        assert_eq!(mine.held_count(), 1, "the expired one gave way");
+        admitted.lock().unwrap().push(new);
+        let replayed = mine.replay_held(Instant::now());
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0].0, new);
+        assert!(matches!(
+            replayed[0].1.as_slice(),
+            [RoomEvent::RoomReady { host, .. }] if *host == new
+        ));
+    }
+
+    #[test]
+    fn one_sender_holds_sixteen_and_its_oldest_goes_first() {
+        let admitted = Arc::new(Mutex::new(Vec::new()));
+        let (me, mut mine) = node(&admitted);
+        let pal = PeerId::random();
+        let mut theirs = Rooms::new(gk(), pal.to_string(), "pal".into());
+        let hex = open_pair(&me, &mut mine, &mut theirs, pal, &admitted);
+        for n in 1..=DM_HELD_PER_PEER + 1 {
+            let frame = theirs.seal_chat(&hex, n.to_string().as_bytes()).unwrap();
+            assert!(mine.handle(pal, Envelope::Chat { frame }).is_empty());
+        }
+        assert_eq!(mine.held_count(), DM_HELD_PER_PEER);
+        admitted.lock().unwrap().push(pal);
+        let kept: Vec<Vec<u8>> = (2..=DM_HELD_PER_PEER + 1)
+            .map(|n| n.to_string().into_bytes())
+            .collect();
+        assert_eq!(bodies(&mine.replay_held(Instant::now())), kept);
+    }
+
+    #[test]
+    fn thirty_two_senders_are_held_and_the_oldest_envelope_goes_first() {
+        let admitted = Arc::new(Mutex::new(Vec::new()));
+        let (me, mut mine) = node(&admitted);
+        let peers: Vec<PeerId> = (0..DM_HELD_PEERS + 1).map(|_| PeerId::random()).collect();
+        for peer in &peers {
+            assert!(mine.handle(*peer, invite(&gk(), &me, peer)).is_empty());
+        }
+        assert_eq!(mine.held_count(), DM_HELD_PEERS);
+        assert_eq!(mine.held_senders(), DM_HELD_PEERS);
+        admitted.lock().unwrap().extend(peers.iter().copied());
+        let replayed = mine.replay_held(Instant::now());
+        assert_eq!(replayed.len(), DM_HELD_PEERS);
+        assert!(
+            mine.dm(&mine.dm_hex(&peers[0].to_string())).is_none(),
+            "the first sender's invite was the oldest envelope held"
+        );
+        assert!(mine.dm(&mine.dm_hex(&peers[1].to_string())).is_some());
+        assert!(
+            mine.dm(&mine.dm_hex(&peers[DM_HELD_PEERS].to_string()))
+                .is_some()
+        );
+    }
+
+    /// A sender that is still not admitted keeps its envelope through a
+    /// replay — on its OWN clock, not a new one.
+    #[test]
+    fn a_replay_keeps_what_is_still_unadmitted_on_its_own_clock() {
+        let admitted = Arc::new(Mutex::new(Vec::new()));
+        let (me, mut mine) = node(&admitted);
+        let waiting = PeerId::random();
+        let listed = PeerId::random();
+        assert!(
+            mine.handle(waiting, invite(&gk(), &me, &waiting))
+                .is_empty()
+        );
+        assert!(mine.handle(listed, invite(&gk(), &me, &listed)).is_empty());
+        admitted.lock().unwrap().push(listed);
+        assert_eq!(mine.replay_held(Instant::now()).len(), 1);
+        assert_eq!(mine.held_count(), 1);
+        assert!(
+            !held_expired(&mine.held[0], Instant::now()),
+            "it was held when it arrived, not when the replay came"
+        );
+        // Its sender is listed afterwards, and in time: answered.
+        admitted.lock().unwrap().push(waiting);
+        assert_eq!(mine.replay_held(Instant::now()).len(), 1);
+        assert_eq!(mine.held_count(), 0);
     }
 }

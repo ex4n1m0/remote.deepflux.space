@@ -222,6 +222,60 @@ fn account_machines_carry_metadata_only() {
     assert_eq!(sent["update_order"]["note"], "the network is down");
 }
 
+/// 0.22.0 (the website client): the account's browsers — a list of their
+/// own beside the machines' — carry an identity, a name and a moment:
+/// never the proof a row KEEPS for the gates, never the room, never
+/// anything to run. Built as the window really receives it (the type's
+/// serialization), so a field added later is walked too — and the shape is
+/// the machines' own: a BARE array, both for the command's answer and for
+/// the event's payload, with no wrapper object around it.
+#[test]
+fn account_browsers_carry_metadata_only() {
+    use remote_desktop_app_lib::account_directory::AccountBrowserDto;
+    let browser = AccountBrowserDto {
+        peer: "12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB".into(),
+        name: "alice (browser)".into(),
+        seen_at_ms: Some(1_800_000_000_000),
+        room_id: Some("ad5e4088e5e287fafde30a58e9515097".into()),
+        proof_ts_ms: Some(1_800_000_000_000),
+        proof_sig_b64: Some(
+            "cOnKe6Axjxa_wMfmcbN6te3hbl_w5u4DRhQX7K3CKDgWWL0lnmzoy3sl_ORqiv2uAn-TQmKJDeSLS_Ff6gRFBA".into(),
+        ),
+    };
+    let sent = serde_json::to_value(&browser).expect("serialize account browser");
+    assert_result_clean(&sent, "AccountBrowserDto");
+    // A row of exactly three words, as the window's `AccountBrowser` reads
+    // it; the proof and the room never cross.
+    let mut words: Vec<&str> = sent
+        .as_object()
+        .expect("a row")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    words.sort_unstable();
+    assert_eq!(words, ["name", "peer", "seen_at_ms"], "{sent}");
+    assert_eq!(
+        sent["peer"],
+        "12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB"
+    );
+    assert_eq!(sent["name"], "alice (browser)");
+    assert_eq!(sent["seen_at_ms"], 1_800_000_000_000u64);
+    // The list, as the command answers it and the event carries it: the bare
+    // array — for a row never seen as for one that was.
+    let never_seen = AccountBrowserDto {
+        seen_at_ms: None,
+        ..browser.clone()
+    };
+    let list = serde_json::to_value(vec![browser, never_seen]).expect("serialize the list");
+    assert!(list.is_array(), "a bare array, no wrapper: {list}");
+    assert_result_clean(&list, "[AccountBrowserDto]");
+    assert_eq!(list.as_array().expect("the list").len(), 2);
+    assert_eq!(list[1]["seen_at_ms"], serde_json::Value::Null);
+    // The event's shape as the shell emits it (`Some(list)`), the same array.
+    let event = serde_json::to_value(Some(list.clone())).expect("the event's payload");
+    assert_eq!(event, list);
+}
+
 /// Swarm membership state (ADR-013): every variant of the `swarm://state`
 /// payload — the installation id and human-readable reasons are metadata;
 /// the session bearer is structurally absent (Rust state + credstore only),

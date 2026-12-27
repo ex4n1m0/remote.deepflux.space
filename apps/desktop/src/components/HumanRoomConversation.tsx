@@ -74,8 +74,11 @@ const ROOM_CHAT_DEFERRED =
 /** How long a joined room may stay not ready before the pane says so: a new
  * room takes about a minute to found even on a working server, and a join
  * that does not finish for another reason is never reported as a failure.
- * (A server without the chat hub is not this — it says so at once.) */
-const ROOM_SLOW_MS = 90_000;
+ * (A server without the chat hub is not this — it says so at once.) 0.22.0:
+ * two and a half minutes, because a newcomer's Join is refused until each
+ * host has read the account's list again, and that list is read every
+ * sixty seconds. */
+const ROOM_SLOW_MS = 150_000;
 
 /** The one extra sentence for a room still not ready after `ROOM_SLOW_MS`
  * (ADR-019): the room itself stands, the machines are grouped by the

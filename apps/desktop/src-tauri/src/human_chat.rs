@@ -16,6 +16,18 @@
 //! is no typed room word any more — a room is the account's own
 //! ([`ACCOUNT_ROOM_WORD`]), so there is no admission material to keep.
 //!
+//! 0.22.0 (the website client): beside the machines, the account's BROWSERS
+//! sit in the room — the owner on the website, each with a chat identity
+//! the account's list names. This file is where the node learns of them:
+//! the join gate seats one only when its own key vouches its own identity
+//! ([`join_admitted`]); four hooks on the node read the live account
+//! directory ([`spawn_node`]) — whether a browser is around (the mailbox
+//! is read fast while one is), who answers only by mail, who is known to
+//! be off, and when a direct message was held for a sender the list does
+//! not name yet; and the heartbeat's word of the list puts a browser the
+//! account no longer names out of the room ([`evict`]) and has what the
+//! node held looked at again ([`recheck`]).
+//!
 //! Background-service shape follows the mcp.rs precedent (named thread + a
 //! dedicated tokio runtime) and the swarm.rs state discipline (a mirrored
 //! DTO pushed on `human-chat://state`, pull via `rooms_state`). The node's
@@ -27,12 +39,13 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use onlyhumans_core::net::{self, Command, NodeConfig, NodeEvent, NodeHandle};
-use onlyhumans_core::rooms::{MemberInfo, normalize_passcode};
+use onlyhumans_core::rooms::{DmHeld, MemberInfo, normalize_passcode};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::account_directory::{AccountDirectory, Talker};
 use crate::commands::{AppServices, events};
 
 // ---------------------------------------------------------------------------
@@ -223,6 +236,19 @@ pub(crate) enum Ctrl {
         line: (String, String),
         wait: Duration,
     },
+    /// 0.22.0 (the website client): `peer` (a chat identity, base58) is no
+    /// longer one of the room's — the account's list does not name it. The
+    /// node puts it out ([`Command::Evict`]), and its conversation is
+    /// forgotten here. Sent by the heartbeat after each read of the list
+    /// ([`evict`]).
+    Evict {
+        peer: String,
+    },
+    /// 0.22.0: the account's list was read again — what the node HELD for a
+    /// sender its gate did not admit goes through the gate once more
+    /// ([`Command::Recheck`]). Sent after every read and every clear of the
+    /// list ([`recheck`]).
+    Recheck,
 }
 
 /// ADR-019 step 3 (2026-12-26, the private chat): what a direct message
@@ -266,6 +292,8 @@ fn never_sent_words(what: &DueClose, why: NeverWhy) -> &'static str {
             NeverWhy::Left => crate::agent_dm::NOT_SENT_LEFT,
         },
         DueClose::PersonLine { .. } => match why {
+            // (0.22.0: said in a browser's own word by `human_dm::not_sent`
+            // when the line was for one.)
             NeverWhy::NoConversation => crate::human_dm::NOT_SENT_NO_CONVERSATION,
             NeverWhy::NoChat => crate::human_dm::NOT_SENT_NO_CHAT,
             NeverWhy::ChatRestarted => crate::human_dm::NOT_SENT_CHAT_RESTARTED,
@@ -369,6 +397,20 @@ impl DmChannels {
         let (gone, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()
             .partition(|p| p.until <= now);
+        self.pending = rest;
+        gone
+    }
+
+    /// 0.22.0: the conversation with `peer` is gone from the node — it was
+    /// put out of the room ([`Ctrl::Evict`]) — so it is gone here: the
+    /// service is told, and what waited for a conversation that will not
+    /// open now is handed back once, to be closed and never sent.
+    fn forget(&mut self, peer: &str) -> Vec<PendingDm> {
+        self.rooms.remove(peer);
+        self.tell();
+        let (gone, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|pending| pending.peer == peer);
         self.pending = rest;
         gone
     }
@@ -573,6 +615,29 @@ pub(crate) fn rename_node(app: &AppHandle, name: &str) {
         .state::<AppServices>()
         .human_chat
         .send(Ctrl::Rename(name.to_owned()));
+}
+
+/// 0.22.0 (the website client): `peer` (a chat identity) is no longer one
+/// of the room's — the account's list does not name it any more
+/// ([`crate::account_directory::AccountDirectory::take_evicted`]). The node
+/// drops its seat, shows no more of its room frames, forgets its direct
+/// conversations and mails it nothing more — and never a Leave in its name:
+/// a browser retires its room key when it is unseated, so a Leave would
+/// only kill a conversation it may open again. A Join the gate lets through
+/// seats it again. Sent by the heartbeat after each read of the list.
+pub(crate) fn evict(app: &AppHandle, peer: &str) {
+    let _ = app.state::<AppServices>().human_chat.send(Ctrl::Evict {
+        peer: peer.to_owned(),
+    });
+}
+
+/// 0.22.0: the account's list was read or dropped — what the node HELD for
+/// a sender its gate did not admit goes through the gate again, so a
+/// browser the list has caught up with has its first line now instead of
+/// losing it. Nothing to do while nothing is held. Sent by the heartbeat
+/// after every read of the list.
+pub(crate) fn recheck(app: &AppHandle) {
+    let _ = app.state::<AppServices>().human_chat.send(Ctrl::Recheck);
 }
 
 // ---------------------------------------------------------------------------
@@ -964,6 +1029,25 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                             join_account_room(&app);
                         }
                     }
+                    Ctrl::Evict { peer } => {
+                        // 0.22.0: no longer one of the room's. The node puts
+                        // it out and forgets its conversations with it; what
+                        // waited HERE for one to open never goes out now —
+                        // closed at once, where it was typed, and not ten
+                        // minutes on.
+                        close_never_sent(&app, dm.forget(&peer), NeverWhy::NoConversation);
+                        if let Some(handle) = &node {
+                            let _ = handle.cmd_tx.send(Command::Evict { peer }).await;
+                        }
+                    }
+                    Ctrl::Recheck => {
+                        // 0.22.0: the account's list was read again — the
+                        // node asks its gate of each sender it held a direct
+                        // message for, and handles what it may.
+                        if let Some(handle) = &node {
+                            let _ = handle.cmd_tx.send(Command::Recheck).await;
+                        }
+                    }
                 }
             }
             ev = event_rx.recv() => {
@@ -1144,28 +1228,63 @@ async fn spawn_node(
         std::sync::Arc::new(move |method: &str, path: &str, body: &[u8]| {
             signing.room_headers(method, path, body)
         });
-    // A join is vouched by the account's device (pin deviation #9), and the
-    // host lets a joiner in only when the account's list of THIS machine's
-    // room has its installation: someone who merely knows a member's chat
-    // address learns nothing about any room. The list must BE this room's,
-    // by the account server's own word — a list read for the previous room
-    // (one still in flight, or one not yet replaced when a deferred move is
-    // taken) vouches nobody, whenever it was read.
     let signing = credentials;
     let voucher_signer: onlyhumans_core::rooms::VoucherSigner =
         std::sync::Arc::new(move |room: &str, guest: &str, nonce: &[u8; 16]| {
             Some(signing.join_voucher(room, guest, nonce))
         });
+    // A join is vouched by the account's device (pin deviation #9), and the
+    // host lets a joiner in only on the account's word about THIS machine's
+    // room: someone who merely knows a member's chat address learns nothing
+    // about any room. Two ways in since 0.22.0 — a machine of the account,
+    // by its device; a browser of the room, by its own chat key
+    // ([`join_admitted`]). The list must BE this room's, by the account
+    // server's own word — a list read for the previous room (one still in
+    // flight, or one not yet replaced when a deferred move is taken)
+    // vouches nobody, whenever it was read.
     let app_for_gate = app.clone();
     let room_for_gate = room_id.to_owned();
     let join_gate: onlyhumans_core::rooms::JoinGate =
-        std::sync::Arc::new(move |device_key: &[u8; 32]| {
-            let directory = &app_for_gate.state::<AppServices>().account_directory;
-            directory.room().as_deref() == Some(room_for_gate.as_str())
-                && directory
-                    .lookup(&modelswarm_identity::installation_id_for(device_key))
-                    .is_some()
+        std::sync::Arc::new(move |device_key: &[u8; 32], guest: &str| {
+            join_admitted(
+                &app_for_gate.state::<AppServices>().account_directory,
+                &room_for_gate,
+                device_key,
+                guest,
+            )
         });
+    // 0.22.0: what the node asks about the account's browsers. Each reads
+    // the LIVE list on each call — nothing is read once at the start — and
+    // each answers from a lock that is never held across I/O: the node asks
+    // on its own task, and a hook must not block it.
+    let browser_around: net::BrowserAround = {
+        let app = app.clone();
+        std::sync::Arc::new(move || {
+            app.state::<AppServices>()
+                .account_directory
+                .any_browser_around()
+        })
+    };
+    let mail_only_peer: net::MailOnlyPeer = {
+        let app = app.clone();
+        std::sync::Arc::new(move |peer: &str| {
+            app.state::<AppServices>()
+                .account_directory
+                .browser_listed(peer)
+        })
+    };
+    let peer_online: net::PeerOnline = {
+        let app = app.clone();
+        std::sync::Arc::new(move |peer: &str| {
+            app.state::<AppServices>()
+                .account_directory
+                .peer_online(peer)
+        })
+    };
+    let on_dm_held: DmHeld = {
+        let (app, room) = (app.clone(), room_id.to_owned());
+        std::sync::Arc::new(move |peer: &str| held_dm_wakes_the_list(&app, &room, peer))
+    };
     let cfg = NodeConfig {
         data_dir,
         hub_base: Some(crate::swarm::tracker_url()),
@@ -1181,8 +1300,13 @@ async fn spawn_node(
         gk: Some(*account_key),
         // ADR-019 step 3: only a chat identity the account server names as a
         // machine of this room — and that proves it is that machine's — may
-        // talk to this node in a direct message.
+        // talk to this node in a direct message; 0.22.0: or as a browser of
+        // this room, proving the same.
         dm_gate: Some(crate::agent_dm::gate(app.clone(), room_id.to_owned())),
+        browser_around: Some(browser_around),
+        mail_only_peer: Some(mail_only_peer),
+        peer_online: Some(peer_online),
+        on_dm_held: Some(on_dm_held),
         ..NodeConfig::default()
     };
     let (node_tx, mut node_rx) = mpsc::unbounded_channel::<NodeEvent>();
@@ -1196,6 +1320,93 @@ async fn spawn_node(
         }
     });
     Ok((handle, fwd))
+}
+
+/// 0.22.0 (the website client): who may sit down in `room` — the join
+/// gate's rule, as a function. `device_key` is the key behind a Join's
+/// voucher and `guest` the chat identity the Join claims to be; the core
+/// has already checked that key's signature over the join itself (room,
+/// guest, nonce), and that the joiner IS that guest. Two ways in, each
+/// bound to the guest it vouches:
+///
+/// - a MACHINE of the account, as ever (ADR-019, pin deviation #9): the
+///   installation its account DEVICE key derives is in the list;
+/// - a BROWSER of this room: its chat key IS its identity and vouches its
+///   own Join — so the key must derive the very guest id the Join claims
+///   ([`onlyhumans_core::identity::peer_id_of`]), and that guest must be a
+///   listed browser of THIS room whose proof verifies
+///   ([`AccountDirectory::talker_of_chat`]). The comparison is one the
+///   source never made: without it a listed key could vouch a join under
+///   another guest id.
+///
+/// The list must be this room's, by the account server's own word, for
+/// both — a list read for the previous room vouches nobody, whenever it was
+/// read — and a list nobody could re-read for ten minutes seats no browser.
+/// Fail closed throughout.
+fn join_admitted(
+    directory: &AccountDirectory,
+    room: &str,
+    device_key: &[u8; 32],
+    guest: &str,
+) -> bool {
+    directory.room().as_deref() == Some(room)
+        && (directory
+            .lookup(&modelswarm_identity::installation_id_for(device_key))
+            .is_some()
+            || (onlyhumans_core::identity::peer_id_of(device_key)
+                .is_some_and(|peer| peer.to_string() == guest)
+                && matches!(
+                    directory.talker_of_chat(room, guest),
+                    Some(Talker::Browser(_))
+                )))
+}
+
+/// 0.22.0: how often a held direct message may wake the reading of the
+/// account's list at the most — whatever comes, and from however many
+/// senders: the read is a signed request to the account server, and a
+/// sender the gates refuse can make the node hold one envelope after
+/// another.
+const HELD_WAKE_EVERY: Duration = Duration::from_secs(5);
+
+/// When a held direct message last woke the reading of the list — this
+/// process's own clock. One chat node runs at a time, so one memory serves.
+static HELD_WOKE_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// [`held_dm_wakes_the_list`]'s rule, as a function: may the list be read
+/// again now — the first wake at once, and never two inside
+/// [`HELD_WAKE_EVERY`].
+fn held_wake_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= HELD_WAKE_EVERY)
+}
+
+/// 0.22.0 (the website client): the chat node HELD a direct message from
+/// `peer` — an envelope of this pair's conversation whose sender the DM
+/// gate did not admit, kept instead of dropped, so the first private line
+/// of a browser that just sat down is not lost to a list a moment behind.
+/// The sender is usually one the account's list has not caught up with
+/// yet: the list is read again at once ([`crate::swarm::wake_heartbeat`])
+/// — for a sender that is neither a listed machine nor a listed browser by
+/// now, and at most once in [`HELD_WAKE_EVERY`]. Told on the node's own
+/// task: it must not block, and it takes two locks that are never held
+/// across anything.
+fn held_dm_wakes_the_list(app: &AppHandle, room: &str, peer: &str) {
+    if app
+        .state::<AppServices>()
+        .account_directory
+        .talker_of_chat(room, peer)
+        .is_some()
+    {
+        return; // listed by now — the gate read a list a moment older
+    }
+    let mut last = HELD_WOKE_AT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !held_wake_due(*last, Instant::now()) {
+        return;
+    }
+    *last = Some(Instant::now());
+    drop(last);
+    crate::swarm::wake_heartbeat(app);
 }
 
 /// ADR-019 step 3 (the private chat, 2026-12-26): a direct message arrived —
@@ -1645,5 +1856,386 @@ mod tests {
             CHAT_RETRY_MAX <= HUB_RECHECK,
             "a failing start is looked at more often than a missing hub"
         );
+    }
+
+    /// 0.22.0: a peer put out of the room is forgotten here too — its
+    /// conversation is no longer one this machine holds open, and a line
+    /// that waited for that conversation is handed back once, to be closed
+    /// where it was typed; nobody else's wait moves.
+    #[test]
+    fn an_evicted_peer_is_forgotten_and_what_waited_for_it_is_handed_back_once() {
+        let waiting = |peer: &str, body: &str| PendingDm {
+            peer: peer.to_owned(),
+            body: body.to_owned(),
+            close: Some(DueClose::PersonLine {
+                key: peer.to_lowercase(),
+                call: format!("humandm-1-{body}"),
+            }),
+            until: until_from(DM_PENDING_MAX),
+        };
+        let mut dm = DmChannels::default();
+        dm.rooms
+            .insert("12D3KooWgone".to_owned(), "abcd".to_owned());
+        dm.rooms.insert("12D3KooWpal".to_owned(), "ef01".to_owned());
+        dm.pending.push(waiting("12D3KooWgone", "first"));
+        dm.pending.push(waiting("12D3KooWpal", "theirs"));
+        dm.pending.push(waiting("12D3KooWgone", "second"));
+        let gone = dm.forget("12D3KooWgone");
+        assert_eq!(
+            gone.iter()
+                .map(|pending| pending.body.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first", "second"],
+            "what waited for that conversation, each once"
+        );
+        assert_eq!(
+            gone[0].close,
+            Some(DueClose::PersonLine {
+                key: "12d3koowgone".to_owned(),
+                call: "humandm-1-first".to_owned(),
+            }),
+            "each handed back as what it is — the person's line, by its id"
+        );
+        assert!(
+            !dm.rooms.contains_key("12D3KooWgone"),
+            "the conversation is gone"
+        );
+        assert_eq!(
+            dm.rooms.get("12D3KooWpal").map(String::as_str),
+            Some("ef01"),
+            "nobody else's conversation moves"
+        );
+        assert_eq!(dm.pending.len(), 1);
+        assert_eq!(dm.pending[0].body, "theirs", "nor anybody else's wait");
+        assert!(dm.forget("12D3KooWgone").is_empty(), "once");
+        // A peer nothing was held for is nothing to forget.
+        assert!(dm.forget("12D3KooWnobody").is_empty());
+        assert_eq!(dm.pending.len(), 1);
+    }
+
+    /// 0.22.0: a held direct message wakes the reading of the account's
+    /// list at once — the first one, and then never two inside five
+    /// seconds, whatever comes.
+    #[test]
+    fn a_held_direct_message_wakes_the_list_at_once_and_never_twice_in_five_seconds() {
+        assert_eq!(HELD_WAKE_EVERY, Duration::from_secs(5));
+        let now = Instant::now();
+        assert!(held_wake_due(None, now), "the first, at once");
+        assert!(!held_wake_due(Some(now), now));
+        assert!(!held_wake_due(
+            Some(now),
+            now + Duration::from_secs(5) - Duration::from_millis(1)
+        ));
+        assert!(
+            held_wake_due(Some(now), now + Duration::from_secs(5)),
+            "five seconds, to the millisecond"
+        );
+        assert!(held_wake_due(Some(now - Duration::from_secs(600)), now));
+    }
+
+    /// A chat identity made for a test, in a folder of its own.
+    fn identity(tag: &str) -> onlyhumans_core::identity::Identity {
+        let dir = std::env::temp_dir().join(format!("chat-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        onlyhumans_core::identity::Identity::load_or_create(&dir).unwrap()
+    }
+
+    /// The raw 32 bytes of a chat identity's key — what a Join's voucher
+    /// carries for a browser.
+    fn raw_key_of(who: &onlyhumans_core::identity::Identity) -> [u8; 32] {
+        who.keypair()
+            .public()
+            .try_into_ed25519()
+            .expect("an Ed25519 identity")
+            .to_bytes()
+    }
+
+    /// The website client's account and room, as its own tests pin them:
+    /// the account key of ("correct-horse-battery", "fleetowner"), the
+    /// effective key the one room word stretches it to, and the room's id.
+    const ACCOUNT_KEY_HEX: &str =
+        "e62b8172cc6c15971169e4c823b8d72d0080bffb43d751fa26eeca5c3bd6bc1c";
+    const EFFECTIVE_GK_HEX: &str =
+        "6c498d09b875315bdd0449b7c95b70aa2ed4903f16d8967560caee2b1a20ba0e";
+    const ACCOUNT_ROOM: &str = "ad5e4088e5e287fafde30a58e9515097";
+
+    fn from_hex(hex: &str) -> [u8; 32] {
+        let key: Vec<u8> = (0..32)
+            .map(|at| u8::from_str_radix(&hex[at * 2..at * 2 + 2], 16).expect("hex"))
+            .collect();
+        key.try_into().expect("32 bytes")
+    }
+
+    /// 0.22.0 (the website client): the account's room is derived as the
+    /// website client derives it — the account key (pinned in swarm.rs for
+    /// that password and name), stretched with the one room word and hashed
+    /// as OnlyHumans does. A known answer the two sides share: another value
+    /// would put the owner's browser in another room than their computers.
+    #[test]
+    fn the_account_room_is_derived_as_the_website_derives_it() {
+        let account_key = from_hex(ACCOUNT_KEY_HEX);
+        let effective = onlyhumans_core::rooms::effective_gk(&account_key, Some(ACCOUNT_ROOM_WORD));
+        let hex_of = |key: &[u8; 32]| {
+            key.iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(hex_of(&effective), EFFECTIVE_GK_HEX);
+        assert_eq!(account_room_id(&account_key), ACCOUNT_ROOM);
+        assert_eq!(
+            onlyhumans_core::rooms::global_room_hex(&effective),
+            ACCOUNT_ROOM
+        );
+        // And it is the room the word alone never finds: the public OnlyHumans
+        // room of the same word is another.
+        assert_ne!(
+            room_id_for_word(ACCOUNT_ROOM_WORD, &from_hex(ACCOUNT_KEY_HEX)),
+            onlyhumans_core::rooms::global_room_hex(&onlyhumans_core::rooms::effective_gk(
+                &onlyhumans_core::global_key(),
+                Some(ACCOUNT_ROOM_WORD),
+            ))
+        );
+    }
+
+    /// 0.22.0 (the website client): the join gate. A machine of the account
+    /// is vouched by its device, as ever. A browser is vouched by its OWN
+    /// chat key — only when that key derives the very identity the Join
+    /// claims, and that identity is a listed browser of THIS room whose
+    /// proof verifies; nothing else seats one: another key under a listed
+    /// identity, an identity not listed, a proof that does not verify, a
+    /// machine's identity, another room, a list nobody re-read for ten
+    /// minutes.
+    #[test]
+    fn a_join_is_vouched_by_the_account_for_a_machine_and_by_its_own_key_for_a_browser() {
+        use crate::account_directory::{AccountBrowserDto, AccountMachineDto};
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let (web, other, node) = (
+            identity("gate-web"),
+            identity("gate-other"),
+            identity("gate-node"),
+        );
+        let (web_peer, other_peer, node_peer) =
+            (web.id_string(), other.id_string(), node.id_string());
+        let (web_key, other_key, node_key) =
+            (raw_key_of(&web), raw_key_of(&other), raw_key_of(&node));
+        // A directory on a clock the test turns.
+        let ms = Arc::new(AtomicU64::new(0));
+        let start = Instant::now();
+        let told = ms.clone();
+        let directory = AccountDirectory::with_clock(Arc::new(move || {
+            start + Duration::from_millis(told.load(Ordering::SeqCst))
+        }));
+        let browser_row = |who: &onlyhumans_core::identity::Identity,
+                           signer: &onlyhumans_core::identity::Identity,
+                           room: &str| {
+            let peer = who.id_string();
+            let mut message = b"DeepMulti-browser-own-v1|".to_vec();
+            message.extend_from_slice(format!("{peer}|{room}|1800000000000").as_bytes());
+            AccountBrowserDto {
+                peer,
+                name: "alice (browser)".to_owned(),
+                seen_at_ms: None,
+                room_id: Some(room.to_owned()),
+                proof_ts_ms: Some(1_800_000_000_000),
+                proof_sig_b64: Some(URL_SAFE_NO_PAD.encode(signer.sign(&message).unwrap())),
+            }
+        };
+        let device_key = [7u8; 32];
+        let machine_row = AccountMachineDto {
+            installation_id: modelswarm_identity::installation_id_for(&device_key),
+            label: None,
+            last_seen_at_ms: None,
+            signaling_device_id: Some("0000000000000001".to_owned()),
+            is_self: false,
+            room_id: Some(ACCOUNT_ROOM.to_owned()),
+            chat_peer_id: Some(node_peer.clone()),
+            chat_peer_proof: Some(
+                crate::agent_dm::ownership_proof_of(
+                    &node,
+                    &modelswarm_identity::installation_id_for(&device_key),
+                )
+                .unwrap(),
+            ),
+            app_version: None,
+            update_order: None,
+        };
+        let machines = vec![machine_row.clone()];
+        let web_row = browser_row(&web, &web, ACCOUNT_ROOM);
+        // Nothing listed: nobody sits down, however true the key.
+        assert!(!join_admitted(
+            &directory,
+            ACCOUNT_ROOM,
+            &web_key,
+            &web_peer
+        ));
+        assert!(!join_admitted(
+            &directory,
+            ACCOUNT_ROOM,
+            &device_key,
+            &node_peer
+        ));
+        // The machine, by the account's device key. (Its guest is not
+        // compared with anything: a chat key and an account's device key
+        // are two keys, and nothing derives one from the other — the
+        // account's word about the DEVICE is the whole of a machine's
+        // vouching, as it was before the browsers.)
+        directory.update("me", machines.clone(), Vec::new());
+        assert!(join_admitted(
+            &directory,
+            ACCOUNT_ROOM,
+            &device_key,
+            &node_peer
+        ));
+        assert!(join_admitted(
+            &directory,
+            ACCOUNT_ROOM,
+            &device_key,
+            "12D3KooWwhoever"
+        ));
+        // A browser, by its own chat key and its own identity.
+        directory.update("me", machines.clone(), vec![web_row.clone()]);
+        assert!(
+            join_admitted(&directory, ACCOUNT_ROOM, &web_key, &web_peer),
+            "listed, proven, its own key"
+        );
+        // Another key under a listed identity: that is the gap, and it is shut.
+        assert!(
+            !join_admitted(&directory, ACCOUNT_ROOM, &other_key, &web_peer),
+            "another key vouching a listed browser"
+        );
+        // Its own key, vouching another guest: a listed browser cannot seat a second identity of its own.
+        assert!(!join_admitted(
+            &directory,
+            ACCOUNT_ROOM,
+            &web_key,
+            &other_peer
+        ));
+        // An identity that is not listed.
+        assert!(!join_admitted(
+            &directory,
+            ACCOUNT_ROOM,
+            &other_key,
+            &other_peer
+        ));
+        // A proof that does not verify — signed by another key.
+        directory.update(
+            "me",
+            machines.clone(),
+            vec![browser_row(&web, &other, ACCOUNT_ROOM)],
+        );
+        assert!(
+            !join_admitted(&directory, ACCOUNT_ROOM, &web_key, &web_peer),
+            "a proof by another key"
+        );
+        // No proof at all.
+        directory.update(
+            "me",
+            machines.clone(),
+            vec![AccountBrowserDto {
+                proof_ts_ms: None,
+                proof_sig_b64: None,
+                ..web_row.clone()
+            }],
+        );
+        assert!(!join_admitted(
+            &directory,
+            ACCOUNT_ROOM,
+            &web_key,
+            &web_peer
+        ));
+        // A machine's chat identity is no browser: the machine's node key vouching itself seats nobody — it is not a listed browser, and a chat key derives no installation the account knows.
+        assert!(!join_admitted(
+            &directory,
+            ACCOUNT_ROOM,
+            &node_key,
+            &node_peer
+        ));
+        assert!(
+            !join_admitted(&directory, ACCOUNT_ROOM, &[0xff; 32], &web_peer),
+            "bytes that are no key"
+        );
+        directory.update("me", machines.clone(), vec![web_row.clone()]);
+        // Claimed by a machine AND a browser: nobody's, for a join as for a direct message.
+        let mut claimed = machine_row.clone();
+        claimed.chat_peer_id = Some(web_peer.clone());
+        claimed.chat_peer_proof =
+            Some(crate::agent_dm::ownership_proof_of(&web, &claimed.installation_id).unwrap());
+        directory.update("me", vec![claimed], vec![web_row.clone()]);
+        assert!(!join_admitted(
+            &directory,
+            ACCOUNT_ROOM,
+            &web_key,
+            &web_peer
+        ));
+        // Another room's list — even for a proven browser, and for the machine.
+        directory.update(
+            "me",
+            vec![AccountMachineDto {
+                room_id: Some("cd".repeat(16)),
+                ..machine_row.clone()
+            }],
+            vec![web_row.clone()],
+        );
+        assert!(!join_admitted(
+            &directory,
+            ACCOUNT_ROOM,
+            &web_key,
+            &web_peer
+        ));
+        assert!(!join_admitted(
+            &directory,
+            ACCOUNT_ROOM,
+            &device_key,
+            &node_peer
+        ));
+        // A row that registered for another room.
+        directory.update(
+            "me",
+            machines.clone(),
+            vec![browser_row(&web, &web, &"cd".repeat(16))],
+        );
+        assert!(!join_admitted(
+            &directory,
+            ACCOUNT_ROOM,
+            &web_key,
+            &web_peer
+        ));
+        // A list nobody re-read for ten minutes seats no browser — the machine's rule is unchanged, it keeps the snapshot.
+        directory.update("me", machines.clone(), vec![web_row.clone()]);
+        assert!(join_admitted(&directory, ACCOUNT_ROOM, &web_key, &web_peer));
+        ms.store(10 * 60_000, Ordering::SeqCst);
+        assert!(
+            join_admitted(&directory, ACCOUNT_ROOM, &web_key, &web_peer),
+            "ten minutes, to the millisecond"
+        );
+        ms.store(10 * 60_000 + 1, Ordering::SeqCst);
+        assert!(
+            !join_admitted(&directory, ACCOUNT_ROOM, &web_key, &web_peer),
+            "and past it"
+        );
+        assert!(
+            join_admitted(&directory, ACCOUNT_ROOM, &device_key, &node_peer),
+            "a machine keeps the last snapshot"
+        );
+        // Read again: young again.
+        directory.update("me", machines.clone(), vec![web_row]);
+        assert!(join_admitted(&directory, ACCOUNT_ROOM, &web_key, &web_peer));
+        // The list dropped (the account ended): nobody, no more.
+        directory.clear();
+        assert!(!join_admitted(
+            &directory,
+            ACCOUNT_ROOM,
+            &web_key,
+            &web_peer
+        ));
+        assert!(!join_admitted(
+            &directory,
+            ACCOUNT_ROOM,
+            &device_key,
+            &node_peer
+        ));
     }
 }

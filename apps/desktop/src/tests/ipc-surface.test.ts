@@ -11,8 +11,11 @@
  * `Object.keys(api)` would show.
  *
  * 0.21.0: three verbs joined (Stop here, Stop on another computer, Remove a
- * computer) and the "Agent Listens" switch's two went with the switch. The
- * two Rust tests that read `ipc.ts` as text (`window_ipc_parity.rs`,
+ * computer) and the "Agent Listens" switch's two went with the switch.
+ * 2026-12-27 (the website client): one verb joined — the account's
+ * browsers, a list of their own beside the machines' (a browser is a
+ * private-chat partner and never a machine).
+ * The two Rust tests that read `ipc.ts` as text (`window_ipc_parity.rs`,
  * `command_args_wire.rs`) take these names and argument keys from it. */
 import { describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
@@ -33,6 +36,7 @@ const windowSource = import.meta.glob<string>(
 /** Every command Rust registers (`generate_handler!` in src-tauri/src/lib.rs),
  * as the window's wrapper names. */
 const LIVE_VERBS = [
+  "accountDirectoryBrowsers",
   "accountDirectoryMachines",
   "accountLogin",
   "accountLogout",
@@ -158,5 +162,17 @@ describe("the three verbs of 0.21.0, on the wire (the owner, 2026-12-26)", () =>
       expect(text, `${path}: no agent_listen command`).not.toMatch(/agent_listen/);
       expect(text, `${path}: no agentListen wrapper`).not.toMatch(/agentListen/);
     }
+  });
+});
+
+describe("the browsers verb (2026-12-27, the website client), on the wire", () => {
+  it("asks for the account's browsers — the command by name, and no argument at all", async () => {
+    vi.mocked(invoke).mockClear();
+    await api.accountDirectoryBrowsers();
+    // One call, one word: `invoke("account_directory_browsers")`, as the
+    // machines command is invoked — the list is Rust's to answer, and
+    // there is no argument for the two sides to disagree on.
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith("account_directory_browsers");
   });
 });

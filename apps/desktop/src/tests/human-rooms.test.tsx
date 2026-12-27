@@ -172,7 +172,7 @@ const SERVER_HINT =
 /** The sentence such a room gets once the wait is long — and how long. */
 const SLOW_SENTENCE =
   "Still not connected. A new room takes about a minute; if this stays, the chat service is not answering — your machines are still grouped by your account.";
-const NINETY_SECONDS = 90_000;
+const SLOW_AFTER_MS = 150_000;
 
 describe("the rail's chat entry", () => {
   it("is one icon — pressed while the chat is the main view — and it fires the verb; the rail says nothing about the chat's state (the owner's design, 2026-12-19)", () => {
@@ -423,7 +423,7 @@ describe("HumanRoomConversation", () => {
     expect(screen.getByText(/The chat is connecting…/)).toBeTruthy();
     expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
     act(() => {
-      vi.advanceTimersByTime(NINETY_SECONDS - 1);
+      vi.advanceTimersByTime(SLOW_AFTER_MS - 1);
     });
     expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
     act(() => {
@@ -440,7 +440,7 @@ describe("HumanRoomConversation", () => {
       <HumanRoomConversation assistant={agent()} rooms={binding({ state: slowRoom })} onClose={() => {}} />,
     );
     act(() => {
-      vi.advanceTimersByTime(NINETY_SECONDS);
+      vi.advanceTimersByTime(SLOW_AFTER_MS);
     });
     expect(screen.getByText(SLOW_SENTENCE)).toBeTruthy();
     // The node reported the room.
@@ -456,7 +456,7 @@ describe("HumanRoomConversation", () => {
     );
     const { rerender } = render(show(slowRoom));
     act(() => {
-      vi.advanceTimersByTime(NINETY_SECONDS);
+      vi.advanceTimersByTime(SLOW_AFTER_MS);
     });
     expect(screen.getByText(SLOW_SENTENCE)).toBeTruthy();
     // Only the failure's own sentence is left.
@@ -474,7 +474,7 @@ describe("HumanRoomConversation", () => {
     );
     const { rerender } = render(show(slowRoom));
     act(() => {
-      vi.advanceTimersByTime(NINETY_SECONDS);
+      vi.advanceTimersByTime(SLOW_AFTER_MS);
     });
     expect(screen.getByText(SLOW_SENTENCE)).toBeTruthy();
     // The node moves on (searching, founding…): the same wait.
@@ -486,7 +486,7 @@ describe("HumanRoomConversation", () => {
     rerender(show(slowRoom));
     expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
     act(() => {
-      vi.advanceTimersByTime(NINETY_SECONDS - 1);
+      vi.advanceTimersByTime(SLOW_AFTER_MS - 1);
     });
     expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
     act(() => {
@@ -498,7 +498,7 @@ describe("HumanRoomConversation", () => {
     rerender(show({ ...slowRoom, room_id: "cd".repeat(32) }));
     expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
     act(() => {
-      vi.advanceTimersByTime(NINETY_SECONDS - 1);
+      vi.advanceTimersByTime(SLOW_AFTER_MS - 1);
     });
     expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
     act(() => {
@@ -543,7 +543,7 @@ describe("HumanRoomConversation on a server without the chat hub (ADR-019)", () 
     expect(screen.queryByText("unavailable")).toBeNull();
   });
 
-  it("the 90 s sentence never joins it: two minutes on, the server sentence stands alone", () => {
+  it("the slow sentence never joins it: two and a half minutes on, the server sentence stands alone", () => {
     vi.useFakeTimers();
     render(show(noHubRoom));
     act(() => {
@@ -588,7 +588,7 @@ describe("HumanRoomConversation on a server without the chat hub (ADR-019)", () 
     expect(screen.getByText(/The chat is connecting…/)).toBeTruthy();
     expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
     act(() => {
-      vi.advanceTimersByTime(NINETY_SECONDS - 1);
+      vi.advanceTimersByTime(SLOW_AFTER_MS - 1);
     });
     expect(screen.queryByText(SLOW_SENTENCE)).toBeNull();
     act(() => {

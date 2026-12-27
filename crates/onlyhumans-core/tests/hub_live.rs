@@ -14,8 +14,8 @@ async fn next_event(rx: &mut mpsc::UnboundedReceiver<NodeEvent>, want: &str) -> 
     next_event_within(rx, want, 60).await
 }
 
-/// Mailbox-delivery rounds wait on the 120 s drain cadence on BOTH sides,
-/// so a single exchange can take several minutes.
+/// Mailbox-delivery rounds wait on the 60 s mailbox drain (`MAIL_SLOW`) on
+/// BOTH sides, so a single exchange can take a few minutes.
 async fn next_event_within(
     rx: &mut mpsc::UnboundedReceiver<NodeEvent>,
     want: &str,
@@ -165,7 +165,8 @@ async fn room_election_and_join_through_live_hub() {
 /// the whole join, key delivery and both chats must travel through the site
 /// mailbox. Regression test for the browser-interop deadlock where a fresh
 /// guest only ever dialed the host. Real delivery latency: every hop waits
-/// on a 120 s mailbox drain, so expect up to ~10 minutes:
+/// on a 60 s mailbox drain (`MAIL_SLOW`; five seconds while a listed browser
+/// is around), so expect up to ~5 minutes:
 ///
 /// cargo test -p onlyhumans_core --test hub_live join_listenerless -- --ignored --nocapture
 #[tokio::test]

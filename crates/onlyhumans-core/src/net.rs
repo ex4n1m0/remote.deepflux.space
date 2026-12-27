@@ -11,7 +11,7 @@
 // an item-level allow on the struct does not cover.
 #![allow(unreachable_code)]
 
-use crate::hub::HubClient;
+use crate::hub::{HubClient, PushOutcome};
 use crate::identity::Identity;
 use crate::rooms::{Envelope, RoomEvent, Rooms};
 use crate::store::Store;
@@ -19,9 +19,9 @@ use futures::prelude::*;
 use libp2p::request_response::{self, ProtocolSupport};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::{Multiaddr, PeerId, Swarm, dcutr, identify, multiaddr::Protocol, ping, relay};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 pub const ROOM_PROTOCOL: &str = "/onlyhumans/room/1";
@@ -165,6 +165,16 @@ pub enum Command {
     ReserveWith { addr: Multiaddr },
     /// Ask the node to re-emit a state snapshot (UI startup).
     RequestState,
+    /// Pin deviation #12 (DeepMulti, the browser client): `peer` (base58)
+    /// is no longer one of the room's — the shell's list of the room no
+    /// longer has it. Its seat is dropped here ([`crate::rooms::Rooms::evict`])
+    /// and so is anything still queued for it.
+    Evict { peer: String },
+    /// Pin deviation #12: put the direct-message envelopes the node HELD
+    /// for senders its DM gate did not admit through the gate again — the
+    /// shell asks whenever its list of the room changed
+    /// ([`crate::rooms::Rooms::replay_held`]).
+    Recheck,
     /// Stop the node task (releases ports + DB so a restart can rebind).
     Shutdown,
 }
@@ -229,6 +239,25 @@ pub struct NodeHandle {
     pub peer_id: PeerId,
 }
 
+/// Pin deviation #12 (DeepMulti, the browser client): is a listed browser
+/// AROUND? A browser re-reads its session every half minute and the server
+/// keeps advancing its `seen_at`, so an open tab stays around and a closed
+/// one stops within about a minute; the shell measures that on the
+/// computer's own clock, never against the server's.
+pub type BrowserAround = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Pin deviation #12: does the chat identity `peer` (base58) answer ONLY
+/// through the site mailbox — a listed browser? It publishes no address a
+/// computer could dial, so dialling it and looking it up are pure hub
+/// traffic ([`dial_peer`]) — under the hub's per-address request limit.
+pub type MailOnlyPeer = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Pin deviation #12 (D5b): does the shell know whether the chat identity
+/// `peer` (base58) is ONLINE? The shell reads it off the account's
+/// directory; this node asks every time, and forgets nothing — a peer that
+/// comes back is dialled at the first tick after the shell says so.
+pub type PeerOnline = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 pub struct NodeConfig {
     pub data_dir: std::path::PathBuf,
     pub hub_base: Option<String>,
@@ -274,6 +303,25 @@ pub struct NodeConfig {
     /// message — invite or frame ([`crate::rooms::DmGate`]). `None` is the
     /// source's behaviour.
     pub dm_gate: Option<crate::rooms::DmGate>,
+    /// Pin deviation #12: with a hook, whether a listed browser is AROUND
+    /// right now ([`BrowserAround`]). While one is, the site mailbox is
+    /// drained every [`MAIL_FAST`] instead of [`MAIL_SLOW`]. `None` is the
+    /// source's cadence.
+    pub browser_around: Option<BrowserAround>,
+    /// Pin deviation #12: with a hook, which chat identities answer only
+    /// through the site mailbox ([`MailOnlyPeer`]). `None`: nobody — the
+    /// source's behaviour.
+    pub mail_only_peer: Option<MailOnlyPeer>,
+    /// Pin deviation #12 (D5b): with a hook, which chat identities the
+    /// shell knows to be off ([`PeerOnline`]). A peer it says is off is
+    /// not dialled — nor looked up — while nothing is queued for the peer:
+    /// a computer that is off costs nothing. `None`, or `true`: the node
+    /// does not know, and warms the mesh as before.
+    pub peer_online: Option<PeerOnline>,
+    /// Pin deviation #12: with a hook, who is told that a direct-message
+    /// envelope was held for a sender the DM gate did not admit
+    /// ([`crate::rooms::DmHeld`]). `None`: nobody.
+    pub on_dm_held: Option<crate::rooms::DmHeld>,
     /// Mailbox-only member (what the web portal is): register with NO
     /// direct addresses and deliver exclusively through the site
     /// mailbox. Hosts still hold the room record; joiners reach them by
@@ -308,6 +356,10 @@ impl Default for NodeConfig {
             join_gate: None,
             voucher_signer: None,
             dm_gate: None,
+            browser_around: None,
+            mail_only_peer: None,
+            peer_online: None,
+            on_dm_held: None,
             mailbox_only: false,
             public_addr: None,
             presence_token: {
@@ -416,6 +468,9 @@ pub async fn spawn(
     rooms.set_join_hooks(cfg.join_gate.clone(), cfg.voucher_signer.clone());
     // Pin deviation #11: who may talk to us in a direct message.
     rooms.set_dm_gate(cfg.dm_gate.clone());
+    // Pin deviation #12: who is told that a direct-message envelope was
+    // held for a sender not admitted (yet).
+    rooms.set_dm_held_hook(cfg.on_dm_held.clone());
     let room_hex = rooms.room_hex().to_string();
 
     // Restore the room so chats and the key survive restarts.
@@ -450,6 +505,9 @@ pub async fn spawn(
     let mut mail_wait: HashMap<PeerId, u32> = HashMap::new();
     // Shadow of envelopes handed to send_request (see track_inflight).
     let mut inflight: HashMap<PeerId, VecDeque<Envelope>> = HashMap::new();
+    // Pin deviation #12: what the node remembers of its hub traffic, so that
+    // an outage is not paid for many times over.
+    let mut traffic = HubTraffic::default();
 
     // Automatic join orchestration.
     let mut join_target: Option<PeerId> = None;
@@ -474,20 +532,24 @@ pub async fn spawn(
     // the first successful registration, then refresh on the slow cadence.
     let mut hub_fast = tokio::time::interval(Duration::from_secs(2));
     hub_fast.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut hub_interval = tokio::time::interval(Duration::from_secs(120));
+    let mut hub_interval = tokio::time::interval(HUB_REFRESH);
     hub_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut hub_registered = false;
-    // Mailbox drain rides its own, faster cadence: a mailbox-only peer
-    // (the web portal) can only answer through the site, so app↔web
-    // visibility is bounded by how often we drain — 60 s, independent of
-    // the 120 s registration cycle. Drains are signed GETs of an usually
-    // empty inbox; the hub rate-limits pushes, not drains, and the store
-    // behind the hub bills per command — at 30 s an always-on app burned
-    // half the hub's free monthly quota on empty drains alone, so the
-    // visibility trade stays at a full minute.
-    let mut mail_interval = tokio::time::interval(Duration::from_secs(60));
-    mail_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Pin deviation #12 (D13): a registration that keeps failing asks at
+    // every second tick only REGISTER_FAST_TRIES times, then at most every
+    // REGISTER_RETRY. While the hub is down a starting computer would
+    // otherwise be a server invocation every two seconds, for as long as
+    // the outage lasts — and every one of those is on the hub's bill.
+    let mut hub_failures: u32 = 0;
+    let mut hub_tried: Option<Instant> = None;
     let mut room_tick = tokio::time::interval(Duration::from_secs(5));
+    // Pin deviation #12 (D1): the mailbox drain rides the room tick, first
+    // in it (see that arm). The last drain is remembered by the tick it ran
+    // in — `drain_due` says when the next is due — and a drain that FAILED
+    // holds the slow cadence until one succeeds, so a hub that is down is
+    // asked once a minute, not twelve times.
+    let mut last_drain: Option<Instant> = None;
+    let mut drain_failed = false;
     // Presence beacon token from the config (shell-owned so exit cleanup
     // can't race this task): random per app start, never derived from the
     // identity — the site's counter learns "an app", nothing more.
@@ -539,75 +601,130 @@ pub async fn spawn(
                         &hub,
                         &mut outbox,
                         &mut inflight,
+                        &mut mail_wait,
+                        &mut traffic,
                         &cfg,
                         &event_tx,
                     ).await;
                 }
                 _ = hub_fast.tick(), if !cfg.offline && !hub_registered => {
+                    // Pin deviation #12 (D13): the tick still comes every two
+                    // seconds; only the asking waits (see hub_failures).
+                    if !register_due(hub_failures, hub_tried) {
+                        continue;
+                    }
+                    hub_tried = Some(Instant::now());
                     match register_with_hub(&mut swarm, &identity, &hub, &circuit_addrs, cfg.public_addr.as_deref(), cfg.mailbox_only, &mut observed_ip).await {
                         Ok(()) => {
                             hub_registered = true;
+                            hub_failures = 0;
                             // The slow interval's immediate first tick would
                             // re-register within the hub's 30s per-peer
                             // rate limit; reset pushes the next refresh a
-                            // full period out. The mail interval resets
-                            // alongside so its own immediate first tick
-                            // doesn't fire a redundant drain.
+                            // full period out.
                             hub_interval.reset();
-                            mail_interval.reset();
                             beat_presence(&hub, &presence_token, &event_tx).await;
                             // Fresh start: pick up anything that queued
                             // for us while we were away.
-                            drain_mailbox(&mut swarm, &mut rooms, &store, &mut outbox, &mut inflight, &identity, &hub, &event_tx).await;
+                            drain_failed = !drain_mailbox(&mut swarm, &mut rooms, &store, &mut outbox, &mut inflight, &identity, &hub, &event_tx).await;
+                            last_drain = Some(Instant::now());
                         }
                         Err(e) => {
+                            hub_failures = hub_failures.saturating_add(1);
                             let _ = event_tx.send(NodeEvent::Log { message: format!("hub register: {e}") });
                         }
                     }
                 }
                 _ = hub_interval.tick(), if !cfg.offline && hub_registered => {
                     tracing::debug!("tick: hub interval (register + presence + record refresh)");
-                    if let Err(e) = register_with_hub(&mut swarm, &identity, &hub, &circuit_addrs, cfg.public_addr.as_deref(), cfg.mailbox_only, &mut observed_ip).await {
+                    let registered = register_with_hub(&mut swarm, &identity, &hub, &circuit_addrs, cfg.public_addr.as_deref(), cfg.mailbox_only, &mut observed_ip).await;
+                    let mut record_failed = false;
+                    if let Err(e) = &registered {
                         let _ = event_tx.send(NodeEvent::Log { message: format!("hub register: {e}") });
-                    }
-                    beat_presence(&hub, &presence_token, &event_tx).await;
-                    // Hosts refresh their room record alongside addresses
-                    // so the election pointer never silently expires while
-                    // they are alive.
-                    if rooms.is_host() {
-                        // The record is NX-owned: a restored host cannot
-                        // steal a LIVE record from its current holder. If
-                        // one is held by someone else, yield our (stale)
-                        // room state and rejoin through normal discovery —
-                        // otherwise two computers each host their own copy
-                        // of the room forever.
-                        let foreign_live = match hub.lookup_room(&room_hex).await {
-                            Ok(Some(rec)) => rec.host_peer_id != identity.peer_id().to_string(),
-                            _ => false,
-                        };
-                        if foreign_live {
-                            rooms.reset();
-                            let _ = store.lock().unwrap().clear_conversation(&room_hex);
-                            announced = false;
-                            host_record_ok = false;
-                            grace_left = None;
-                            join_target = None;
-                            join_mail = None;
-                            let _ = event_tx.send(NodeEvent::Log {
-                                message: "another live host holds the room record — yielding, rejoining".into(),
-                            });
-                        } else if let Err(e) = hub.register_room(&identity, &room_hex).await {
-                            let _ = event_tx.send(NodeEvent::Log { message: format!("room record: {e}") });
+                    } else {
+                        beat_presence(&hub, &presence_token, &event_tx).await;
+                        // Hosts refresh their room record alongside addresses
+                        // so the election pointer never silently expires while
+                        // they are alive.
+                        if rooms.is_host() {
+                            // The record is NX-owned: a restored host cannot
+                            // steal a LIVE record from its current holder. If
+                            // one is held by someone else, yield our (stale)
+                            // room state and rejoin through normal discovery —
+                            // otherwise two computers each host their own copy
+                            // of the room forever.
+                            let foreign_live = match hub.lookup_room(&room_hex).await {
+                                Ok(Some(rec)) => rec.host_peer_id != identity.peer_id().to_string(),
+                                _ => false,
+                            };
+                            if foreign_live {
+                                rooms.reset();
+                                let _ = store.lock().unwrap().clear_conversation(&room_hex);
+                                announced = false;
+                                host_record_ok = false;
+                                grace_left = None;
+                                join_target = None;
+                                join_mail = None;
+                                let _ = event_tx.send(NodeEvent::Log {
+                                    message: "another live host holds the room record — yielding, rejoining".into(),
+                                });
+                            } else if may_retry(traffic.room_write_failed, ROOM_WRITE_RETRY) {
+                                // Pin deviation #12 (D13): a write that failed
+                                // is not tried again for a minute.
+                                match hub.register_room(&identity, &room_hex).await {
+                                    Ok(_) => traffic.room_write_failed = None,
+                                    Err(e) => {
+                                        traffic.room_write_failed = Some(Instant::now());
+                                        record_failed = true;
+                                        let _ = event_tx.send(NodeEvent::Log { message: format!("room record: {e}") });
+                                    }
+                                }
+                            }
                         }
                     }
+                    // Pin deviation #12 (D13, D15): when the next cycle
+                    // comes. One that failed comes back after the failed
+                    // call's own wait, and is then the registration alone —
+                    // presence and the record follow a registration that
+                    // succeeds — so a hub that is down is asked as rarely
+                    // as by the starting path (hub_fast).
+                    let period = next_cycle_period(registered.is_err(), record_failed);
+                    if hub_interval.period() != period {
+                        hub_interval = tokio::time::interval(period);
+                        hub_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        // A new interval's first tick is at once: it stands
+                        // for the one this cycle was.
+                        hub_interval.tick().await;
+                    }
                 }
-                _ = mail_interval.tick(), if !cfg.offline && hub_registered => {
-                    // The dedicated drain cadence (see mail_interval above):
-                    // mailbox-only peers answer only through the site.
-                    drain_mailbox(&mut swarm, &mut rooms, &store, &mut outbox, &mut inflight, &identity, &hub, &event_tx).await;
-                }
-                _ = room_tick.tick() => {
+                tick_at = room_tick.tick() => {
                     tracing::debug!("tick: room orchestration");
+                    traffic.dialed.clear();
+                    // Pin deviation #12 (D1): the mailbox drain rides this
+                    // tick and goes FIRST in it — a mailbox-only peer (the
+                    // web portal, a browser) answers only through the site,
+                    // and what a drained envelope makes is handed to the
+                    // site below in this same tick. While a listed browser
+                    // is AROUND the drain is due every MAIL_FAST, otherwise
+                    // every MAIL_SLOW — the source's cadence, which is
+                    // also what keeps the hub's bill down: a drain is a
+                    // signed GET of an usually empty inbox, and the store
+                    // behind the hub bills per command (at 30 s an
+                    // always-on app burned half the hub's free monthly
+                    // quota on empty drains alone). A drain that FAILED
+                    // holds that slow cadence until one succeeds. The last
+                    // drain is remembered by the tick it ran in (`tick_at`),
+                    // not by the moment it finished: spaced from its finish,
+                    // the next tick — one MAIL_FAST after the last — would
+                    // always fall a few milliseconds short, and every other
+                    // tick would be skipped.
+                    if !cfg.offline && hub_registered {
+                        let around = cfg.browser_around.as_ref().is_some_and(|is| is());
+                        if drain_due(around && !drain_failed, last_drain) {
+                            drain_failed = !drain_mailbox(&mut swarm, &mut rooms, &store, &mut outbox, &mut inflight, &identity, &hub, &event_tx).await;
+                            last_drain = Some(tick_at.into());
+                        }
+                    }
                     room_orchestration(
                         &mut swarm,
                         &mut rooms,
@@ -625,88 +742,22 @@ pub async fn spawn(
                         &mut outbox,
                         &mut inflight,
                         &store,
+                        &mut traffic,
                         &event_tx,
                     ).await;
-                    // Retry hub-based dials for peers with undelivered
-                    // envelopes (messages queue up while a member is
-                    // offline). A peer still unreachable after a couple
-                    // of ticks gets its queue handed to the site mailbox
-                    // instead — sealed envelopes wait there until its
-                    // next drain, so delivery no longer depends on both
-                    // sides being simultaneously reachable.
-                    //
-                    // All due peers ship as ONE batched push per tick
-                    // (mixed recipients, capped at the hub's 16-item
-                    // limit): the hub throttles per SENDER to one push
-                    // every 4 s, so per-peer requests would 429 each
-                    // other, and a >16-item queue could never drain.
-                    // Leftovers stay queued for the next tick.
+                    // Hand what is still queued for unreachable peers to the
+                    // site mailbox (hand_off_mail).
                     if !cfg.offline {
-                        let mut batch: Vec<(PeerId, Envelope)> = Vec::new();
-                        for peer in outbox.keys().copied().collect::<Vec<_>>() {
-                            if batch.len() >= 16 {
-                                break;
-                            }
-                            if !swarm.is_connected(&peer) {
-                                dial_peer(&mut swarm, &hub, &identity, peer, &cfg, &event_tx).await;
-                                if !swarm.is_connected(&peer) {
-                                    let waited = mail_wait.entry(peer).or_insert(0);
-                                    *waited += 1;
-                                    if *waited >= 2 {
-                                        while batch.len() < 16 {
-                                            match outbox.get_mut(&peer) {
-                                                Some(q) => match q.pop_front() {
-                                                    Some(env) => batch.push((peer, env)),
-                                                    None => break,
-                                                },
-                                                None => break,
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    mail_wait.remove(&peer);
-                                }
-                            } else {
-                                mail_wait.remove(&peer);
-                            }
-                        }
-                        if !batch.is_empty() {
-                            let n = batch.len();
-                            let peers_n = batch
-                                .iter()
-                                .map(|(p, _)| *p)
-                                .collect::<std::collections::HashSet<_>>()
-                                .len();
-                            let items: Vec<(String, Envelope)> =
-                                batch.iter().map(|(p, e)| (p.to_string(), e.clone())).collect();
-                            match hub.mail_push_many(&identity, &items).await {
-                                Ok(()) => {
-                                    let pushed: std::collections::HashSet<PeerId> =
-                                        batch.iter().map(|(p, _)| *p).collect();
-                                    for peer in pushed {
-                                        let empty =
-                                            outbox.get(&peer).is_none_or(|q| q.is_empty());
-                                        if empty {
-                                            mail_wait.remove(&peer);
-                                        }
-                                    }
-                                    let _ = event_tx.send(NodeEvent::Log {
-                                        message: format!(
-                                            "mailbox: {n} sealed envelope(s) queued via site for {peers_n} peer(s)"
-                                        ),
-                                    });
-                                }
-                                Err(e) => {
-                                    // Keep the envelopes queued; retry next tick.
-                                    for (peer, env) in batch {
-                                        enqueue(&mut outbox, peer, env);
-                                    }
-                                    let _ = event_tx.send(NodeEvent::Log {
-                                        message: format!("mailbox push: {e}"),
-                                    });
-                                }
-                            }
-                        }
+                        hand_off_mail(
+                            &mut swarm,
+                            &hub,
+                            &identity,
+                            &cfg,
+                            &event_tx,
+                            &mut outbox,
+                            &mut mail_wait,
+                            &mut traffic,
+                        ).await;
                     }
                 }
                 ev = swarm.select_next_some() => {
@@ -720,6 +771,7 @@ pub async fn spawn(
                         &mut connected,
                         &mut relay_candidates,
                         &mut circuit_addrs,
+                        &mut traffic.dials,
                         cfg.relay_enabled,
                         &event_tx,
                     );
@@ -784,13 +836,261 @@ async fn flush_or_redial(
     event_tx: &mpsc::UnboundedSender<NodeEvent>,
     outbox: &mut HashMap<PeerId, VecDeque<Envelope>>,
     inflight: &mut HashMap<PeerId, VecDeque<Envelope>>,
+    traffic: &mut HubTraffic,
     peer: PeerId,
 ) {
     if swarm.is_connected(&peer) {
         flush_outbox(swarm, outbox, inflight, peer);
     } else {
-        dial_peer(swarm, hub, identity, peer, cfg, event_tx).await;
+        dial_peer(swarm, hub, identity, peer, cfg, event_tx, traffic).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Hub traffic
+// ---------------------------------------------------------------------------
+//
+// Pin deviation #12 (DeepMulti, the browser client). The hub bills per
+// request, and its store answers with an error once the month's allowance
+// is used — for every client at once. So the node asks less: rarely for
+// what is idle, and never again soon for what just failed. Each rule is a
+// decision over a remembered instant, so it can be read and tested on its
+// own.
+
+/// Pin deviation #12 (D1): how often the site mailbox is drained while a
+/// listed browser is AROUND ([`NodeConfig::browser_around`]) — a browser
+/// answers only through the site, so how fast a computer sees it is how
+/// often it drains.
+pub const MAIL_FAST: Duration = Duration::from_secs(5);
+/// Pin deviation #12 (D1): … and otherwise: the source's cadence. Also
+/// what a drain that FAILED gets until one succeeds.
+pub const MAIL_SLOW: Duration = Duration::from_secs(60);
+
+/// Pin deviation #12 (D5): how often a member that is not connected — and
+/// has NOTHING queued for it — is looked up on the hub, to warm the mesh.
+/// A browser is never connected, so at the source's pace (every tick) it
+/// cost 720 lookups an hour per computer; this is one a minute.
+pub const DIAL_IDLE: Duration = Duration::from_secs(60);
+
+/// Pin deviation #12 (D15): the registration cycle — registration, the
+/// presence beat, and the host's room-record refresh. The hub keeps a
+/// peer's record and a room's for five minutes, so four keeps them live
+/// with a minute to spare; a cycle that fails comes back long before that
+/// minute is up ([`next_cycle_period`]). (The source's was half of this;
+/// every request to the hub is counted now.)
+pub const HUB_REFRESH: Duration = Duration::from_secs(240);
+
+/// Pin deviation #12 (D15b): how often a seated guest reads the room
+/// record to see that it still names its host. (Doubled with D15: it was
+/// the source's minute.)
+pub const GUEST_CHECK: Duration = Duration::from_secs(120);
+
+/// Pin deviation #12 (D13, D15): when the next registration cycle comes.
+/// Four minutes after one that went well. After one that did not, no
+/// sooner than the failed call's own wait (D13) — which is also what keeps
+/// D15 safe: the hub holds a registration, and a room's record, for five
+/// minutes, and a cycle that failed and then waited a whole HUB_REFRESH
+/// would let both lapse under a running computer.
+fn next_cycle_period(registration_failed: bool, record_failed: bool) -> Duration {
+    if registration_failed {
+        REGISTER_RETRY
+    } else if record_failed {
+        ROOM_WRITE_RETRY
+    } else {
+        HUB_REFRESH
+    }
+}
+
+/// Pin deviation #12 (D13): how long a lookup of a peer's registration
+/// that FAILED is left alone, by every caller alike.
+pub const LOOKUP_RETRY: Duration = Duration::from_secs(30);
+/// Pin deviation #12 (D13): … a read of the room record that failed.
+pub const ROOM_READ_RETRY: Duration = Duration::from_secs(30);
+/// Pin deviation #12 (D13): … and a write of it that failed (the host's
+/// founding write is otherwise retried by the very next tick).
+pub const ROOM_WRITE_RETRY: Duration = Duration::from_secs(60);
+
+/// Pin deviation #12 (D13): the attempts a registration may make two
+/// seconds apart before it has to wait.
+pub const REGISTER_FAST_TRIES: u32 = 5;
+/// Pin deviation #12 (D13): how long a registration that keeps failing
+/// waits before it asks again. A starting computer behind a dead hub would
+/// otherwise be a request every two seconds for the whole outage.
+pub const REGISTER_RETRY: Duration = Duration::from_secs(30);
+
+/// Pin deviation #12 (D13c): how long a mailbox push that FAILED — the
+/// hub's own error, or no answer — is left alone.
+pub const PUSH_RETRY: Duration = Duration::from_secs(30);
+/// Pin deviation #12 (D13c): … and from this many failures in a row on.
+pub const PUSH_RETRY_SLOW_AFTER: u32 = 3;
+pub const PUSH_RETRY_SLOW: Duration = Duration::from_secs(60);
+
+/// Is `wait` over since `since` — or was there never one?
+fn waited_long_enough(since: Option<Instant>, wait: Duration) -> bool {
+    since.is_none_or(|at| at.elapsed() >= wait)
+}
+
+/// Pin deviation #12 (D1): is a drain due, the last one having run in the
+/// tick at `since` (never: due now)? Every [`MAIL_FAST`] while a listed
+/// browser is around (`fast`), else every [`MAIL_SLOW`]. A drain that
+/// failed holds `fast` back, which is the slow cadence.
+pub fn drain_due(fast: bool, since: Option<Instant>) -> bool {
+    waited_long_enough(since, if fast { MAIL_FAST } else { MAIL_SLOW })
+}
+
+/// Pin deviation #12 (D5): may a member with nothing queued for it be
+/// looked up on the hub, the last lookup of it being `since_last_attempt`
+/// (never: at once — the moment it becomes a member, or loses its
+/// connection)?
+pub fn dial_due(since_last_attempt: Option<Instant>) -> bool {
+    waited_long_enough(since_last_attempt, DIAL_IDLE)
+}
+
+/// Pin deviation #12 (D5, D5b, D6): may a dial of a peer be ATTEMPTED at
+/// all? In one line: nothing queued for it — never a mail-only peer, never
+/// one the shell knows is off, otherwise once a minute ([`dial_due`]);
+/// envelopes queued — every tick, whoever it is, but never a mail-only
+/// peer, which cannot be dialled at all. `online` is what the shell said
+/// (`None`: it does not know).
+fn dial_wanted(
+    mail_only: bool,
+    online: Option<bool>,
+    queued: bool,
+    since_last_attempt: Option<Instant>,
+) -> bool {
+    if mail_only {
+        return false;
+    }
+    if queued {
+        return true;
+    }
+    online != Some(false) && dial_due(since_last_attempt)
+}
+
+/// The same, for `peer` as this node knows it.
+fn wants_dial(cfg: &NodeConfig, traffic: &HubTraffic, peer: &PeerId, queued: bool) -> bool {
+    dial_wanted(
+        is_mail_only(cfg, peer),
+        cfg.peer_online
+            .as_ref()
+            .map(|online| online(&peer.to_string())),
+        queued,
+        traffic.last_dial(peer),
+    )
+}
+
+/// Pin deviation #12 (D13): may a hub call that FAILED at `since_failed`
+/// be made again — it never failed, or `wait` is over? (Never: yes.)
+pub fn may_retry(since_failed: Option<Instant>, wait: Duration) -> bool {
+    waited_long_enough(since_failed, wait)
+}
+
+/// Pin deviation #12 (D13): may the registration be attempted again? Its
+/// first [`REGISTER_FAST_TRIES`] attempts come two seconds apart (the
+/// tick's own pace, as the source's did for all of them); once that many
+/// have failed in a row, not before [`REGISTER_RETRY`] has passed since
+/// the last one.
+pub fn register_due(failures_in_a_row: u32, since_last_attempt: Option<Instant>) -> bool {
+    failures_in_a_row < REGISTER_FAST_TRIES
+        || waited_long_enough(since_last_attempt, REGISTER_RETRY)
+}
+
+/// Pin deviation #12 (D13c): why the last mailbox push did not go
+/// through, and when.
+#[derive(Debug, Clone, Copy)]
+enum PushWait {
+    /// The hub refused it for asking too often (429) — not a failure. Ask
+    /// again no sooner than it said (`not_before`), and never sooner than
+    /// the next tick anyway.
+    Throttled { not_before: Option<Instant> },
+    /// It failed: `failures` in a row so far, the last of them at `at`.
+    Failed { failures: u32, at: Instant },
+}
+
+impl PushWait {
+    /// What to remember of a push the hub refused with `retry_after_ms` of
+    /// Retry-After (`None`: it said nothing).
+    fn throttled(retry_after_ms: Option<u64>, now: Instant) -> Self {
+        Self::Throttled {
+            not_before: retry_after_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms))),
+        }
+    }
+
+    /// … and of one that failed after `previous`.
+    fn failed(previous: Option<&Self>, now: Instant) -> Self {
+        let failures = match previous {
+            Some(Self::Failed { failures, .. }) => failures.saturating_add(1),
+            _ => 1,
+        };
+        Self::Failed { failures, at: now }
+    }
+
+    /// Pin deviation #12 (D13c): may a push be attempted at `now`? A
+    /// refusal for asking too often waits only for what the hub asked (the
+    /// next tick at the least); a failure waits [`PUSH_RETRY`], and
+    /// [`PUSH_RETRY_SLOW`] from the third in a row; a push that went
+    /// through is remembered as nothing.
+    fn due(&self, now: Instant) -> bool {
+        match *self {
+            Self::Throttled { not_before } => not_before.is_none_or(|t| now >= t),
+            Self::Failed { failures, at } => {
+                now.saturating_duration_since(at)
+                    >= if failures >= PUSH_RETRY_SLOW_AFTER {
+                        PUSH_RETRY_SLOW
+                    } else {
+                        PUSH_RETRY
+                    }
+            }
+        }
+    }
+}
+
+/// Pin deviation #12 (D13): is a mailbox push due at `now`, nothing
+/// standing in the way (`None`: none failed or was refused)?
+fn push_due(wait: Option<&PushWait>, now: Instant) -> bool {
+    wait.is_none_or(|wait| wait.due(now))
+}
+
+/// One peer's dial clock: when it was last looked up to be dialled, and
+/// when such a lookup last failed.
+#[derive(Debug, Default, Clone, Copy)]
+struct DialTry {
+    at: Option<Instant>,
+    failed: Option<Instant>,
+}
+
+/// Pin deviation #12: what the node remembers of its hub traffic (the
+/// section's head).
+#[derive(Default)]
+struct HubTraffic {
+    /// Per peer looked up for a dial.
+    dials: HashMap<PeerId, DialTry>,
+    /// The peers an attempt was made for earlier in the room tick being
+    /// run — one attempt per tick per peer is enough for every caller.
+    dialed: Vec<PeerId>,
+    /// When the join flow's read of the room record last failed.
+    room_read_failed: Option<Instant>,
+    /// When the founding write of the room record last failed.
+    room_write_failed: Option<Instant>,
+    /// What stands in the way of the next mailbox push.
+    push_wait: Option<PushWait>,
+}
+
+impl HubTraffic {
+    /// When `peer` was last looked up for a dial, if ever.
+    fn last_dial(&self, peer: &PeerId) -> Option<Instant> {
+        self.dials.get(peer).and_then(|tried| tried.at)
+    }
+}
+
+/// Pin deviation #12 (D6): does `peer` answer only through the site
+/// mailbox ([`NodeConfig::mail_only_peer`])? Such a peer is never dialed
+/// and never looked up: it publishes no address, so both would be a hub
+/// request for nothing.
+fn is_mail_only(cfg: &NodeConfig, peer: &PeerId) -> bool {
+    cfg.mail_only_peer
+        .as_ref()
+        .is_some_and(|is| is(&peer.to_string()))
 }
 
 /// One presence beat: tell the site "a running app exists" and surface the
@@ -818,9 +1118,10 @@ async fn beat_presence(hub: &HubClient, token: &str, event_tx: &mpsc::UnboundedS
 }
 
 /// Drain our site mailbox and process every verified item exactly like a
-/// direct request. Outgoing replies land in the outbox; if the peer is
-/// still unreachable the tick's mailbox handoff delivers them the same
-/// way (join-over-mailbox completes end to end).
+/// direct request. Outgoing replies land in the outbox; the tick's mailbox
+/// handoff delivers them the same way (join-over-mailbox completes end to
+/// end). Pin deviation #12 (D1): says whether the HUB ANSWERED — a drain
+/// that did not is what holds the slow cadence until one does.
 /// Pin deviation #11: how much of its mailbox one drain takes in.
 const MAIL_ITEMS_MAX: usize = 64;
 /// The hub's own bound on one envelope, with room to spare.
@@ -836,14 +1137,14 @@ async fn drain_mailbox(
     identity: &Identity,
     hub: &HubClient,
     event_tx: &mpsc::UnboundedSender<NodeEvent>,
-) {
+) -> bool {
     let items = match hub.mail_drain(identity).await {
         Ok(items) => items,
         Err(e) => {
             let _ = event_tx.send(NodeEvent::Log {
                 message: format!("mailbox drain: {e}"),
             });
-            return;
+            return false;
         }
     };
     // Pin deviation #11: only what is addressed to this node, a bounded
@@ -855,7 +1156,7 @@ async fn drain_mailbox(
         .take(MAIL_ITEMS_MAX)
         .collect();
     if items.is_empty() {
-        return;
+        return true;
     }
     let _ = event_tx.send(NodeEvent::Log {
         message: format!("mailbox: drained {} item(s) from the site", items.len()),
@@ -888,6 +1189,193 @@ async fn drain_mailbox(
         process_room_events(rooms, store, &from, &events, event_tx);
         for ev in events {
             dispatch_room_event(swarm, outbox, inflight, &from, ev, true, event_tx);
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// The room tick's mailbox handoff
+// ---------------------------------------------------------------------------
+
+/// The hub caps one mailbox push at this many items.
+const MAIL_BATCH_MAX: usize = 16;
+/// A peer that is still not connected gets its queue handed to the site
+/// mailbox after this many ticks in a row.
+const MAIL_HANDOFF_TICKS: u32 = 2;
+
+/// Pin deviation #12: how a peer with queued envelopes stands in this
+/// tick, after the one attempt made to reach it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Connected: its queue goes down the wire, never by mail.
+    Connected,
+    /// Not connected, though an attempt was made this tick.
+    Unreached,
+    /// Answers only through the site (D6): never dialed — its mail goes now.
+    MailOnly,
+}
+
+/// The one attempt of this tick to reach `peer`: none when it is already
+/// connected, and none when an attempt was made for it earlier in this
+/// very tick (the join flow, the member loop) — a second one a moment
+/// later cannot learn what the first did not.
+#[allow(clippy::too_many_arguments)]
+async fn reach_of(
+    swarm: &mut Swarm<Behaviour>,
+    hub: &HubClient,
+    identity: &Identity,
+    cfg: &NodeConfig,
+    event_tx: &mpsc::UnboundedSender<NodeEvent>,
+    traffic: &mut HubTraffic,
+    peer: PeerId,
+) -> Reach {
+    if is_mail_only(cfg, &peer) {
+        return Reach::MailOnly;
+    }
+    if swarm.is_connected(&peer) {
+        return Reach::Connected;
+    }
+    if !traffic.dialed.contains(&peer) {
+        dial_peer(swarm, hub, identity, peer, cfg, event_tx, traffic).await;
+    }
+    if swarm.is_connected(&peer) {
+        Reach::Connected
+    } else {
+        Reach::Unreached
+    }
+}
+
+/// Pin deviation #12: what this tick does with `peer`'s queue, given how
+/// the peer stands. A mail-only peer's mail goes NOW — the tick it was
+/// queued in: the peer is never dialed, so there is nothing to wait for
+/// (the source's two ticks stood for two failed dials). Anyone else keeps
+/// the source's rule.
+fn hand_off(
+    peer: PeerId,
+    reach: Reach,
+    outbox: &mut HashMap<PeerId, VecDeque<Envelope>>,
+    mail_wait: &mut HashMap<PeerId, u32>,
+    batch: &mut Vec<(PeerId, Envelope)>,
+) {
+    let mail = match reach {
+        Reach::Connected => {
+            mail_wait.remove(&peer);
+            false
+        }
+        Reach::MailOnly => true,
+        Reach::Unreached => {
+            let waited = mail_wait.entry(peer).or_insert(0);
+            *waited += 1;
+            *waited >= MAIL_HANDOFF_TICKS
+        }
+    };
+    if !mail {
+        return;
+    }
+    if let Some(q) = outbox.get_mut(&peer) {
+        while batch.len() < MAIL_BATCH_MAX {
+            match q.pop_front() {
+                Some(env) => batch.push((peer, env)),
+                None => break,
+            }
+        }
+    }
+}
+
+/// Retry hub-based dials for peers with undelivered envelopes (messages
+/// queue up while a member is offline). A peer still unreachable after a
+/// couple of ticks gets its queue handed to the site mailbox instead —
+/// sealed envelopes wait there until its next drain, so delivery no longer
+/// depends on both sides being simultaneously reachable.
+///
+/// All due peers ship as ONE batched push per tick (mixed recipients,
+/// capped at the hub's 16-item limit): the hub throttles per SENDER to one
+/// push every 4 s, so per-peer requests would 429 each other, and a queue
+/// over 16 items could never drain. Leftovers stay queued for the next
+/// tick.
+///
+/// Pin deviation #12 (D13c): a push that FAILED is not retried soon
+/// (`push_wait`) — while the hub is down this is the one call that would
+/// otherwise run on every tick.
+#[allow(clippy::too_many_arguments)]
+async fn hand_off_mail(
+    swarm: &mut Swarm<Behaviour>,
+    hub: &HubClient,
+    identity: &Identity,
+    cfg: &NodeConfig,
+    event_tx: &mpsc::UnboundedSender<NodeEvent>,
+    outbox: &mut HashMap<PeerId, VecDeque<Envelope>>,
+    mail_wait: &mut HashMap<PeerId, u32>,
+    traffic: &mut HubTraffic,
+) {
+    // Nothing leaves the queues while a push must wait.
+    if !push_due(traffic.push_wait.as_ref(), Instant::now()) {
+        return;
+    }
+    let mut batch: Vec<(PeerId, Envelope)> = Vec::new();
+    for peer in outbox.keys().copied().collect::<Vec<_>>() {
+        if batch.len() >= MAIL_BATCH_MAX {
+            break;
+        }
+        // Nothing queued: nothing to hand off — and nothing to dial for. (A
+        // peer's entry outlives its queue; walked regardless, it was looked
+        // up on every tick whatever `dial_wanted` said of it.)
+        if outbox.get(&peer).is_none_or(|q| q.is_empty()) {
+            continue;
+        }
+        let reach = reach_of(swarm, hub, identity, cfg, event_tx, traffic, peer).await;
+        hand_off(peer, reach, outbox, mail_wait, &mut batch);
+    }
+    if batch.is_empty() {
+        return;
+    }
+    let n = batch.len();
+    let peers_n = batch.iter().map(|(p, _)| *p).collect::<HashSet<_>>().len();
+    let items: Vec<(String, Envelope)> = batch
+        .iter()
+        .map(|(p, e)| (p.to_string(), e.clone()))
+        .collect();
+    // What did not go through waits where it was.
+    let keep = |outbox: &mut HashMap<PeerId, VecDeque<Envelope>>,
+                batch: Vec<(PeerId, Envelope)>| {
+        for (peer, env) in batch {
+            enqueue(outbox, peer, env);
+        }
+    };
+    match hub.mail_push_many(identity, &items).await {
+        PushOutcome::Pushed => {
+            traffic.push_wait = None;
+            let pushed: HashSet<PeerId> = batch.iter().map(|(p, _)| *p).collect();
+            for peer in pushed {
+                let empty = outbox.get(&peer).is_none_or(|q| q.is_empty());
+                if empty {
+                    mail_wait.remove(&peer);
+                }
+            }
+            let _ = event_tx.send(NodeEvent::Log {
+                message: format!(
+                    "mailbox: {n} sealed envelope(s) queued via site for {peers_n} peer(s)"
+                ),
+            });
+        }
+        PushOutcome::Throttled { retry_after_ms } => {
+            keep(outbox, batch);
+            // Not a failure: the hub limits how often it is pushed, and
+            // said when to come back (the next tick at the earliest).
+            traffic.push_wait = Some(PushWait::throttled(retry_after_ms, Instant::now()));
+            let _ = event_tx.send(NodeEvent::Log {
+                message: format!(
+                    "mailbox push: the hub asked to wait ({n} envelope(s) stay queued)"
+                ),
+            });
+        }
+        PushOutcome::Failed { error } => {
+            keep(outbox, batch);
+            traffic.push_wait = Some(PushWait::failed(traffic.push_wait.as_ref(), Instant::now()));
+            let _ = event_tx.send(NodeEvent::Log {
+                message: format!("mailbox push: {error}"),
+            });
         }
     }
 }
@@ -989,7 +1477,7 @@ async fn register_with_hub(
     // peers re-dial every few seconds, so it is worth publishing and
     // costs nothing when wrong. The reg endpoint rate-limits to one
     // write per 30s, so the guess rides the NEXT registration cycle
-    // (120s) rather than an immediate second PUT.
+    // (HUB_REFRESH) rather than an immediate second PUT.
     if let Some(ip) = *observed_ip {
         if let Some(p) = quic_port {
             push(
@@ -1057,6 +1545,8 @@ async fn handle_command(
     hub: &HubClient,
     outbox: &mut HashMap<PeerId, VecDeque<Envelope>>,
     inflight: &mut HashMap<PeerId, VecDeque<Envelope>>,
+    mail_wait: &mut HashMap<PeerId, u32>,
+    traffic: &mut HubTraffic,
     cfg: &NodeConfig,
     event_tx: &mpsc::UnboundedSender<NodeEvent>,
 ) {
@@ -1065,6 +1555,38 @@ async fn handle_command(
         Command::Shutdown => {}
         // Intercepted in the run loop (needs the discovery latches).
         Command::ResetRoom => {}
+        Command::Evict { peer } => {
+            let Ok(evicted) = PeerId::from_str(peer) else {
+                let _ = event_tx.send(NodeEvent::Log {
+                    message: format!("invalid peer id: {peer}"),
+                });
+                return;
+            };
+            // The seat ([`Rooms::evict`]) — the others are told by what
+            // comes back — and then everything still on its way to the
+            // peer: nothing more is sent to it, by wire or by mail.
+            let events = rooms.evict(evicted);
+            process_room_events(rooms, store, &evicted, &events, event_tx);
+            for ev in events {
+                dispatch_room_event(swarm, outbox, inflight, &evicted, ev, false, event_tx);
+            }
+            outbox.remove(&evicted);
+            inflight.remove(&evicted);
+            mail_wait.remove(&evicted);
+        }
+        Command::Recheck => {
+            // Pin deviation #12 (D4): held envelopes, through the gate
+            // again. Each is its sender's: the events are handled exactly
+            // where the envelope's own handling would have made them. (A
+            // held envelope is a direct conversation's, where the flag
+            // `via_site` is not read.)
+            for (from, events) in rooms.replay_held(Instant::now()) {
+                process_room_events(rooms, store, &from, &events, event_tx);
+                for ev in events {
+                    dispatch_room_event(swarm, outbox, inflight, &from, ev, true, event_tx);
+                }
+            }
+        }
         Command::Dial { addr } => {
             if let Err(e) = swarm.dial(addr.clone()) {
                 let _ = event_tx.send(NodeEvent::Log {
@@ -1089,8 +1611,10 @@ async fn handle_command(
                 if let Some(dm) = rooms.dm(room) {
                     let peer = dm.peer;
                     enqueue(outbox, peer, Envelope::Chat { frame });
-                    flush_or_redial(swarm, hub, identity, cfg, event_tx, outbox, inflight, peer)
-                        .await;
+                    flush_or_redial(
+                        swarm, hub, identity, cfg, event_tx, outbox, inflight, traffic, peer,
+                    )
+                    .await;
                     return;
                 }
                 for peer in rooms.member_peers() {
@@ -1104,8 +1628,10 @@ async fn handle_command(
                             frame: frame.clone(),
                         },
                     );
-                    flush_or_redial(swarm, hub, identity, cfg, event_tx, outbox, inflight, peer)
-                        .await;
+                    flush_or_redial(
+                        swarm, hub, identity, cfg, event_tx, outbox, inflight, traffic, peer,
+                    )
+                    .await;
                 }
             } else {
                 let _ = event_tx.send(NodeEvent::Log {
@@ -1135,8 +1661,10 @@ async fn handle_command(
                             frame: frame.clone(),
                         },
                     );
-                    flush_or_redial(swarm, hub, identity, cfg, event_tx, outbox, inflight, peer)
-                        .await;
+                    flush_or_redial(
+                        swarm, hub, identity, cfg, event_tx, outbox, inflight, traffic, peer,
+                    )
+                    .await;
                 }
             } else {
                 let _ = event_tx.send(NodeEvent::Log {
@@ -1170,7 +1698,10 @@ async fn handle_command(
                 });
             }
             enqueue(outbox, pid, envelope);
-            flush_or_redial(swarm, hub, identity, cfg, event_tx, outbox, inflight, pid).await;
+            flush_or_redial(
+                swarm, hub, identity, cfg, event_tx, outbox, inflight, traffic, pid,
+            )
+            .await;
         }
         Command::ClearHistory => {
             if let Some(frame) = rooms.clear_envelope() {
@@ -1189,8 +1720,10 @@ async fn handle_command(
                             frame: frame.clone(),
                         },
                     );
-                    flush_or_redial(swarm, hub, identity, cfg, event_tx, outbox, inflight, peer)
-                        .await;
+                    flush_or_redial(
+                        swarm, hub, identity, cfg, event_tx, outbox, inflight, traffic, peer,
+                    )
+                    .await;
                 }
             } else {
                 let _ = event_tx.send(NodeEvent::Log {
@@ -1248,13 +1781,14 @@ fn join_status_hint(cfg: &NodeConfig) -> bool {
 /// is ~80 s).
 const JOIN_RESEND: Duration = Duration::from_secs(120);
 /// Pin deviation #9: the same, once the host REFUSED the Join. The shell
-/// that vouches a Join goes by a list of the room it reads every thirty
-/// seconds, so a newcomer's first Join is usually refused once; the Join
-/// is then sent again from one tick to the next, at most
-/// [`JOIN_FAST_TRIES`] times — after that the usual cadence, which is
-/// what anyone gets in the source.
+/// that vouches a Join goes by a list of the room it reads every sixty
+/// seconds (0.22.0; thirty before), so a newcomer's first Join is usually
+/// refused until each host has read that list again; the Join is then sent
+/// again from one tick to the next, at most [`JOIN_FAST_TRIES`] times —
+/// long enough to outlast one whole read of the list — after that the
+/// usual cadence, which is what anyone gets in the source.
 const JOIN_RESEND_SOON: Duration = Duration::from_secs(5);
-const JOIN_FAST_TRIES: u32 = 12;
+const JOIN_FAST_TRIES: u32 = 24;
 
 /// Pin deviation #9: is the Join for `host` due to be queued again?
 /// Never sent, or last sent to another host: yes. Last sent to this
@@ -1298,6 +1832,7 @@ async fn room_orchestration(
     outbox: &mut HashMap<PeerId, VecDeque<Envelope>>,
     inflight: &mut HashMap<PeerId, VecDeque<Envelope>>,
     store: &std::sync::Mutex<Store>,
+    traffic: &mut HubTraffic,
     event_tx: &mpsc::UnboundedSender<NodeEvent>,
 ) {
     // Ready nodes announce themselves once (founding, joining, or restored
@@ -1357,10 +1892,10 @@ async fn room_orchestration(
         // live host (takeover/fork) or has been gone for two consecutive
         // checks, drop our state and rejoin through normal discovery so
         // we adopt the live room instead of stranding in a dead one.
-        // (One empty lookup alone can be a lapse window; two a minute
+        // (One empty lookup alone can be a lapse window; two GUEST_CHECK
         // apart means the host is really gone.)
         if !rooms.is_host() && !cfg.offline {
-            let due = guest_check.is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(60));
+            let due = guest_check.is_none_or(|(at, _)| at.elapsed() >= GUEST_CHECK);
             if due {
                 *guest_check = Some((std::time::Instant::now(), guest_check.map_or(0, |(_, m)| m)));
                 let st_host = rooms.state().expect("ready implies state").host;
@@ -1401,11 +1936,23 @@ async fn room_orchestration(
                 }
             }
         }
+        // Stay connected to every member so fan-out delivery works. The
+        // rule per member is `dial_wanted`'s, and it is the hub's bill that
+        // it keeps: a member with NOTHING queued for it is looked up at
+        // most once a minute — the first time at once, and again at once
+        // when its connection drops; one the shell knows is off is not
+        // looked up at all; a mail-only one never is. A member with
+        // envelopes queued keeps the source's pace: every tick.
         if !cfg.offline {
             for peer in rooms.member_peers() {
-                if peer != identity.peer_id() && !swarm.is_connected(&peer) {
-                    dial_peer(swarm, hub, identity, peer, cfg, event_tx).await;
+                if peer == identity.peer_id() || swarm.is_connected(&peer) {
+                    continue;
                 }
+                let queued = outbox.get(&peer).is_some_and(|q| !q.is_empty());
+                if !wants_dial(cfg, traffic, &peer, queued) {
+                    continue;
+                }
+                dial_peer(swarm, hub, identity, peer, cfg, event_tx, traffic).await;
             }
         }
         return;
@@ -1452,8 +1999,20 @@ async fn room_orchestration(
 
     // Online: consult the room record. This is both join discovery and
     // the "first to join creates the room" election.
+    //
+    // Pin deviation #12 (D13): this flow runs on every tick, and the hub
+    // bills every request — a read that FAILED is not repeated before
+    // ROOM_READ_RETRY, nor the founding write before ROOM_WRITE_RETRY.
+    // While the hub is down an unseated node would otherwise be a request
+    // every tick, for as long as the outage lasts.
+    if !may_retry(traffic.room_read_failed, ROOM_READ_RETRY)
+        || !may_retry(traffic.room_write_failed, ROOM_WRITE_RETRY)
+    {
+        return;
+    }
     match hub.lookup_room(room_hex).await {
         Ok(Some(rec)) => {
+            traffic.room_read_failed = None;
             let _ = event_tx.send(NodeEvent::JoinStatus {
                 status: "joining".into(),
             });
@@ -1484,12 +2043,22 @@ async fn room_orchestration(
                     flush_outbox(swarm, outbox, inflight, host);
                 } else {
                     // Dial via the host's published addresses; retries on
-                    // later ticks until the record or connection lands.
-                    dial_peer(swarm, hub, identity, host, cfg, event_tx).await;
+                    // later ticks until the record or connection lands. The
+                    // rule is `dial_wanted`'s, as for any member: while
+                    // the Join itself is queued for the host, every tick as
+                    // before; once it has gone by mail and nothing is
+                    // waiting, at most one lookup a minute — an unreachable
+                    // host is otherwise 720 lookups an hour — and none at
+                    // all for a host the shell knows is off.
+                    let queued = outbox.get(&host).is_some_and(|q| !q.is_empty());
+                    if wants_dial(cfg, traffic, &host, queued) {
+                        dial_peer(swarm, hub, identity, host, cfg, event_tx, traffic).await;
+                    }
                 }
             }
         }
         Ok(None) => {
+            traffic.room_read_failed = None;
             let left = grace_left.get_or_insert(12);
             if *left == 0 {
                 // Nobody hosts: found the room. NX on the hub makes a
@@ -1500,12 +2069,14 @@ async fn room_orchestration(
                 rooms.become_host(None, 1);
                 match hub.register_room(identity, room_hex).await {
                     Ok(true) => {
+                        traffic.room_write_failed = None;
                         // Persist only after winning the election; a losing
                         // row would brand us a phantom host across restarts.
                         persist_room(rooms, store);
                         *host_record_ok = true;
                     }
                     Ok(false) => {
+                        traffic.room_write_failed = None;
                         // Lost the race: someone else founded a moment
                         // earlier. Drop our mint and join them.
                         let _ = event_tx.send(NodeEvent::Log {
@@ -1516,7 +2087,9 @@ async fn room_orchestration(
                     }
                     Err(e) => {
                         // Could not publish: also drop the mint and retry
-                        // the whole election on a later tick.
+                        // the whole election — but no sooner than
+                        // ROOM_WRITE_RETRY (pin deviation #12, D13).
+                        traffic.room_write_failed = Some(Instant::now());
                         let _ = event_tx.send(NodeEvent::Log {
                             message: format!("room register: {e}"),
                         });
@@ -1536,6 +2109,7 @@ async fn room_orchestration(
             }
         }
         Err(e) => {
+            traffic.room_read_failed = Some(Instant::now());
             let _ = event_tx.send(NodeEvent::Log {
                 message: format!("room lookup: {e}"),
             });
@@ -1596,6 +2170,9 @@ fn dial_addresses(addrs: &[String], pid: PeerId) -> Vec<Multiaddr> {
         .collect()
 }
 
+/// Look `pid` up on the hub and dial the addresses of its record — THE
+/// place a peer is looked up to be dialled, so every rule about such
+/// lookups is kept here, for every caller alike.
 async fn dial_peer(
     swarm: &mut Swarm<Behaviour>,
     hub: &HubClient,
@@ -1603,18 +2180,45 @@ async fn dial_peer(
     pid: PeerId,
     cfg: &NodeConfig,
     event_tx: &mpsc::UnboundedSender<NodeEvent>,
+    traffic: &mut HubTraffic,
 ) {
     if swarm.is_connected(&pid) {
         return;
     }
-    if !cfg.offline
-        && let Ok(Some(reg)) = hub.lookup(&pid.to_string()).await
-    {
-        // Pin deviation #10: the first [`MAX_DIALS_PER_LOOKUP`] of them.
-        for ma in dial_addresses(&reg.addrs, pid) {
-            let _ = swarm.dial(ma);
+    // Pin deviation #12 (D6): a mail-only peer is never dialed — nor
+    // looked up to be: it publishes no address.
+    if is_mail_only(cfg, &pid) {
+        return;
+    }
+    // Pin deviation #12: ONE attempt per tick per peer, for every caller
+    // alike — a second, a moment after the first, cannot learn what the
+    // first did not (its dial is still under way), and costs a lookup.
+    if traffic.dialed.contains(&pid) {
+        return;
+    }
+    traffic.dialed.push(pid);
+    if !cfg.offline {
+        let tried = traffic.dials.entry(pid).or_default();
+        // Pin deviation #12 (D13): a lookup that FAILED is not repeated
+        // before LOOKUP_RETRY, whoever asks — while the hub is down the
+        // dials alone were a request every tick.
+        if !may_retry(tried.failed, LOOKUP_RETRY) {
+            return;
         }
-        let _ = identity; // signature already verified inside lookup
+        tried.at = Some(Instant::now());
+        match hub.lookup(&pid.to_string()).await {
+            Ok(Some(reg)) => {
+                // Pin deviation #10: the first [`MAX_DIALS_PER_LOOKUP`] of them.
+                for ma in dial_addresses(&reg.addrs, pid) {
+                    let _ = swarm.dial(ma);
+                }
+                tried.failed = None;
+                // signature already verified inside lookup
+                let _ = identity;
+            }
+            Ok(None) => tried.failed = None,
+            Err(_) => tried.failed = Some(Instant::now()),
+        }
     }
     let _ = event_tx;
 }
@@ -1630,6 +2234,7 @@ fn handle_swarm_event(
     connected: &mut HashMap<PeerId, bool>,
     relay_candidates: &mut HashMap<PeerId, Multiaddr>,
     circuit_addrs: &mut Vec<Multiaddr>,
+    dials: &mut HashMap<PeerId, DialTry>,
     relay_enabled: bool,
     event_tx: &mpsc::UnboundedSender<NodeEvent>,
 ) {
@@ -1647,6 +2252,10 @@ fn handle_swarm_event(
         } => {
             tracing::info!("connection established: {peer_id} via {endpoint:?}");
             connected.insert(peer_id, true);
+            // Pin deviation #12 (D5): a peer that is connected owes no dial.
+            // Its clock starts afresh, so the first lookup after it drops
+            // is immediate.
+            dials.remove(&peer_id);
             let _ = event_tx.send(NodeEvent::ConnectionStateChanged {
                 peer: peer_id.to_string(),
                 connected: true,
@@ -1999,5 +2608,300 @@ mod tests {
         );
         assert_eq!(two.len(), 1);
         assert_eq!(two[0].to_string(), "/ip4/10.0.0.1/udp/4001/quic-v1");
+    }
+
+    /// The moment `secs` before a test's "now" — the tests below decide at
+    /// one instant, with remembered instants around it.
+    fn secs_ago(secs: u64) -> Instant {
+        Instant::now()
+            .checked_sub(Duration::from_secs(secs))
+            .expect("the clock has been running this long")
+    }
+
+    /// Pin deviation #12 (D1): a drain is due five seconds after the last
+    /// one while a listed browser is around, sixty otherwise — which is
+    /// also what a FAILED drain gets, the run loop holding `fast` back.
+    #[test]
+    fn a_drain_is_due_every_five_seconds_around_a_browser_and_sixty_otherwise() {
+        // Never drained: due now, whatever the cadence.
+        assert!(drain_due(true, None));
+        assert!(drain_due(false, None));
+        // A browser around: one tick's worth, no sooner.
+        assert!(!drain_due(true, Some(secs_ago(4))));
+        assert!(drain_due(true, Some(secs_ago(5))));
+        // Nobody around — or the last one failed: the source's minute.
+        assert!(!drain_due(false, Some(secs_ago(59))));
+        assert!(drain_due(false, Some(secs_ago(60))));
+        assert_eq!(MAIL_FAST, Duration::from_secs(5));
+        assert_eq!(MAIL_SLOW, Duration::from_secs(60));
+    }
+
+    /// Pin deviation #12 (D5): a member nobody is waiting for is looked
+    /// up at once, and then once a minute.
+    #[test]
+    fn an_idle_member_is_looked_up_at_once_and_then_once_a_minute() {
+        assert!(dial_due(None), "a new member, or one that just dropped");
+        assert!(!dial_due(Some(secs_ago(59))));
+        assert!(dial_due(Some(secs_ago(60))));
+        assert_eq!(DIAL_IDLE, Duration::from_secs(60));
+    }
+
+    /// Pin deviation #12 (D5b, D6): a mail-only peer is never dialled; one
+    /// the shell knows is off is not dialled while nothing is queued for
+    /// it, and is while something is; whoever else follows the idle rule.
+    #[test]
+    fn a_peer_known_to_be_off_is_not_dialled_until_something_is_queued_for_it() {
+        let just = Some(secs_ago(1));
+        let ago = Some(secs_ago(60));
+        // A mail-only peer: never, whatever is queued for it.
+        for (online, queued) in [
+            (None, false),
+            (Some(true), false),
+            (Some(false), false),
+            (None, true),
+            (Some(false), true),
+        ] {
+            assert!(
+                !dial_wanted(true, online, queued, ago),
+                "mail-only, {online:?}, queued {queued}"
+            );
+        }
+        // The shell does not know, or says on: the idle rule — at once the
+        // first time, then once a minute.
+        for online in [None, Some(true)] {
+            assert!(dial_wanted(false, online, false, None));
+            assert!(!dial_wanted(false, online, false, just));
+            assert!(dial_wanted(false, online, false, ago));
+        }
+        // The shell says off, and nothing is queued: not at all — neither
+        // at once nor at the minute. A computer that is off costs nothing.
+        assert!(!dial_wanted(false, Some(false), false, None));
+        assert!(!dial_wanted(false, Some(false), false, ago));
+        // Something queued: every tick, whatever the shell knows.
+        for online in [None, Some(true), Some(false)] {
+            for since in [None, just, ago] {
+                assert!(dial_wanted(false, online, true, since), "{online:?}");
+            }
+        }
+    }
+
+    /// Pin deviation #12 (D15, D15b): the registration cycle is four
+    /// minutes, a seated guest reads the room record every two; a cycle
+    /// that failed comes back after the failed call's wait, inside the
+    /// five minutes the hub keeps what the last good cycle wrote.
+    #[test]
+    fn the_hub_is_refreshed_every_four_minutes_and_sooner_after_a_failure() {
+        assert_eq!(HUB_REFRESH, Duration::from_secs(240));
+        assert_eq!(GUEST_CHECK, Duration::from_secs(120));
+        assert_eq!(next_cycle_period(false, false), HUB_REFRESH);
+        // A failed registration: half a minute, as by the starting path.
+        assert_eq!(next_cycle_period(true, false), REGISTER_RETRY);
+        assert_eq!(next_cycle_period(true, true), REGISTER_RETRY);
+        // A failed room-record write alone: its minute.
+        assert_eq!(next_cycle_period(false, true), ROOM_WRITE_RETRY);
+        // The hub keeps a registration — and a room's record — for five
+        // minutes. The retry lands inside that; a whole cycle would not.
+        let kept = Duration::from_secs(300);
+        assert!(HUB_REFRESH + REGISTER_RETRY < kept);
+        assert!(HUB_REFRESH + HUB_REFRESH > kept);
+    }
+
+    /// Pin deviation #12 (D13): a hub call that failed is not made again
+    /// before its wait is over — and one that never failed is.
+    #[test]
+    fn a_failed_hub_call_is_left_alone_for_its_wait() {
+        assert!(may_retry(None, LOOKUP_RETRY));
+        assert!(!may_retry(Some(secs_ago(29)), LOOKUP_RETRY));
+        assert!(may_retry(Some(secs_ago(30)), LOOKUP_RETRY));
+        assert!(!may_retry(Some(secs_ago(30)), ROOM_WRITE_RETRY));
+        assert!(may_retry(Some(secs_ago(60)), ROOM_WRITE_RETRY));
+        assert_eq!(LOOKUP_RETRY, Duration::from_secs(30));
+        assert_eq!(ROOM_READ_RETRY, Duration::from_secs(30));
+        assert_eq!(ROOM_WRITE_RETRY, Duration::from_secs(60));
+    }
+
+    /// Pin deviation #12 (D13): a registration asks at the tick's pace
+    /// five times; from the sixth attempt on it waits half a minute.
+    #[test]
+    fn a_registration_asks_fast_five_times_and_then_waits_half_a_minute() {
+        for failures in 0..REGISTER_FAST_TRIES {
+            assert!(
+                register_due(failures, Some(secs_ago(1))),
+                "{failures} failed: still the fast pace"
+            );
+        }
+        // Five have failed in a row: no sooner than thirty seconds later.
+        assert!(!register_due(REGISTER_FAST_TRIES, Some(secs_ago(29))));
+        assert!(register_due(REGISTER_FAST_TRIES, Some(secs_ago(30))));
+        // And for as long as it keeps failing.
+        assert!(!register_due(500, Some(secs_ago(29))));
+        assert!(register_due(500, Some(secs_ago(31))));
+        assert_eq!(REGISTER_FAST_TRIES, 5);
+        assert_eq!(REGISTER_RETRY, Duration::from_secs(30));
+    }
+
+    /// Pin deviation #12 (D13c): a mailbox push that failed waits thirty
+    /// seconds, sixty from the third in a row; one the hub merely refused
+    /// waits for what the hub asked, if anything; a success clears it all.
+    #[test]
+    fn a_failed_push_waits_and_a_refused_one_waits_only_for_what_was_asked() {
+        let now = secs_ago(0);
+        // Nothing stands in the way.
+        assert!(push_due(None, now));
+        // 429 without Retry-After: the very next tick.
+        let bare = Some(PushWait::throttled(None, now));
+        assert!(push_due(bare.as_ref(), now));
+        // 429 with Retry-After of ten seconds: no sooner.
+        let asked = Some(PushWait::throttled(Some(10_000), now));
+        assert!(!push_due(asked.as_ref(), now + Duration::from_secs(9)));
+        assert!(push_due(asked.as_ref(), now + Duration::from_secs(10)));
+        // A failure: thirty seconds — the first two times …
+        let first = Some(PushWait::failed(None, now));
+        assert!(!push_due(first.as_ref(), now + Duration::from_secs(29)));
+        assert!(push_due(first.as_ref(), now + Duration::from_secs(30)));
+        let second = Some(PushWait::failed(first.as_ref(), now));
+        assert!(!push_due(second.as_ref(), now + Duration::from_secs(29)));
+        assert!(push_due(second.as_ref(), now + Duration::from_secs(30)));
+        // … and sixty from the third on.
+        let third = Some(PushWait::failed(second.as_ref(), now));
+        assert!(!push_due(third.as_ref(), now + Duration::from_secs(59)));
+        assert!(push_due(third.as_ref(), now + Duration::from_secs(60)));
+        let tenth = Some(PushWait::failed(
+            Some(&PushWait::Failed {
+                failures: 9,
+                at: now,
+            }),
+            now,
+        ));
+        assert!(!push_due(tenth.as_ref(), now + Duration::from_secs(59)));
+        // A refusal between two failures breaks the row, as a success
+        // clears it all (nothing is remembered then).
+        assert!(
+            matches!(
+                PushWait::failed(Some(&PushWait::Throttled { not_before: None }), now),
+                PushWait::Failed { failures: 1, .. }
+            ),
+            "a refusal is not a failure in a row"
+        );
+        assert!(push_due(None, now));
+        assert_eq!(PUSH_RETRY, Duration::from_secs(30));
+        assert_eq!(PUSH_RETRY_SLOW_AFTER, 3);
+        assert_eq!(PUSH_RETRY_SLOW, Duration::from_secs(60));
+    }
+
+    /// A cheap stand-in envelope for the handoff's queues.
+    fn queued(room: &str) -> Envelope {
+        Envelope::Leave {
+            room_id_hex: room.to_owned(),
+        }
+    }
+
+    /// Pin deviation #12 (D6): a mail-only peer's queue goes to the site
+    /// the very tick it was queued in; anyone else's waits the source's two
+    /// ticks without a connection, and a peer that connects sends nothing
+    /// by mail.
+    #[test]
+    fn a_mail_only_peer_is_handed_its_mail_at_once_and_anyone_else_waits_two_ticks() {
+        let only = PeerId::random();
+        let far = PeerId::random();
+        let near = PeerId::random();
+        let mut outbox: HashMap<PeerId, VecDeque<Envelope>> = HashMap::new();
+        for (peer, room) in [(only, "a"), (far, "b"), (near, "c")] {
+            enqueue(&mut outbox, peer, queued(room));
+        }
+        // An old wait of the peer that is connected now.
+        let mut mail_wait: HashMap<PeerId, u32> = HashMap::from([(near, 1)]);
+        let mut batch = Vec::new();
+        // Tick one.
+        hand_off(
+            only,
+            Reach::MailOnly,
+            &mut outbox,
+            &mut mail_wait,
+            &mut batch,
+        );
+        hand_off(
+            far,
+            Reach::Unreached,
+            &mut outbox,
+            &mut mail_wait,
+            &mut batch,
+        );
+        hand_off(
+            near,
+            Reach::Connected,
+            &mut outbox,
+            &mut mail_wait,
+            &mut batch,
+        );
+        assert_eq!(batch.len(), 1, "only the mail-only peer's goes now");
+        assert_eq!(batch[0].0, only);
+        assert!(outbox[&only].is_empty());
+        assert_eq!(outbox[&far].len(), 1);
+        assert_eq!(mail_wait.get(&far), Some(&1));
+        assert_eq!(
+            mail_wait.get(&near),
+            None,
+            "connected: its wait is forgotten"
+        );
+        // Tick two: still no connection — now the rest goes.
+        let mut batch = Vec::new();
+        hand_off(
+            far,
+            Reach::Unreached,
+            &mut outbox,
+            &mut mail_wait,
+            &mut batch,
+        );
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].0, far);
+        assert!(outbox[&far].is_empty());
+        // What is queued for a peer that connects — however long it
+        // waited — goes down the wire, not by mail: its first envelope was
+        // never mailed in tick one, and this one is not either.
+        enqueue(&mut outbox, near, queued("c"));
+        mail_wait.insert(near, 1);
+        let mut batch = Vec::new();
+        hand_off(
+            near,
+            Reach::Connected,
+            &mut outbox,
+            &mut mail_wait,
+            &mut batch,
+        );
+        assert!(batch.is_empty());
+        assert_eq!(outbox[&near].len(), 2);
+        assert_eq!(mail_wait.get(&near), None);
+    }
+
+    /// The hub caps a push at sixteen items: a longer queue is handed over
+    /// sixteen at a time, the rest next tick.
+    #[test]
+    fn a_handoff_takes_sixteen_envelopes_at_a_time() {
+        let only = PeerId::random();
+        let mut outbox: HashMap<PeerId, VecDeque<Envelope>> = HashMap::new();
+        for n in 0..20 {
+            enqueue(&mut outbox, only, queued(&n.to_string()));
+        }
+        let mut mail_wait = HashMap::new();
+        let mut batch = Vec::new();
+        hand_off(
+            only,
+            Reach::MailOnly,
+            &mut outbox,
+            &mut mail_wait,
+            &mut batch,
+        );
+        assert_eq!(batch.len(), MAIL_BATCH_MAX);
+        assert_eq!(
+            outbox[&only].len(),
+            20 - MAIL_BATCH_MAX,
+            "left for the next tick"
+        );
+        // Order is kept: the oldest go first.
+        match &batch[0].1 {
+            Envelope::Leave { room_id_hex } => assert_eq!(room_id_hex, "0"),
+            other => panic!("a Leave, got {other:?}"),
+        }
     }
 }

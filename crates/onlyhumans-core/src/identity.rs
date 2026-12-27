@@ -5,6 +5,18 @@ use libp2p::PeerId;
 use libp2p::identity::Keypair;
 use std::path::Path;
 
+/// Pin deviation #12 (DeepMulti, the browser client): the chat identity a
+/// raw Ed25519 public key names — its 32 bytes, as a Join voucher carries
+/// them ([`crate::rooms::JoinVoucher`]). A browser's chat key IS its identity
+/// and vouches its own Join, so this is how the shell tells whether the key
+/// behind a voucher derives the guest id the Join claims. `None` for 32 bytes
+/// that are not a key. The inverse of [`Identity::public_key_of`].
+pub fn peer_id_of(raw: &[u8; 32]) -> Option<PeerId> {
+    libp2p::identity::ed25519::PublicKey::try_from_bytes(raw)
+        .ok()
+        .map(|key| PeerId::from(libp2p::identity::PublicKey::from(key)))
+}
+
 #[derive(Clone)]
 pub struct Identity {
     keypair: Keypair,
@@ -124,6 +136,42 @@ mod tests {
             "another identity"
         );
         assert!(!Identity::proves("not a peer id", msg, &sig));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pin deviation #12: a raw key names the peer id it derives — the id
+    /// its own keypair goes by, and the key [`Identity::public_key_of`]
+    /// reads back for it; bytes that are no key name none.
+    #[test]
+    fn a_raw_key_names_the_peer_id_it_derives() {
+        let dir = std::env::temp_dir().join(format!("oh-id-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = Identity::load_or_create(&dir).unwrap();
+        let raw = id.keypair().public().try_into_ed25519().unwrap();
+        let named = peer_id_of(&raw.to_bytes()).expect("a key names an identity");
+        assert_eq!(named, id.peer_id());
+        assert_eq!(
+            Identity::public_key_of(&named)
+                .and_then(|key| key.try_into_ed25519().ok())
+                .map(|key| key.to_bytes()),
+            Some(raw.to_bytes()),
+            "the peer id names that key and no other"
+        );
+        // A FIXED input gives a FIXED id (this one the test printed before
+        // it was pinned).
+        assert_eq!(
+            peer_id_of(&[0xff; 32]).map(|p| p.to_string()),
+            Some("12D3KooWT3gYEvLJyx1FyyHqrmvdy1tMjpgxmu9aSeKMEuafQtyC".to_owned())
+        );
+        // Not every 32 bytes are a point of the curve — about one byte
+        // value in two repeated is none — and those name no identity.
+        let rejected = (0u8..=255)
+            .filter(|byte| peer_id_of(&[*byte; 32]).is_none())
+            .count();
+        assert!(
+            rejected > 100,
+            "bytes that are no key name none ({rejected} of 256 do)"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -378,8 +378,9 @@ describe("the Update press on a machine's page", () => {
     expect(sameOrder(orderWith({ ordered_at_ms: 5, state: "done" }), orderWith({ ordered_at_ms: 5 }))).toBe(true);
     // An order made again is another.
     expect(sameOrder(orderWith({ ordered_at_ms: 6 }), orderWith({ ordered_at_ms: 5 }))).toBe(false);
-    // A press stands in for the list for a minute, and no longer.
-    expect(PRESS_STAND_IN_MS).toBe(60_000);
+    // A press stands in for the list for two minutes — one whole refresh of
+    // the list and more — and no longer.
+    expect(PRESS_STAND_IN_MS).toBe(120_000);
   });
 
   it("a refused press says why, in the server's words, and the press is back", async () => {

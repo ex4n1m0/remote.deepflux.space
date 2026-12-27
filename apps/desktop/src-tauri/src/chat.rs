@@ -321,9 +321,10 @@ fn purge_dead_pairings_in_doc(doc: &mut PairingsDoc) -> bool {
 /// folded id is letters and digits without a zero. Anything else was never
 /// a machine's. (The first cut kept base58's own four out, and would have
 /// deleted the talks of every second machine at every start — found by the
-/// design review.)
+/// design review.) 0.22.0 (the website client): a browser's peer id is the
+/// third — its conversation is a person's private chat, and must live.
 pub(crate) fn is_conversation_stem(stem: &str) -> bool {
-    crate::store::is_machine_code(stem) || is_installation_stem(stem)
+    crate::store::is_machine_code(stem) || is_installation_stem(stem) || is_browser_stem(stem)
 }
 
 /// [`is_conversation_stem`]'s second half: an installation id, as it is
@@ -333,6 +334,18 @@ pub(crate) fn is_conversation_stem(stem: &str) -> bool {
 /// not one (a security review of step 4 found the directory accepting it).
 pub(crate) fn is_installation_stem(stem: &str) -> bool {
     (40..=48).contains(&stem.len()) && stem.chars().all(|c| c.is_ascii_alphanumeric() && c != '0')
+}
+
+/// [`is_conversation_stem`]'s third arm (0.22.0, the website client): a
+/// browser's chat identity, as it is written (in lower case) — 52 letters
+/// and digits beginning `12d3koow`, the shape of every peer id of an
+/// Ed25519 key. The prefix is what tells it from a 52-character name that
+/// was never anybody's: the first six characters alone are the same on
+/// every peer id there is.
+pub(crate) fn is_browser_stem(stem: &str) -> bool {
+    stem.len() == 52
+        && stem.starts_with("12d3koow")
+        && stem.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
 /// Whether a file of the conversation folder is a dead thread — no machine
@@ -1004,6 +1017,21 @@ mod tests {
         assert!(stem.contains('l'), "the id's L folds to an l: {stem}");
         assert!(!dead_thread(Some(stem)), "{stem}");
         assert!(!dead_thread(Some("0123456789abcdef")));
+        // 0.22.0 (the website client): a browser's conversation — its chat
+        // identity, as `thread_file` writes it — lives through the sweep
+        // too. The fixed peer id is the website client's own vector's.
+        let browser = thread_file("12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB");
+        assert!(
+            browser.starts_with("12d3koow") && browser.len() == 52 + ".json".len(),
+            "{browser}"
+        );
+        assert!(
+            !dead_thread(Some(browser.trim_end_matches(".json"))),
+            "{browser}"
+        );
+        assert!(is_browser_stem(
+            "12d3koowa4xop1jat3mhxwymkcepysv4ipvopmxwcz5ihydbfesb"
+        ));
         for dead in [
             "",
             "test",
@@ -1036,6 +1064,46 @@ mod tests {
         // …while a conversation may be named by either.
         assert!(is_conversation_stem("123456789abcdeff"));
         assert!(is_conversation_stem(id));
+    }
+
+    /// 0.22.0 (the website client): a browser's conversation is known by
+    /// its own shape — 52 letters and digits from `12d3koow` — and nothing
+    /// else is one: not a character short or long, not another prefix, not
+    /// one with a space, a slash or a dash, not the upper case the
+    /// directory spells a peer id in (a file name is written in lower
+    /// case); and not a machine's two shapes, though all three may name a
+    /// conversation.
+    #[test]
+    fn a_browser_s_conversation_is_known_by_its_own_shape() {
+        let browser = "12d3koowa4xop1jat3mhxwymkcepysv4ipvopmxwcz5ihydbfesb";
+        assert_eq!(browser.len(), 52);
+        assert!(is_browser_stem(browser));
+        let not_one = [
+            browser[..51].to_owned(),
+            format!("{browser}a"),
+            format!("12d3koox{}", &browser[8..]),
+            format!("12d3kooW{}", &browser[8..]),
+            format!("12d3koww{}", &browser[8..]),
+            format!("{browser} "),
+            format!("{browser}/x"),
+            format!("{browser}-"),
+            browser.to_uppercase(),
+            String::new(),
+        ];
+        for not_one in &not_one {
+            assert!(!is_browser_stem(not_one), "{not_one:?}");
+        }
+        // The sweep's own dead case is 52 characters too, and is no
+        // browser: its first characters are no peer id's.
+        let dead_case = "7qz2ybhrvbyhakybsggtqpeaxay1elorgu8w1qwqbnfm1aaaaaaa";
+        assert_eq!(dead_case.len(), 52);
+        assert!(dead_thread(Some(dead_case)));
+        assert!(!is_browser_stem("123456789abcdeff"));
+        assert!(!is_browser_stem(
+            "7qz2ybhrvbyhakybsggtqpeaxay1elorgu8w1qwqbnfm1"
+        ));
+        assert!(is_conversation_stem(browser));
+        assert_eq!(is_conversation_stem(browser), !dead_thread(Some(browser)));
     }
 
     /// ADR-019 step 4: a conversation's file is named by the key in lower

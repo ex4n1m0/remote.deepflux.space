@@ -25,6 +25,12 @@ pub mod events {
     /// ADR-013 P2 account directory snapshot; payload =
     /// `[account_directory::AccountMachineDto]` — metadata only.
     pub const ACCOUNT_DIRECTORY: &str = "app://account-directory";
+    /// 0.22.0 (the website client): the account's browsers — a list of
+    /// their own beside the machines'; payload =
+    /// `[account_directory::AccountBrowserDto]`, a bare array as the
+    /// machines' is — metadata only. Sent whenever the heartbeat read the
+    /// list, and once with nothing when the account died.
+    pub const ACCOUNT_BROWSERS: &str = "app://account-browsers";
     /// ADR-013 D4/P3 human chat (humans-only E2E rooms): the room state
     /// snapshot; payload = `human_chat::HumanRoomState` — metadata only
     /// (ADR-020: there is no room word at all).
@@ -229,6 +235,19 @@ pub fn account_directory_machines(
     app: AppHandle,
 ) -> CmdResult<Vec<crate::account_directory::AccountMachineDto>> {
     Ok(app.state::<AppServices>().account_directory.machines())
+}
+
+/// 0.22.0 (the website client): the account's browsers as the heartbeat
+/// thread's poller last read them — the same bare list the
+/// `app://account-browsers` event carries. A list of THEIR OWN: a browser
+/// is a private-chat partner of this computer and never a machine, so it is
+/// in no machines list. No arguments — there is nothing for the two sides
+/// to disagree on.
+#[tauri::command]
+pub fn account_directory_browsers(
+    app: AppHandle,
+) -> CmdResult<Vec<crate::account_directory::AccountBrowserDto>> {
+    Ok(app.state::<AppServices>().account_directory.browsers())
 }
 
 // -- machine chat (ADR-005, RD-022; ADR-019 steps 3–4) --------------------

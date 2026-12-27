@@ -11,9 +11,10 @@ import type { MachineUpdateOrder } from "../types";
 const NOTHING: UpdateView = { press: false, line: null, tone: null };
 
 /** How long a press that was taken stands in for the list, whatever the
- * list says (the list refreshes every 30 s; past this, its word is
- * believed over the press). */
-export const PRESS_STAND_IN_MS = 60_000;
+ * list says. The list refreshes every 60 s (0.22.0; thirty seconds
+ * before), so the stand-in outlasts one whole refresh: past this, the
+ * list's word is believed over the press. */
+export const PRESS_STAND_IN_MS = 120_000;
 
 export interface UpdatableMachine {
   installation_id: string;

@@ -38,11 +38,13 @@ const TYPED_ARGUMENT_COMMANDS: [&str; 2] = ["agent_send", "chat_send"];
 /// so a name that differs on either side arrives as nothing (the save-key
 /// bug's shape, one level up). `(command, the file it is declared in, the
 /// names it takes — beyond the `app` handle Tauri injects)`. A new one
-/// fails the tests below until it is listed here.
-const NAMED_ARGUMENT_COMMANDS: [(&str, &str, &[&str]); 3] = [
+/// fails the tests below until it is listed here. 0.22.0 (the website
+/// client): the account's browsers joined — nothing at all, like the Stop.
+const NAMED_ARGUMENT_COMMANDS: [(&str, &str, &[&str]); 4] = [
     ("agent_stop", "src/agent/mod.rs", &[]),
     ("agent_remote_stop", "src/commands.rs", &["peer"]),
     ("account_remove_machine", "src/swarm.rs", &["target"]),
+    ("account_directory_browsers", "src/commands.rs", &[]),
 ];
 
 fn manifest_dir() -> PathBuf {

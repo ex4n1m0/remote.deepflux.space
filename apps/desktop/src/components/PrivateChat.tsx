@@ -26,7 +26,13 @@
  * (useChat), so it can be pressed while their agent's answer is awaited;
  * taken, it says it is stopping until the thread moves — or STOP_REACH_MS
  * passes, and then one line says that machine did not answer; refused, it
- * says the backend's sentence and never says it is stopping. */
+ * says the backend's sentence and never says it is stopping.
+ *
+ * 2026-12-27 (the website client): the same pane is the private chat with a
+ * BROWSER of the account — the owner on the website, its tile picked in the
+ * rail (`website`). It is titled by the browser's label, "‹name› · website",
+ * as its tile and its head are; and it carries no Stop, for a browser runs
+ * no asks: this window hands it no task to end. */
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChatBinding } from "../hooks/useChat";
@@ -55,11 +61,18 @@ export function privateLineWho(sender: string, name: string | null): string {
 
 export function PrivateChat({
   name,
+  website,
   chat,
   roomChatUp,
 }: {
   /** The machine's name — the person at it is who the lines are with. */
   name: string | null;
+  /** 2026-12-27 (the website client): the one the lines are with is the
+   *  owner at the WEBSITE — a browser of the account. `name` is then the
+   *  browser's label as the rail shows it, "‹name› · website", and the pane
+   *  is titled by it (not "the person at …"); it carries no Stop, for a
+   *  browser runs no asks. */
+  website?: boolean;
   chat: ChatBinding;
   /** This machine's room chat is up: only then can a line go (live
    *  delivery — the pane says so while it cannot). */
@@ -74,6 +87,9 @@ export function PrivateChat({
   // nothing on disk (as Only Humans keeps them).
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [recents, setRecents] = useState<string[]>([]);
+  // The website view: where the one the lines are with is, in the sentences
+  // that say "the person at …" — the place, not the label.
+  const at = website ? "the website" : name;
 
   const lines = chat.lines.filter(
     (line) => PERSON_SENDERS.has(line.sender) && !chat.cleared.has(line.id),
@@ -144,7 +160,7 @@ export function PrivateChat({
       <header className="agent-box-head">
         <span className="agent-box-title" title="Person to person, end to end — it wakes no agent">
           <Icon name="users" />
-          {name ? `the person at ${name}` : "the person at that machine"}
+          {website ? (name ?? "website") : name ? `the person at ${name}` : "the person at that machine"}
         </span>
         <div className="row">
           <button
@@ -156,15 +172,19 @@ export function PrivateChat({
           >
             Clear
           </button>
-          <button
-            type="button"
-            className="ghost small"
-            onClick={() => void stop()}
-            disabled={!waiting || chat.stopState !== "idle"}
-            title="Stop the task given to their agent"
-          >
-            {stopping ? "stopping…" : "Stop"}
-          </button>
+          {/* No Stop in the website view: a browser runs no asks, so this
+              window hands it no task to end. */}
+          {website ? null : (
+            <button
+              type="button"
+              className="ghost small"
+              onClick={() => void stop()}
+              disabled={!waiting || chat.stopState !== "idle"}
+              title="Stop the task given to their agent"
+            >
+              {stopping ? "stopping…" : "Stop"}
+            </button>
+          )}
         </div>
       </header>
       <div className="conversation-log" ref={logRef}>
@@ -175,16 +195,12 @@ export function PrivateChat({
             one. */}
         {!roomChatUp ? (
           <p className="muted" role="status">
-            {`${
-              name ? `The person at ${name}` : "That machine"
-            } is reachable once this room's chat is up — it starts by itself.`}
+            {`${at ? `The person at ${at}` : "That machine"} is reachable once this room's chat is up — it starts by itself.`}
           </p>
         ) : null}
         {lines.length === 0 && roomChatUp ? (
           <p className="muted">
-            {name
-              ? `Nothing yet — say hello to the person at ${name}.`
-              : "Nothing yet — say hello."}
+            {at ? `Nothing yet — say hello to the person at ${at}.` : "Nothing yet — say hello."}
           </p>
         ) : (
           lines.map((line) => (
@@ -242,8 +258,8 @@ export function PrivateChat({
       </div>
       {/* A stop the backend took that that machine never answered: the word
           "stopping…" went by itself (useChat), and one line says so — until
-          the thread moves. */}
-      {stopLost ? (
+          the thread moves. (Never in the website view: no stop went.) */}
+      {!website && stopLost ? (
         <p className="hint" role="status">
           {`${name ?? "That machine"} did not answer the stop.`}
         </p>

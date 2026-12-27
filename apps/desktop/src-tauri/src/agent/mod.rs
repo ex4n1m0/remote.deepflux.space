@@ -649,7 +649,10 @@ pub enum AssistantInput {
     /// talk with this machine's agent, carried by a direct message
     /// ([`crate::agent_dm`]). `call` is the ask's id: the answer goes back
     /// the same way. `peer` is the machine's key (its device code, or its
-    /// installation id while it shares no screen) and `name` its label.
+    /// installation id while it shares no screen) and `name` its label;
+    /// since 0.22.0 the one asking may be a BROWSER of the account — then
+    /// `peer` is its peer id in lower case and `name` the directory's name
+    /// for it — and the ask is always a person's.
     /// Its turn is a [`tools::TurnOrigin::RoomAsk`] one.
     RoomAsk {
         peer: String,
@@ -1118,7 +1121,10 @@ impl AssistantState {
     /// (a busy assistant skips it; the emergency stop counts it), and the
     /// turn may act on THIS machine only, without opening a session to
     /// another. `peer` is the machine's key, `name` its label, `by` who
-    /// sent it (step 4: a person at that machine, or its assistant).
+    /// sent it (step 4: a person at that machine, or its assistant). Since
+    /// 0.22.0 the one asking may be a browser of the account, under its
+    /// peer id: the same powers as a person's ask from another computer,
+    /// and no more (a browser is reached by asking each computer).
     /// `window` is the ask's own time: whether it is still good for is
     /// asked again when its turn comes.
     /// Returns whether the turn was queued. No switch is asked, here or at
@@ -2057,7 +2063,9 @@ fn assistant_busy(app: &AppHandle, on: bool) {
 /// answered instead, and no turn runs. (0.21.0: the room's switch is not
 /// read any more — every computer of an account takes the others' asks; and
 /// an ask another machine stopped before its turn is refused where the turn
-/// would begin, [`AssistantState::turn_begins`], under the same lock.)
+/// would begin, [`AssistantState::turn_begins`], under the same lock.
+/// 0.22.0: the one who asked may be a browser of the account as well —
+/// `asker_stands` says of either.)
 fn still_stands(app: &AppHandle, input: &AssistantInput) -> bool {
     match input {
         AssistantInput::RoomAsk {
@@ -2082,14 +2090,16 @@ fn still_stands(app: &AppHandle, input: &AssistantInput) -> bool {
                 send_not_taken_reply(app, peer, Some(call), Some(*by), true);
                 return false;
             }
-            if !crate::agent_dm::is_room_machine(app, peer) {
-                // It left the room, or this machine did: nothing runs, and
-                // nothing is answered over a chat that is no longer shared.
+            if !crate::agent_dm::asker_stands(app, peer) {
+                // It left the room, or this machine did — a browser that
+                // went off the account's list, too (0.22.0): nothing runs,
+                // and nothing is answered over a chat that is no longer
+                // shared.
                 audit_room_ask(
                     app,
                     peer,
                     *by,
-                    "denied at the run: no longer a machine of this room",
+                    "denied at the run: no longer a machine or a browser of this room",
                 );
                 return false;
             }

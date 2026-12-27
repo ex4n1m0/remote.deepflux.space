@@ -288,7 +288,23 @@ export interface AccountMachine {
   update_order: MachineUpdateOrder | null;
 }
 
+/** 2026-12-27 (the website client): the owner signed in on the website —
+ * one browser of the account, as the heartbeat's tracker poll lists it. It
+ * is a private-chat partner of this computer and never a machine: in no
+ * machines list, Commander tab, update or removal, and never the target of
+ * an ask or a stop. `peer` is its chat peer id — what addresses it, as a
+ * machine's key does it, and its lines are kept under it; `name` is the
+ * directory's ("<user> (browser)"); `seen_at_ms` is when the website last
+ * saw the tab (Unix milliseconds), null until it ever did. */
+export interface AccountBrowser {
+  peer: string;
+  name: string;
+  seen_at_ms: number | null;
+}
+
 /** Online window for the account directory's last-seen (mirrors the
- * website dashboard's Seen column: the heartbeat cadence is 60 s, so
- * anything older than two ticks is offline). */
-export const ACCOUNT_ONLINE_WINDOW_MS = 120_000;
+ * website dashboard's Seen column: the heartbeat cadence is 60 s). 0.22.0:
+ * the list that carries the stamp is read every 60 s too, so a healthy
+ * computer's stamp can be two minutes old — anything older than two and a
+ * half heartbeats is offline. The agent's figure is the same (tools.rs). */
+export const ACCOUNT_ONLINE_WINDOW_MS = 150_000;
