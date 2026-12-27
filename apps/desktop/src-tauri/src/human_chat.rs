@@ -61,9 +61,22 @@ pub struct HumanMember {
 
 impl From<MemberInfo> for HumanMember {
     fn from(m: MemberInfo) -> Self {
+        // 0.22.0 (a review's finding): the core trims a name, cuts it at
+        // thirty-two and takes ITS invisible characters out — but the
+        // Hangul fillers, the variation selectors and the tag characters
+        // get through its filter, and in the window's list they make two
+        // names look one. So the shell's own rule goes over it too, as it
+        // does where a name is registered. (Trimmed again: a filler at the
+        // edge may have kept a blank in place of it.)
         Self {
             peer: m.peer,
-            name: m.name,
+            name: m
+                .name
+                .chars()
+                .filter(|c| !crate::chat::is_invisible_char(*c))
+                .collect::<String>()
+                .trim()
+                .to_owned(),
         }
     }
 }
@@ -249,6 +262,14 @@ pub(crate) enum Ctrl {
     /// ([`Command::Recheck`]). Sent after every read and every clear of the
     /// list ([`recheck`]).
     Recheck,
+    /// 0.22.0 (a review's finding): the account's list was read — the node
+    /// asks its gate of every member it has and puts out each one the gate
+    /// does not admit ([`Command::Reconcile`]). A node is built from the
+    /// saved contacts, and a contact may be a browser the account put out while this
+    /// computer was off. Sent after every read ([`reconcile`]); the node
+    /// thread asks the node off the first of them that comes once the node
+    /// has been up a minute ([`RECONCILE_NODE_AGE`]), and once per node.
+    Reconcile,
 }
 
 /// ADR-019 step 3 (2026-12-26, the private chat): what a direct message
@@ -640,6 +661,85 @@ pub(crate) fn recheck(app: &AppHandle) {
     let _ = app.state::<AppServices>().human_chat.send(Ctrl::Recheck);
 }
 
+/// 0.22.0 (a review's finding): the account's list was read — the chat node
+/// asks its gate of every member it has and puts out each one the gate does
+/// not admit ([`Ctrl::Reconcile`]). A node is built from the saved
+/// contacts, and a contact may be a browser the account put out while this
+/// computer was off, or before a restart: no change of the list told this
+/// process of it. Only off a list that is the node's own room and young
+/// enough that the gate seats a browser ([`the_list_speaks_of`]) — an
+/// unread or an empty list, one of another room, or one nobody could
+/// re-read for ten minutes, names nobody to put out. The node thread asks
+/// the node off the first read that comes once the node has been up
+/// [`RECONCILE_NODE_AGE`], never off a read from the node's own start, and
+/// once per node ([`reconcile_is_due`]). Sent by the heartbeat after every
+/// read.
+pub(crate) fn reconcile(app: &AppHandle) {
+    let services = app.state::<AppServices>();
+    let room = services.human_chat.current().room_id;
+    if !the_list_speaks_of(room.as_deref(), &services.account_directory) {
+        return;
+    }
+    let _ = services.human_chat.send(Ctrl::Reconcile);
+}
+
+/// [`reconcile`]'s rule, as a function: may the account's list be asked
+/// about the members of the node of `room`? Only a list that is `room`'s by
+/// the account server's own word ([`AccountDirectory::room`]) AND young
+/// enough that the gate still seats a browser
+/// ([`AccountDirectory::browsers_admitted`]: read inside ten minutes by
+/// this computer's clock — which says a list was read since it was last
+/// cleared, its age counting from that read alone). An unread or an empty
+/// list, or one of another room, names nobody OF THAT ROOM: asked off
+/// either, the node would put out every member but the host. And a list
+/// nobody could re-read for ten minutes — an outage of the account server
+/// — names no browser, though it still names the machines: a node that came
+/// up late in the outage, asked off it, put out every browser of the room
+/// (a review's finding), and one put out does not sit down again while its
+/// target is unchanged.
+fn the_list_speaks_of(room: Option<&str>, directory: &AccountDirectory) -> bool {
+    directory.browsers_admitted() && room.is_some() && directory.room().as_deref() == room
+}
+
+/// 0.22.0 (two reviews' findings): how long a node must be up before it is
+/// asked about its members ([`reconcile_is_due`]). The ask is only as good
+/// as the account's list it reads, and for a few seconds after a machine's
+/// app starts that list says no chat identity of its own: the shell says
+/// the identity only once its chat node is up, and the server clears the
+/// field on any heartbeat that leaves it out. Asked off a list read inside
+/// that window, a node puts the starting machine out of its room. Counting
+/// reads did not stay out of it — the reads there are the node start's own
+/// wake-ups (putting the old node away wakes one, announcing the new one
+/// wakes another), so the ask went a second or two after the node was up,
+/// off a list read at its start — and the ORDER of two starts then decided
+/// who stayed. When two computers' nodes come up within a second or two of
+/// each other, as they do in a fleet-wide app restart, the earlier one's
+/// Join is seated first and then put out, for the list does not carry its
+/// republished identity yet — and nothing seats it again until ITS node
+/// restarts. So the node's AGE is what is waited for. Every machine that
+/// started alongside it republishes its identity within seconds of its own
+/// node, and the ask comes a whole minute after this node came up — off
+/// the first read of the list after that: the minute holds the two
+/// instants, the starts and the ask, far enough apart that one no longer
+/// lands on the other. The cost: a browser the account put out while this
+/// computer was off stays seated about a minute longer than it did — the
+/// accepted cost.
+const RECONCILE_NODE_AGE: Duration = Duration::from_secs(60);
+
+/// [`RECONCILE_NODE_AGE`]'s rule, as a function: may the node that came up
+/// at `node_up_at` be asked about its members at `now`? Only a node that
+/// is up (`None`: none is), has been up for [`RECONCILE_NODE_AGE`], and was
+/// not asked yet (`reconciled` — once per node). Whether the list itself
+/// may be asked is [`the_list_speaks_of`]'s to say.
+fn reconcile_is_due(
+    node_up_at: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+    reconciled: bool,
+) -> bool {
+    !reconciled
+        && node_up_at.is_some_and(|up| now.saturating_duration_since(up) >= RECONCILE_NODE_AGE)
+}
+
 // ---------------------------------------------------------------------------
 // Background thread (mcp.rs precedent: named thread + dedicated runtime)
 // ---------------------------------------------------------------------------
@@ -711,6 +811,13 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
     let mut node_name: Option<String> = None;
     let mut forward: Option<JoinHandle<()>> = None;
     let mut generation: u64 = 0;
+    // 0.22.0: whether the current node was asked about its members yet
+    // ([`Ctrl::Reconcile`]) — once per node.
+    let mut reconciled = false;
+    // 0.22.0: when the current node came up. The ask waits for the node's
+    // age, not for a number of reads ([`RECONCILE_NODE_AGE`]). None while
+    // no node is up.
+    let mut node_up_at: Option<tokio::time::Instant> = None;
     let mut snap = HumanRoomState::default();
     // ADR-019: when to look again at a server that has no chat hub.
     let mut hub_recheck_at: Option<tokio::time::Instant> = None;
@@ -763,6 +870,8 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                         // ADR-019 step 3: this machine's chat node is gone until a new one is up.
                         crate::agent_dm::node_gone(&app);
                         generation += 1;
+                        reconciled = false;
+                        node_up_at = None;
                         // What waited for the old node never goes out: said
                         // so at once, where it was typed — not at the next
                         // event of the new one.
@@ -888,6 +997,18 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                                 node_name = Some(name_for_node);
                                 forward = Some(fwd);
                                 push_state(&app, snap.clone());
+                                // 0.22.0 (two reviews' findings): the node
+                                // was built from the saved contacts — but it
+                                // is NOT asked about its members here, nor
+                                // off the reads right after: those are this
+                                // start's own wake-ups, and the list they
+                                // read may carry no chat identity of a
+                                // machine that started at the same moment
+                                // ([`RECONCILE_NODE_AGE`]). [`Ctrl::Reconcile`]
+                                // asks once the node has been up a minute,
+                                // and only once.
+                                reconciled = false;
+                                node_up_at = Some(tokio::time::Instant::now());
                                 // The chat is up: a later failure starts from
                                 // the first wait again.
                                 retry_wait = CHAT_RETRY_FIRST;
@@ -1046,6 +1167,35 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                         // message for, and handles what it may.
                         if let Some(handle) = &node {
                             let _ = handle.cmd_tx.send(Command::Recheck).await;
+                        }
+                    }
+                    Ctrl::Reconcile => {
+                        // 0.22.0 (two reviews' findings): the account's list
+                        // was read — the node asks its gate of every member
+                        // it has, and puts out each one the gate does not
+                        // admit (a node is built from the saved contacts, and
+                        // a contact may be one the account put out while
+                        // this computer was off, or before a restart). This
+                        // comes after every read, and the first one after
+                        // the node has been up a minute carries the ask
+                        // ([`reconcile_is_due`]) — never a read from the
+                        // node's own start, when a machine starting at the
+                        // same moment says no chat identity yet. Once per
+                        // node, and only off a list that speaks of the
+                        // node's room.
+                        if let Some(handle) = &node
+                            && reconcile_is_due(
+                                node_up_at,
+                                tokio::time::Instant::now(),
+                                reconciled,
+                            )
+                            && the_list_speaks_of(
+                                snap.room_id.as_deref(),
+                                &app.state::<AppServices>().account_directory,
+                            )
+                        {
+                            reconciled = true;
+                            let _ = handle.cmd_tx.send(Command::Reconcile).await;
                         }
                     }
                 }
@@ -1365,18 +1515,34 @@ fn join_admitted(
 /// account's list at the most — whatever comes, and from however many
 /// senders: the read is a signed request to the account server, and a
 /// sender the gates refuse can make the node hold one envelope after
-/// another.
+/// another. Never two inside [`HELD_WAKE_EVERY`], and at most
+/// [`HELD_WAKE_BURST`] in any [`HELD_WAKE_WINDOW`] (a review's finding:
+/// twelve wakes a minute could be kept up for good by anyone holding the
+/// account's key — on the plan that counts every request).
 const HELD_WAKE_EVERY: Duration = Duration::from_secs(5);
+const HELD_WAKE_WINDOW: Duration = Duration::from_secs(3 * 60);
+const HELD_WAKE_BURST: usize = 3;
 
-/// When a held direct message last woke the reading of the list — this
-/// process's own clock. One chat node runs at a time, so one memory serves.
-static HELD_WOKE_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// When held direct messages last woke the reading of the list — this
+/// process's own clock, the ones inside [`HELD_WAKE_WINDOW`]. One chat node
+/// runs at a time, so one memory serves.
+static HELD_WOKE_AT: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
 
 /// [`held_dm_wakes_the_list`]'s rule, as a function: may the list be read
-/// again now — the first wake at once, and never two inside
-/// [`HELD_WAKE_EVERY`].
-fn held_wake_due(last: Option<Instant>, now: Instant) -> bool {
-    last.is_none_or(|at| now.saturating_duration_since(at) >= HELD_WAKE_EVERY)
+/// again now — the first wake at once, never two inside
+/// [`HELD_WAKE_EVERY`], and never more than [`HELD_WAKE_BURST`] inside
+/// [`HELD_WAKE_WINDOW`]. `recent` is when the last wakes went out, oldest
+/// first; older than the window does not count.
+fn held_wake_due(recent: &[Instant], now: Instant) -> bool {
+    let recent: Vec<Instant> = recent
+        .iter()
+        .copied()
+        .filter(|at| now.saturating_duration_since(*at) < HELD_WAKE_WINDOW)
+        .collect();
+    recent.len() < HELD_WAKE_BURST
+        && recent
+            .last()
+            .is_none_or(|last| now.saturating_duration_since(*last) >= HELD_WAKE_EVERY)
 }
 
 /// 0.22.0 (the website client): the chat node HELD a direct message from
@@ -1386,7 +1552,8 @@ fn held_wake_due(last: Option<Instant>, now: Instant) -> bool {
 /// The sender is usually one the account's list has not caught up with
 /// yet: the list is read again at once ([`crate::swarm::wake_heartbeat`])
 /// — for a sender that is neither a listed machine nor a listed browser by
-/// now, and at most once in [`HELD_WAKE_EVERY`]. Told on the node's own
+/// now, never two inside [`HELD_WAKE_EVERY`] and at most
+/// [`HELD_WAKE_BURST`] in [`HELD_WAKE_WINDOW`]. Told on the node's own
 /// task: it must not block, and it takes two locks that are never held
 /// across anything.
 fn held_dm_wakes_the_list(app: &AppHandle, room: &str, peer: &str) {
@@ -1398,14 +1565,16 @@ fn held_dm_wakes_the_list(app: &AppHandle, room: &str, peer: &str) {
     {
         return; // listed by now — the gate read a list a moment older
     }
-    let mut last = HELD_WOKE_AT
+    let now = Instant::now();
+    let mut woke = HELD_WOKE_AT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !held_wake_due(*last, Instant::now()) {
+    if !held_wake_due(&woke, now) {
         return;
     }
-    *last = Some(Instant::now());
-    drop(last);
+    woke.retain(|at| now.saturating_duration_since(*at) < HELD_WAKE_WINDOW);
+    woke.push(now);
+    drop(woke);
     crate::swarm::wake_heartbeat(app);
 }
 
@@ -1708,6 +1877,46 @@ mod tests {
         assert!(!service.direct_open("12D3KooWpal"));
     }
 
+    /// 0.22.0 (a review's finding): what a member is called reaches the
+    /// window with nothing that shows no character of itself. The core
+    /// filters a name its own way, and the Hangul fillers, the variation
+    /// selectors and the tag characters get through it; here they go too,
+    /// by the rule a name is registered under
+    /// ([`crate::chat::is_invisible_char`]) — in a list, they make two names
+    /// look one.
+    #[test]
+    fn a_members_name_reaches_the_window_without_what_shows_nothing() {
+        let member = |name: &str| {
+            HumanMember::from(MemberInfo {
+                peer: "12D3KooWpal".to_owned(),
+                name: name.to_owned(),
+            })
+        };
+        for hidden in [
+            '\u{115F}',  // Hangul choseong filler: a blank that counts as a letter
+            '\u{3164}',  // Hangul filler: the same
+            '\u{FE0F}',  // variation selector
+            '\u{E0020}', // a tag character: text that displays as nothing
+            '\u{202E}',  // a text-direction override — the core's own filter takes these too
+            '\u{00AD}',  // a soft hyphen: the same
+        ] {
+            assert_eq!(
+                member(&format!("Ig{hidden}or")).name,
+                "Igor",
+                "U+{:04X}",
+                hidden as u32
+            );
+        }
+        // A blank at the edge leaves no blank of the ordinary kind behind.
+        assert_eq!(member("Igor \u{E0100}").name, "Igor");
+        assert_eq!(member("Zoë").name, "Zoë", "a letter is a letter");
+        assert_eq!(
+            member("Ig\u{3164}or").peer,
+            "12D3KooWpal",
+            "the id is not a name"
+        );
+    }
+
     /// ADR-019: `select!` builds every branch's future before it checks the
     /// precondition — a branch that is off must still be safe to build. (The
     /// live run of 2026-11-29 found the recheck branch unwrapping a deadline
@@ -1914,23 +2123,264 @@ mod tests {
     }
 
     /// 0.22.0: a held direct message wakes the reading of the account's
-    /// list at once — the first one, and then never two inside five
-    /// seconds, whatever comes.
+    /// list at once — the first one, then never two inside five seconds,
+    /// and never more than three in three minutes, whatever comes (a
+    /// review's finding: twelve a minute could be kept up for good).
     #[test]
-    fn a_held_direct_message_wakes_the_list_at_once_and_never_twice_in_five_seconds() {
+    fn a_held_direct_message_wakes_the_list_at_once_never_twice_in_five_seconds_and_three_a_window_at_the_most()
+     {
         assert_eq!(HELD_WAKE_EVERY, Duration::from_secs(5));
+        assert_eq!(HELD_WAKE_BURST, 3);
+        assert_eq!(HELD_WAKE_WINDOW, Duration::from_secs(3 * 60));
         let now = Instant::now();
-        assert!(held_wake_due(None, now), "the first, at once");
-        assert!(!held_wake_due(Some(now), now));
+        let s = |secs: u64| Duration::from_secs(secs);
+        assert!(held_wake_due(&[], now), "the first, at once");
+        assert!(!held_wake_due(&[now], now));
         assert!(!held_wake_due(
-            Some(now),
-            now + Duration::from_secs(5) - Duration::from_millis(1)
+            &[now],
+            now + s(5) - Duration::from_millis(1)
         ));
         assert!(
-            held_wake_due(Some(now), now + Duration::from_secs(5)),
+            held_wake_due(&[now], now + s(5)),
             "five seconds, to the millisecond"
         );
-        assert!(held_wake_due(Some(now - Duration::from_secs(600)), now));
+        // Three in the window: the fourth waits for the first to grow older
+        // than the window — to the millisecond.
+        let three = [now, now + s(5), now + s(10)];
+        assert!(
+            !held_wake_due(&three, now + s(15)),
+            "three went out: the fourth waits"
+        );
+        assert!(!held_wake_due(
+            &three,
+            now + s(180) - Duration::from_millis(1)
+        ));
+        assert!(
+            held_wake_due(&three, now + s(180)),
+            "the first is three minutes old: one more may go"
+        );
+        assert!(
+            held_wake_due(&three, now + s(600)),
+            "long after: a first one again"
+        );
+    }
+
+    /// 0.22.0 (two reviews' findings): the node is asked about its members
+    /// once per node, only once it has been up a minute
+    /// ([`RECONCILE_NODE_AGE`]; the rule itself is
+    /// `the_ask_waits_for_the_node_to_have_been_up_a_minute`'s), and only
+    /// off a list that speaks of the node's room — never off a read, nor
+    /// off a number of reads. The ask is the arm's alone: a node's
+    /// coming-up asks nothing.
+    #[test]
+    fn the_node_is_asked_about_its_members_once_per_node_and_only_after_a_read() {
+        let code = include_str!("human_chat.rs")
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap();
+        let ask = "let _ = handle.cmd_tx.send(Command::Reconcile).await;";
+        for said in [
+            "pub(crate) fn reconcile(app: &AppHandle) {",
+            "if !the_list_speaks_of(room.as_deref(), &services.account_directory) {",
+            "let _ = services.human_chat.send(Ctrl::Reconcile);",
+        ] {
+            assert!(
+                code.contains(said),
+                "the chat's own code no longer says: {said}"
+            );
+        }
+        // The node is asked in ONE place — the arm — and nowhere before it:
+        // a node's coming-up asks nothing.
+        let (before, arm) = code.split_once("Ctrl::Reconcile => {").expect("the arm");
+        assert_eq!(code.matches(ask).count(), 1, "asked in one place");
+        assert_eq!(arm.matches(ask).count(), 1, "and it is the arm's");
+        assert!(
+            !before.contains(ask),
+            "asked nowhere before the arm: not at a node's coming-up"
+        );
+        // Off the node's AGE, by the pure rule — never off a count of reads;
+        // only off a list that speaks of the node's room.
+        assert!(arm.contains("&& reconcile_is_due("));
+        assert!(arm.contains("&& the_list_speaks_of("));
+        assert!(code.contains("now.saturating_duration_since(up) >= RECONCILE_NODE_AGE"));
+        assert!(
+            !code.contains("reconcile_reads") && !code.contains("RECONCILE_AFTER_READS"),
+            "no count of reads is kept any more"
+        );
+        // Once per node: asked is set in one place alone, and both it and
+        // the coming-up start over at a join (the two together) and again
+        // at a node's coming-up, where the coming-up itself is written down.
+        assert_eq!(code.matches("reconciled = true;").count(), 1);
+        assert_eq!(code.matches("reconciled = false;").count(), 3);
+        assert_eq!(code.matches("node_up_at = None;").count(), 1);
+        assert_eq!(
+            code.matches("node_up_at = Some(tokio::time::Instant::now());")
+                .count(),
+            1
+        );
+        let join = code.split_once("Ctrl::Join => {").expect("the join arm").1;
+        assert!(
+            join.contains("reconciled = false;\n                        node_up_at = None;"),
+            "a join starts both over"
+        );
+        assert!(
+            code.contains(
+                "reconciled = false;\n                                \
+                 node_up_at = Some(tokio::time::Instant::now());"
+            ),
+            "a node's coming-up starts both over"
+        );
+    }
+
+    /// 0.22.0 (two reviews' findings): the ask waits for the node's AGE —
+    /// no node up: never; up for less than a minute: not yet; up for the
+    /// minute: due; asked already: never again for that node.
+    #[test]
+    fn the_ask_waits_for_the_node_to_have_been_up_a_minute() {
+        assert_eq!(RECONCILE_NODE_AGE, Duration::from_secs(60));
+        let up = tokio::time::Instant::now();
+        assert!(!reconcile_is_due(None, up, false), "no node is up");
+        assert!(
+            !reconcile_is_due(Some(up), up, false),
+            "the instant it came up"
+        );
+        assert!(
+            !reconcile_is_due(Some(up), up + Duration::from_millis(59_999), false),
+            "up 59.999 s: not yet"
+        );
+        assert!(
+            reconcile_is_due(Some(up), up + Duration::from_secs(60), false),
+            "up 60 s: due"
+        );
+        assert!(
+            reconcile_is_due(Some(up), up + Duration::from_secs(600), false),
+            "long after: still due, nobody asked"
+        );
+        assert!(
+            !reconcile_is_due(Some(up), up + Duration::from_secs(60), true),
+            "already asked: once per node"
+        );
+        // Asked of a moment before the node came up (a clock that moved):
+        // not yet, and no panic.
+        assert!(!reconcile_is_due(
+            Some(up + Duration::from_secs(1)),
+            up,
+            false
+        ));
+    }
+
+    /// 0.22.0 (a review's finding): the list is asked of a node's members
+    /// only while it is young enough to SEAT A BROWSER — read inside ten
+    /// minutes, by this computer's own clock, which is the gate's own rule.
+    /// Through an outage of the account server the last list stays read,
+    /// but past that age it admits no browser: a node that came up late in
+    /// the outage, asked off it, put out every browser of the room — and one
+    /// put out does not sit down again while its target is unchanged.
+    #[test]
+    fn the_list_is_asked_of_a_nodes_members_only_while_it_is_young_enough_for_a_browser() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let room = ACCOUNT_ROOM;
+        let row = |room: &str| crate::account_directory::AccountMachineDto {
+            installation_id: "a-machine".to_owned(),
+            label: None,
+            last_seen_at_ms: None,
+            signaling_device_id: Some("0000000000000001".to_owned()),
+            is_self: false,
+            room_id: Some(room.to_owned()),
+            chat_peer_id: None,
+            chat_peer_proof: None,
+            app_version: None,
+            update_order: None,
+        };
+        // A directory on a clock the test turns.
+        let ms = Arc::new(AtomicU64::new(0));
+        let start = Instant::now();
+        let told = ms.clone();
+        let directory = AccountDirectory::with_clock(Arc::new(move || {
+            start + Duration::from_millis(told.load(Ordering::SeqCst))
+        }));
+        fn minutes_on(clock: &AtomicU64, minutes: u64, ms_past: u64) {
+            clock.store(minutes * 60_000 + ms_past, Ordering::SeqCst);
+        }
+        assert!(
+            !the_list_speaks_of(Some(room), &directory),
+            "no list read: nobody is put out"
+        );
+        directory.update("me", vec![row(room)], Vec::new());
+        assert!(
+            the_list_speaks_of(Some(room), &directory),
+            "a fresh read speaks of the room"
+        );
+        // Nine minutes and fifty-nine seconds on, still — and ten minutes,
+        // to the millisecond: the gate's own bound.
+        minutes_on(&ms, 9, 59_000);
+        assert!(the_list_speaks_of(Some(room), &directory));
+        minutes_on(&ms, 10, 0);
+        assert!(
+            the_list_speaks_of(Some(room), &directory),
+            "ten minutes, to the millisecond"
+        );
+        // Eleven minutes past the read: the list seats no browser, so it
+        // names nobody to put out — though nobody cleared it.
+        minutes_on(&ms, 11, 0);
+        assert!(
+            !the_list_speaks_of(Some(room), &directory),
+            "eleven minutes past the read"
+        );
+        assert!(directory.read_since_clear(), "still a list that was read");
+        // An answer that could not read the browsers is no re-read: the
+        // list keeps the age it had.
+        directory.update_machines("me", vec![row(room)]);
+        assert!(
+            !the_list_speaks_of(Some(room), &directory),
+            "kept is not re-read"
+        );
+        // Read again: young again.
+        directory.update("me", vec![row(room)], Vec::new());
+        assert!(
+            the_list_speaks_of(Some(room), &directory),
+            "young again after a read"
+        );
+    }
+
+    /// 0.22.0 (the core's implementer, on the first cut): the list is asked
+    /// of a node's members only when it is THAT node's room's — read since
+    /// the last clear, and the server's own word for the room. An empty
+    /// list, one of another room, or none read: nobody is put out.
+    #[test]
+    fn the_list_is_asked_of_a_nodes_members_only_when_it_is_that_nodes_room() {
+        let room = ACCOUNT_ROOM;
+        let row = |room: &str| crate::account_directory::AccountMachineDto {
+            installation_id: "a-machine".to_owned(),
+            label: None,
+            last_seen_at_ms: None,
+            signaling_device_id: Some("0000000000000001".to_owned()),
+            is_self: false,
+            room_id: Some(room.to_owned()),
+            chat_peer_id: None,
+            chat_peer_proof: None,
+            app_version: None,
+            update_order: None,
+        };
+        let directory = AccountDirectory::with_clock(std::sync::Arc::new(Instant::now));
+        assert!(
+            !the_list_speaks_of(None, &directory),
+            "nothing read, no room"
+        );
+        assert!(
+            !the_list_speaks_of(Some(room), &directory),
+            "a room, and no list read"
+        );
+        directory.update("me", vec![row(room)], Vec::new());
+        assert!(the_list_speaks_of(Some(room), &directory));
+        assert!(!the_list_speaks_of(Some("another-room"), &directory));
+        assert!(!the_list_speaks_of(None, &directory));
+        directory.clear();
+        assert!(!the_list_speaks_of(Some(room), &directory), "cleared");
+        // A list that names no room (nobody in it) is no list to ask.
+        directory.update("me", Vec::new(), Vec::new());
+        assert!(!the_list_speaks_of(Some(room), &directory));
     }
 
     /// A chat identity made for a test, in a folder of its own.

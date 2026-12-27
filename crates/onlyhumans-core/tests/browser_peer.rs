@@ -1,10 +1,10 @@
 //! Pin deviation #12 (DeepMulti, the browser client): a listed BROWSER in
 //! the account's room, and what the core does for one.
 //!
-//! The first four tests are the room's own logic, with no node and no wire
+//! The first five tests are the room's own logic, with no node and no wire
 //! (`Rooms` asked directly): the join of a browser that vouches itself with
 //! its chat key (D7), a peer the shell evicts (D8), and a direct message
-//! that arrives before the shell's list has its sender (D4). The last three
+//! that arrives before the shell's list has its sender (D4). The last six
 //! run real nodes over loopback, offline as the other suites are, to see
 //! each of those through the wire and the commands.
 
@@ -12,7 +12,7 @@ use libp2p::PeerId;
 use libp2p::identity::ed25519::Keypair;
 use onlyhumans_core::crypto::{self, Key, RoomCrypto, Sealed};
 use onlyhumans_core::identity::peer_id_of;
-use onlyhumans_core::net::{Command, NodeConfig, NodeEvent, spawn};
+use onlyhumans_core::net::{Command, NodeConfig, NodeEvent, NodeHandle, spawn};
 use onlyhumans_core::rooms::{
     DM_FRAME_MAX_B64, DM_HOLD, DmGate, DmHeld, Envelope, JOIN_REFUSED, JoinGate, JoinVoucher, Role,
     RoomEvent, Rooms, VoucherSigner, effective_gk, join_voucher_message,
@@ -919,11 +919,18 @@ fn identity_key(dir: &std::path::Path, seed: u8) -> Keypair {
     keypair.try_into_ed25519().unwrap()
 }
 
-/// An offline node of the "studio" word room. It founds the room when no
-/// host is given, and joins `room_host` when one is.
+/// An offline node of the "studio" word room, in a data directory of its
+/// own. It founds the room when no host is given, and joins `room_host`
+/// when one is.
 fn offline(name: &str, room_host: Option<String>) -> NodeConfig {
+    offline_in(name, temp_dir(name), room_host)
+}
+
+/// The same node with its data directory given — one started AGAIN where
+/// another stopped.
+fn offline_in(name: &str, dir: PathBuf, room_host: Option<String>) -> NodeConfig {
     NodeConfig {
-        data_dir: temp_dir(name),
+        data_dir: dir,
         offline: true,
         assume_host: room_host.is_none(),
         room_host,
@@ -932,6 +939,47 @@ fn offline(name: &str, room_host: Option<String>) -> NodeConfig {
         gk: Some([31u8; 32]),
         ..Default::default()
     }
+}
+
+/// Stop a node, and wait until it is gone: its task ended — its events are
+/// over — so its ports and its store are released, and it can be started
+/// again on the same data.
+async fn stop(node: &NodeHandle, rx: &mut mpsc::UnboundedReceiver<NodeEvent>) {
+    node.cmd_tx.send(Command::Shutdown).await.unwrap();
+    while (rx.recv().await).is_some() {}
+}
+
+/// The first member list a node that just started tells, sorted.
+async fn first_members(
+    rx: &mut mpsc::UnboundedReceiver<NodeEvent>,
+    within: Duration,
+) -> Vec<String> {
+    match next_event(rx, within, |event| {
+        matches!(event, NodeEvent::MembersChanged { .. })
+    })
+    .await
+    {
+        NodeEvent::MembersChanged { members, .. } => {
+            let mut peers: Vec<String> = members.into_iter().map(|m| m.peer).collect();
+            peers.sort();
+            peers
+        }
+        event => panic!("the member list, got {event:?}"),
+    }
+}
+
+/// The contacts saved in `dir`, sorted: whom a node started there is a
+/// member with again. The node there must have stopped.
+fn contacts_in(dir: &std::path::Path) -> Vec<String> {
+    let store = onlyhumans_core::store::Store::open(dir).unwrap();
+    let mut peers: Vec<String> = store
+        .contacts()
+        .unwrap()
+        .into_iter()
+        .map(|contact| contact.peer_id)
+        .collect();
+    peers.sort();
+    peers
 }
 
 /// The next event `is` accepts (the others are stepped over).
@@ -1301,6 +1349,157 @@ async fn an_evicted_peer_s_frames_are_dropped_through_the_wire_and_nothing_more_
     );
 }
 
+/// Pin deviation #12 through the wire: a seated member the computer's DM
+/// gate does not admit — a browser the account put out while this computer
+/// was off, seated again from its contact until a reconcile — is mailed
+/// nothing of the room: no line, no clear, no rotation, while the member the
+/// gate admits still is; and the moment the gate admits it again it is
+/// mailed again. It keeps its seat throughout — that is the reconcile's to
+/// take, and the reconcile takes it as before.
+#[tokio::test]
+async fn a_seated_member_the_gate_refuses_is_mailed_nothing_of_the_room() {
+    let listed: Arc<Mutex<Browsers>> = Default::default();
+    let room = onlyhumans_core::rooms::global_room_hex(&node_gk());
+    // (A list is this room's or it vouches nobody.)
+    listed.lock().unwrap().room = room.clone();
+    let admitted: Arc<Mutex<Vec<PeerId>>> = Default::default();
+    // A: the computer. Its join gate is the account's list; its DM gate is
+    // the shell's live list in miniature — the gate every fan-out asks.
+    let (a_tx, mut a_rx) = mpsc::unbounded_channel();
+    let mut cfg = offline("fanout-host", None);
+    let a_key = identity_key(&cfg.data_dir, 95);
+    cfg.join_gate = Some(d7_gate(listed.clone(), &room));
+    cfg.voucher_signer = Some(self_vouching(a_key));
+    cfg.dm_gate = Some(dm_gate_of(admitted.clone()));
+    let a = spawn(cfg, a_tx).await.unwrap();
+    let a_addr = listening_quic(&mut a_rx).await;
+    assert_eq!(main_room(&mut a_rx).await, room);
+    // B: seated, and refused by A's gate. C: seated, and admitted.
+    let (b_tx, mut b_rx) = mpsc::unbounded_channel();
+    let mut cfg = offline("fanout-refused", Some(a.peer_id.to_string()));
+    let b_key = identity_key(&cfg.data_dir, 96);
+    cfg.voucher_signer = Some(self_vouching(b_key));
+    let b = spawn(cfg, b_tx).await.unwrap();
+    let (c_tx, mut c_rx) = mpsc::unbounded_channel();
+    let mut cfg = offline("fanout-admitted", Some(a.peer_id.to_string()));
+    let c_key = identity_key(&cfg.data_dir, 97);
+    cfg.voucher_signer = Some(self_vouching(c_key));
+    let c = spawn(cfg, c_tx).await.unwrap();
+    listed.lock().unwrap().guests = [b.peer_id.to_string(), c.peer_id.to_string()].into();
+    admitted.lock().unwrap().push(c.peer_id);
+    // Addresses are captured before any waiter steps over the events: a
+    // listening event never repeats.
+    let c_addr = listening_quic(&mut c_rx).await;
+    let _ = listening_quic(&mut b_rx).await;
+    for node in [&b, &c] {
+        node.cmd_tx
+            .send(Command::Dial {
+                addr: a_addr.parse().unwrap(),
+            })
+            .await
+            .unwrap();
+    }
+    b.cmd_tx
+        .send(Command::Dial {
+            addr: format!("{c_addr}/p2p/{}", c.peer_id).parse().unwrap(),
+        })
+        .await
+        .unwrap();
+    let mut all: Vec<String> = [a.peer_id, b.peer_id, c.peer_id]
+        .iter()
+        .map(|peer| peer.to_string())
+        .collect();
+    all.sort();
+    wait_members(&mut a_rx, &all, secs(60)).await;
+    wait_members(&mut b_rx, &all, secs(60)).await;
+    wait_members(&mut c_rx, &all, secs(60)).await;
+    let a_id = a.peer_id.to_string();
+    let is_line = |event: &NodeEvent| matches!(event, NodeEvent::Message { .. });
+    let is_wipe = |event: &NodeEvent| matches!(event, NodeEvent::MessagesCleared { .. });
+    let is_turn = |event: &NodeEvent| matches!(event, NodeEvent::Rotated { .. });
+    let line = |text: &str| Command::SendMessage {
+        room: room.clone(),
+        text: text.to_owned(),
+    };
+
+    // A's line reaches C — and not B, seated though B is.
+    a.cmd_tx.send(line("first")).await.unwrap();
+    let (sender, body) = next_line(&mut c_rx, secs(30)).await;
+    assert_eq!(
+        (sender.as_str(), body.as_str()),
+        (a_id.as_str(), "first"),
+        "the admitted member"
+    );
+    assert!(
+        none_comes(&mut b_rx, secs(4), is_line).await,
+        "the member the gate refuses is mailed no line"
+    );
+    // Admitted again: mailed again — the gate is asked anew, and no seat
+    // was taken.
+    admitted.lock().unwrap().push(b.peer_id);
+    a.cmd_tx.send(line("again")).await.unwrap();
+    let (sender, body) = next_line(&mut b_rx, secs(30)).await;
+    assert_eq!(
+        (sender.as_str(), body.as_str()),
+        (a_id.as_str(), "again"),
+        "mailed again once admitted"
+    );
+    let _ = next_line(&mut c_rx, secs(30)).await;
+
+    // Refused once more: a clear and a rotation reach C, and not B.
+    admitted.lock().unwrap().retain(|peer| peer != &b.peer_id);
+    a.cmd_tx.send(Command::ClearHistory).await.unwrap();
+    next_event(&mut c_rx, secs(30), is_wipe).await;
+    assert!(
+        none_comes(&mut b_rx, secs(4), is_wipe).await,
+        "the member the gate refuses is mailed no clear"
+    );
+    a.cmd_tx.send(Command::Rotate).await.unwrap();
+    next_event(&mut c_rx, secs(30), is_turn).await;
+    assert!(
+        none_comes(&mut b_rx, secs(4), is_turn).await,
+        "the member the gate refuses is mailed no rotation"
+    );
+
+    // All the while B kept its seat at A — and ONE reconcile takes it, as
+    // before; C stays, and is still mailed.
+    a.cmd_tx.send(Command::RequestState).await.unwrap();
+    let seated = |members: &[onlyhumans_core::rooms::MemberInfo]| members.len() == 3;
+    next_event(
+        &mut a_rx,
+        secs(10),
+        |event| matches!(event, NodeEvent::MembersChanged { members, .. } if seated(members)),
+    )
+    .await;
+    a.cmd_tx.send(Command::Reconcile).await.unwrap();
+    let b_id = b.peer_id.to_string();
+    let without_b = |members: &[onlyhumans_core::rooms::MemberInfo]| {
+        members.len() == 2 && members.iter().all(|m| m.peer != b_id)
+    };
+    next_event(
+        &mut a_rx,
+        secs(10),
+        |event| matches!(event, NodeEvent::MembersChanged { members, .. } if without_b(members)),
+    )
+    .await;
+    next_event(
+        &mut c_rx,
+        secs(10),
+        |event| matches!(event, NodeEvent::MembersChanged { members, .. } if without_b(members)),
+    )
+    .await;
+    a.cmd_tx.send(line("still here")).await.unwrap();
+    let (sender, body) = next_line(&mut c_rx, secs(30)).await;
+    assert_eq!(
+        (sender.as_str(), body.as_str()),
+        (a_id.as_str(), "still here"),
+        "the admitted member is mailed as before"
+    );
+    stop(&a, &mut a_rx).await;
+    stop(&b, &mut b_rx).await;
+    stop(&c, &mut c_rx).await;
+}
+
 /// D4 through the wire: a browser opens the conversation and types its
 /// first line before the computer's list has it. The computer shows
 /// nothing yet — and loses nothing: told that an envelope is held, the
@@ -1435,4 +1634,136 @@ async fn a_held_first_private_line_is_answered_by_a_recheck_through_the_wire() {
         (browser_id.to_string().as_str(), "and again")
     );
     assert_eq!(told.lock().unwrap().len(), 2, "nothing held since");
+}
+
+/// An evicted peer does not come back with a restart. The members are
+/// rebuilt from the saved contacts at every start, so its contact goes with
+/// its seat: the node is stopped and started again from the same data dir,
+/// and its list is itself alone.
+#[tokio::test]
+async fn an_evicted_peer_is_no_member_after_a_restart_from_the_same_data_dir() {
+    let (a_tx, mut a_rx) = mpsc::unbounded_channel();
+    let cfg = offline("evict-host", None);
+    let dir = cfg.data_dir.clone();
+    let _ = identity_key(&dir, 70);
+    let a = spawn(cfg, a_tx).await.unwrap();
+    let a_addr = listening_quic(&mut a_rx).await;
+    let room = main_room(&mut a_rx).await;
+    let (b_tx, mut b_rx) = mpsc::unbounded_channel();
+    let cfg = offline("evict-guest", Some(a.peer_id.to_string()));
+    let _ = identity_key(&cfg.data_dir, 71);
+    let b = spawn(cfg, b_tx).await.unwrap();
+    b.cmd_tx
+        .send(Command::Dial {
+            addr: a_addr.parse().unwrap(),
+        })
+        .await
+        .unwrap();
+    next_event(&mut b_rx, secs(30), is_seated).await;
+    let (a_id, b_id) = (a.peer_id.to_string(), b.peer_id.to_string());
+    wait_members(&mut a_rx, &[a_id.clone(), b_id.clone()], secs(30)).await;
+
+    // Put out — and the node stopped, so its store can be read.
+    a.cmd_tx
+        .send(Command::Evict { peer: b_id.clone() })
+        .await
+        .unwrap();
+    wait_members(&mut a_rx, std::slice::from_ref(&a_id), secs(10)).await;
+    stop(&a, &mut a_rx).await;
+    assert!(
+        !contacts_in(&dir).contains(&b_id),
+        "the contact went with the seat"
+    );
+
+    // Started again from the same data dir: itself alone.
+    let (a2_tx, mut a2_rx) = mpsc::unbounded_channel();
+    let a2 = spawn(offline_in("evict-host", dir, None), a2_tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        a2.peer_id, a.peer_id,
+        "the same data dir, the same identity"
+    );
+    assert_eq!(main_room(&mut a2_rx).await, room);
+    assert_eq!(
+        first_members(&mut a2_rx, secs(30)).await,
+        [a_id],
+        "the evicted peer is not seated again"
+    );
+    stop(&a2, &mut a2_rx).await;
+    stop(&b, &mut b_rx).await;
+}
+
+/// A peer the account unlisted while this computer was off is put out at
+/// the start. The members are rebuilt from the saved contacts, so it is
+/// seated again by them — until the shell has read the account's list and
+/// sends ONE reconcile: the node asks its gate of every member, and the one
+/// the gate does not admit leaves, contact and all, and the next start seats
+/// it no more.
+#[tokio::test]
+async fn a_reconcile_after_a_start_puts_out_the_members_the_gate_does_not_admit() {
+    let (a_tx, mut a_rx) = mpsc::unbounded_channel();
+    let cfg = offline("reconcile-host", None);
+    let dir = cfg.data_dir.clone();
+    let _ = identity_key(&dir, 72);
+    let a = spawn(cfg, a_tx).await.unwrap();
+    let a_addr = listening_quic(&mut a_rx).await;
+    let room = main_room(&mut a_rx).await;
+    let (b_tx, mut b_rx) = mpsc::unbounded_channel();
+    let cfg = offline("unlisted", Some(a.peer_id.to_string()));
+    let _ = identity_key(&cfg.data_dir, 73);
+    let b = spawn(cfg, b_tx).await.unwrap();
+    b.cmd_tx
+        .send(Command::Dial {
+            addr: a_addr.parse().unwrap(),
+        })
+        .await
+        .unwrap();
+    next_event(&mut b_rx, secs(30), is_seated).await;
+    let (a_id, b_id) = (a.peer_id.to_string(), b.peer_id.to_string());
+    let mut both = vec![a_id.clone(), b_id.clone()];
+    both.sort();
+    wait_members(&mut a_rx, &both, secs(30)).await;
+    // Both stopped; the account's list loses the peer meanwhile.
+    stop(&a, &mut a_rx).await;
+    stop(&b, &mut b_rx).await;
+
+    // Started again, the list not read yet — the gate admits nobody: the
+    // peer is seated again, from its contact.
+    let (a2_tx, mut a2_rx) = mpsc::unbounded_channel();
+    let mut cfg = offline_in("reconcile-host", dir.clone(), None);
+    cfg.dm_gate = Some(admitting(&[]));
+    let a2 = spawn(cfg, a2_tx).await.unwrap();
+    assert_eq!(main_room(&mut a2_rx).await, room);
+    assert_eq!(
+        first_members(&mut a2_rx, secs(30)).await,
+        both,
+        "seated again from the contacts"
+    );
+
+    // The list was read, and has not the peer: ONE reconcile puts it out.
+    a2.cmd_tx.send(Command::Reconcile).await.unwrap();
+    assert_eq!(
+        first_members(&mut a2_rx, secs(10)).await,
+        std::slice::from_ref(&a_id),
+        "the gate does not admit it"
+    );
+    stop(&a2, &mut a2_rx).await;
+    assert!(
+        !contacts_in(&dir).contains(&b_id),
+        "its contact went with it"
+    );
+
+    // And the next start seats it no more.
+    let (a3_tx, mut a3_rx) = mpsc::unbounded_channel();
+    let a3 = spawn(offline_in("reconcile-host", dir, None), a3_tx)
+        .await
+        .unwrap();
+    assert_eq!(main_room(&mut a3_rx).await, room);
+    assert_eq!(
+        first_members(&mut a3_rx, secs(30)).await,
+        [a_id],
+        "not seated again"
+    );
+    stop(&a3, &mut a3_rx).await;
 }

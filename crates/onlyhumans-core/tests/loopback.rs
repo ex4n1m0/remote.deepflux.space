@@ -86,6 +86,18 @@ async fn wait_clear(rx: &mut mpsc::UnboundedReceiver<NodeEvent>) {
     }
 }
 
+/// The opposite of [`wait_clear`]: for two seconds, whatever else arrives,
+/// no clear may.
+async fn no_clear(rx: &mut mpsc::UnboundedReceiver<NodeEvent>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+        assert!(
+            !matches!(ev, NodeEvent::MessagesCleared { .. }),
+            "a member's clear must not reach the others"
+        );
+    }
+}
+
 #[tokio::test]
 async fn three_nodes_one_room_full_lifecycle() {
     // Node A: founding host.
@@ -337,7 +349,9 @@ async fn three_nodes_one_room_full_lifecycle() {
         assert_eq!(dm_rows, 0, "dm rows must never be persisted ({name})");
     }
 
-    // --- Anyone can clear the room history for everyone ---
+    // --- The host alone can clear the room history for everyone (0.22.0, a
+    //     review's finding: nothing in the app sends a clear, and a listed
+    //     browser could have wiped every machine's store) ---
     let msg_count = |name: &str| {
         let st = Store::open(&temp_path(name)).unwrap();
         st.messages(&room_hex, 500).unwrap().len()
@@ -346,8 +360,18 @@ async fn three_nodes_one_room_full_lifecycle() {
         msg_count("a") > 0 && msg_count("b") > 0 && msg_count("c") > 0,
         "all three must have history before the clear"
     );
+    // A member's clear is refused by the host: it reaches nobody else, and
+    // the others' stores stay as they were.
     b.cmd_tx.send(Command::ClearHistory).await.unwrap();
-    wait_clear(&mut a_rx).await;
+    no_clear(&mut a_rx).await;
+    no_clear(&mut c_rx).await;
+    assert!(
+        msg_count("a") > 0 && msg_count("c") > 0,
+        "a member's clear must leave the others' stores alone"
+    );
+    // The host's clear reaches everyone.
+    a.cmd_tx.send(Command::ClearHistory).await.unwrap();
+    wait_clear(&mut b_rx).await;
     wait_clear(&mut c_rx).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(msg_count("a"), 0, "A's store must be wiped");

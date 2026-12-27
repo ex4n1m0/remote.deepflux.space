@@ -3345,6 +3345,10 @@ fn browsers_reach_the_node(app: &AppHandle) {
         crate::human_chat::evict(app, &peer);
     }
     crate::human_chat::recheck(app);
+    // 0.22.0 (a review's finding): a member the node restored from its
+    // saved contacts that the list no longer names goes out too — asked of
+    // the node once per node; off a cleared list it asks nobody.
+    crate::human_chat::reconcile(app);
 }
 
 /// This installation's id — what its chat identity proves it belongs to

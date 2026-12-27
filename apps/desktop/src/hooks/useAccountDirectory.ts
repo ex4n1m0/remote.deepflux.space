@@ -31,34 +31,37 @@ export function useAccountDirectory(): AccountDirectoryBinding {
     let unlistenMachines: (() => void) | null = null;
     let unlistenBrowsers: (() => void) | null = null;
     void (async () => {
-      try {
-        setMachines(await api.accountDirectoryMachines());
-        setLoaded(true);
-      } catch {
-        /* jsdom/tests: no Tauri bridge — the poller push still feeds us */
-      }
+      // The ear first, then the pull (0.22.0, a review's finding): a push
+      // that lands between the two was missed, and the list stood as the
+      // pull read it until the next one — up to a minute.
       try {
         unlistenMachines = await listen<AccountMachine[]>(ACCOUNT_DIRECTORY_EVENT, (event) => {
           setMachines(event.payload);
           setLoaded(true);
         });
       } catch {
-        /* same — the pull above already ran where it could */
+        /* jsdom/tests: no Tauri bridge — the pull below still runs where it can */
+      }
+      try {
+        setMachines(await api.accountDirectoryMachines());
+        setLoaded(true);
+      } catch {
+        /* jsdom/tests: no Tauri bridge — the poller push still feeds us */
       }
       // The browsers, after the machines: their pull and their ear are each
       // their own, so where there is no bridge (jsdom/tests) the machines'
       // path runs exactly as it did.
       try {
-        setBrowsers(await api.accountDirectoryBrowsers());
-      } catch {
-        /* jsdom/tests: no Tauri bridge — the poller push still feeds us */
-      }
-      try {
         unlistenBrowsers = await listen<AccountBrowser[]>(ACCOUNT_BROWSERS_EVENT, (event) => {
           setBrowsers(event.payload);
         });
       } catch {
-        /* same — the pull above already ran where it could */
+        /* jsdom/tests: no Tauri bridge — the pull below still runs where it can */
+      }
+      try {
+        setBrowsers(await api.accountDirectoryBrowsers());
+      } catch {
+        /* jsdom/tests: no Tauri bridge — the poller push still feeds us */
       }
     })();
     return () => {

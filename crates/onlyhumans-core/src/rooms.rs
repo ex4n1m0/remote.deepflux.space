@@ -132,21 +132,24 @@ pub type JoinGate = std::sync::Arc<dyn Fn(&[u8; 32], &str) -> bool + Send + Sync
 /// `peer` may talk to this node in a DIRECT message at all. The shell
 /// decides (a machine of its room, vouched when it joined); it is asked
 /// before an invite or a frame is looked at, so anyone else is answered
-/// nothing at all.
+/// nothing at all. Pin deviation #12: it is asked of a line or a clear of
+/// the ROOM too, and of every member's seat after a start
+/// ([`Rooms::unadmitted_members`]).
 pub type DmGate = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// Pin deviation #12: told, on the node's own task, each time a direct-message
-/// envelope of an identity the DM gate does not admit is HELD rather than
-/// dropped ([`Rooms::replay_held`]) — with that chat identity, base58. The
-/// shell reads its directory again when it hears this: the sender is usually
-/// one its list has not caught up with yet. It must not block.
+/// Pin deviation #12: told, on the node's own task, each time an envelope —
+/// a direct message's, or a line of the room's — of an identity the DM gate
+/// does not admit is HELD rather than dropped ([`Rooms::replay_held`]) — with
+/// that chat identity, base58. The shell reads its directory again when it
+/// hears this: the sender is usually one its list has not caught up with yet.
+/// It must not block.
 pub type DmHeld = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Pin deviation #11: the largest direct-message frame this node opens, as
 /// base64 (the shell sends at most 8 KiB of text in one).
 pub const DM_FRAME_MAX_B64: usize = 64 * 1024;
 
-/// Pin deviation #12: how long a held direct-message envelope waits for its
+/// Pin deviation #12: how long a held envelope waits for its
 /// sender to be admitted, from the moment it arrived.
 pub const DM_HOLD: Duration = Duration::from_secs(90);
 /// Pin deviation #12: at most this many envelopes are held for one sender —
@@ -219,9 +222,9 @@ pub struct DmRoom {
     seen_seq: u64,
 }
 
-/// Pin deviation #12: a direct-message envelope that arrived from an
-/// identity the DM gate did not admit, kept for [`Rooms::replay_held`] in
-/// the order everything was held.
+/// Pin deviation #12: an envelope — a direct message's, or a line of the
+/// room's — that arrived from an identity the DM gate did not admit, kept for
+/// [`Rooms::replay_held`] in the order everything was held.
 struct HeldDm {
     from: PeerId,
     envelope: Envelope,
@@ -261,8 +264,9 @@ pub struct Rooms {
     /// first — no longer of the room by its list ([`Rooms::evict`]). Their
     /// later chat frames are dropped; bounded at [`EVICTED_MAX`].
     evicted: VecDeque<String>,
-    /// Pin deviation #12: direct-message envelopes held for senders the
-    /// DM gate did not admit when they arrived ([`Rooms::replay_held`]).
+    /// Pin deviation #12: envelopes held for senders the DM gate did not
+    /// admit when they arrived — direct messages', and lines of the room's
+    /// ([`Rooms::replay_held`]).
     held: Vec<HeldDm>,
     dm_held: Option<DmHeld>,
 }
@@ -404,7 +408,10 @@ impl Rooms {
     }
 
     /// Pin deviation #11: may this chat identity talk to us in a direct
-    /// message? Without a gate (the source's rule): anyone.
+    /// message? Pin deviation #12: may it talk to us AT ALL — a line or a
+    /// clear of the room is admitted by it too, and a member's seat is
+    /// weighed by it ([`Rooms::unadmitted_members`]). Without a gate (the
+    /// source's rule): anyone.
     fn dm_allowed(&self, peer: &PeerId) -> bool {
         self.dm_gate
             .as_ref()
@@ -961,6 +968,15 @@ impl Rooms {
                 if frame.room_id_hex != self.room_hex {
                     return out;
                 }
+                // Pin deviation #12: the list is the host's to tell, and by
+                // the transport's peer — not by the seal. The room key is
+                // shared and a browser holds it now, so any member may seal
+                // a list. Not seated, there is no list of ours to move.
+                // Asked before the frame is opened: a list refused claims
+                // no sequence number of the host's.
+                if self.room.as_ref().is_none_or(|st| st.host != from) {
+                    return out;
+                }
                 let room_hex = frame.room_id_hex.clone();
                 match self.open_frame(&frame, crypto::kinds::MEMBERS) {
                     Ok((body, _, _)) => match serde_json::from_slice::<MembersPayload>(&body) {
@@ -987,15 +1003,18 @@ impl Rooms {
                 let is_dm = room_hex != self.room_hex;
                 // Pin deviation #11: a direct message from an identity the
                 // shell does not allow is not looked at — and not answered.
-                if is_dm && !self.dm_allowed(&from) {
+                // Pin deviation #12: a line of the ROOM from one neither —
+                // the room key is shared and a browser holds it now, and the
+                // gate is what the account's list says.
+                if !self.dm_allowed(&from) {
                     // Pin deviation #12: HELD, not dropped, when it is a frame
-                    // of THIS pair's conversation within the bound — the
-                    // sender is usually one the shell's list has not caught up
-                    // with yet ([`Rooms::replay_held`]). Anything else is
-                    // dropped as before.
-                    if room_hex == self.dm_hex(&from.to_string())
-                        && frame.ct_b64.len() <= DM_FRAME_MAX_B64
-                    {
+                    // of THIS pair's conversation — or of this node's room —
+                    // within the bound: the sender is usually one the shell's
+                    // list has not caught up with yet ([`Rooms::replay_held`]),
+                    // and its first line must not be lost to that. Anything
+                    // else is dropped as before.
+                    let ours = !is_dm || room_hex == self.dm_hex(&from.to_string());
+                    if ours && frame.ct_b64.len() <= DM_FRAME_MAX_B64 {
                         self.hold(from, Envelope::Chat { frame });
                     }
                     return out;
@@ -1005,6 +1024,16 @@ impl Rooms {
                 // a few kibibytes).
                 if is_dm && frame.ct_b64.len() > DM_FRAME_MAX_B64 {
                     out.push(err("dm frame too large"));
+                    return out;
+                }
+                // Pin deviation #12: a line of the room is its sealer's own —
+                // no member relays another's line, so the transport's peer IS
+                // the sender, whatever name the frame carries. The key is
+                // shared, so one member may seal a line in another's name.
+                // Asked before the frame is opened: a refused line claims no
+                // sequence number of the name it borrowed.
+                if !is_dm && frame.sender != from.to_string() {
+                    out.push(err("chat frame not from its sender"));
                     return out;
                 }
                 match self.open_frame(&frame, crypto::kinds::CHAT) {
@@ -1176,6 +1205,17 @@ impl Rooms {
                 if frame.room_id_hex != self.room_hex {
                     return out; // the main room's only (pin deviation #11)
                 }
+                // Pin deviation #12: the transport's peer must be the host
+                // too — the room key is shared and a browser holds it now, so
+                // a seal in the host's name proves nothing. Asked before the
+                // frame is opened: a refused rotation claims no sequence
+                // number of the host's.
+                if let Some(st) = self.room.as_ref()
+                    && st.host != from
+                {
+                    out.push(err("rotation from non-host rejected"));
+                    return out;
+                }
                 let room_hex = frame.room_id_hex.clone();
                 match self.open_frame(&frame, crypto::kinds::ROTATE) {
                     Ok((body, _, sender)) => {
@@ -1209,6 +1249,33 @@ impl Rooms {
             Envelope::Clear { frame } => {
                 if frame.room_id_hex != self.room_hex {
                     return out; // the main room's only (pin deviation #11)
+                }
+                // Pin deviation #12: from a sender the gate admits only — the
+                // room key is shared and a browser holds it now. One it does
+                // not admit wipes nothing here, and is answered nothing.
+                if !self.dm_allowed(&from) {
+                    return out;
+                }
+                // Pin deviation #12: and the host's alone, by TRANSPORT PEER,
+                // as a rotation is — a node seated in no room refuses the
+                // same way. The gate admits any listed talker, a browser
+                // included, and the key is shared: seated, any of them could
+                // seal a Clear under its own name and wipe the history on
+                // every machine. Asked before the frame is opened: a refused
+                // wipe claims no sequence number.
+                if self.room.as_ref().is_none_or(|st| st.host != from) {
+                    out.push(err("clear from non-host rejected"));
+                    return out;
+                }
+                // Pin deviation #12: and its sealer's own, as a line of the
+                // room is — no member wipes the room in another's name,
+                // whatever name the frame carries. Asked before the frame is
+                // opened: a refused wipe claims no sequence number of the
+                // name it borrowed (a huge one there made every later list
+                // and line of that name read as replayed, until a restart).
+                if frame.sender != from.to_string() {
+                    out.push(err("clear frame not from its sender"));
+                    return out;
                 }
                 let room_hex = frame.room_id_hex.clone();
                 match self.open_frame(&frame, crypto::kinds::CLEAR) {
@@ -1529,8 +1596,36 @@ impl Rooms {
         out
     }
 
-    /// Pin deviation #12: how many direct-message envelopes are held right
-    /// now, for senders the DM gate did not admit.
+    /// Pin deviation #12: the members the DM gate does not admit right now —
+    /// what `Command::Reconcile` (net.rs) puts out, each as [`Rooms::evict`]
+    /// does. The members are rebuilt from the saved contacts at every start,
+    /// so a peer the account stopped listing while this computer was off is
+    /// still among them; the gate reads the account's list. Never this node
+    /// itself, never the host it is seated with, and nobody without a gate
+    /// or without a seat.
+    pub fn unadmitted_members(&self) -> Vec<PeerId> {
+        let Some(st) = self.room.as_ref() else {
+            return Vec::new();
+        };
+        st.members
+            .keys()
+            .filter(|peer| peer.as_str() != self.my_id())
+            .filter_map(|peer| peer.parse::<PeerId>().ok())
+            .filter(|peer| *peer != st.host && !self.dm_allowed(peer))
+            .collect()
+    }
+
+    /// Pin deviation #12: does the DM gate admit the chat identity `peer`
+    /// right now — [`Self::unadmitted_members`]'s own rule, asked of the
+    /// node's fan-out too (`net.rs`): a room line, a key rotation and a
+    /// clear are mailed to a seated member the gate admits only. Without a
+    /// gate (the source's rule): anyone.
+    pub(crate) fn gate_admits(&self, peer: &PeerId) -> bool {
+        self.dm_allowed(peer)
+    }
+
+    /// Pin deviation #12: how many envelopes are held right now, for senders
+    /// the DM gate did not admit.
     pub fn held_count(&self) -> usize {
         self.held.len()
     }
@@ -1556,11 +1651,12 @@ impl Rooms {
         out
     }
 
-    /// Pin deviation #12: keep a direct-message envelope of a sender the
-    /// DM gate does not admit, for [`Rooms::replay_held`], instead of
-    /// dropping it as the source does: the sender is usually one the
-    /// shell's list has not caught up with yet (a browser seated a moment
-    /// ago), and its first line must not be lost to that. Nothing older than
+    /// Pin deviation #12: keep a direct-message envelope — or a line of the
+    /// room's — of a sender the DM gate does not admit, for
+    /// [`Rooms::replay_held`], instead of dropping it as the source does:
+    /// the sender is usually one the shell's list has not caught up with yet
+    /// (a browser seated a moment ago), and its first line must not be lost
+    /// to that. Nothing older than
     /// [`DM_HOLD`] is kept, nor more than [`DM_HELD_PER_PEER`] for one
     /// sender or [`DM_HELD_PEERS`] senders — the oldest goes first. The
     /// shell is told ([`DmHeld`]), once per envelope.
@@ -1637,14 +1733,32 @@ fn sanitize_members(list: Vec<MemberInfo>, my_id: &str) -> HashMap<String, Strin
     map
 }
 
-/// Display names: trimmed, 32 chars max, no control characters.
+/// Display names: trimmed, 32 chars max, no control characters, no invisible
+/// ones.
 fn sanitize_name(name: &str) -> String {
     name.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !is_invisible(*c))
         .take(32)
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// Pin deviation #12 (DeepMulti, the browser client): a character that shows
+/// nothing of itself — a soft hyphen, a zero-width space or joiner, a
+/// text-direction control, the byte order mark. In a name it makes two names
+/// look one. (`char::is_invisible_char` is not on the stable toolchain,
+/// 1.100; these are the code points.)
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 /// Wall-clock seed for outgoing sequence numbers: strictly increasing
@@ -2814,5 +2928,532 @@ mod evict_hold_tests {
         admitted.lock().unwrap().push(waiting);
         assert_eq!(mine.replay_held(Instant::now()).len(), 1);
         assert_eq!(mine.held_count(), 0);
+    }
+}
+
+/// Pin deviation #12 (DeepMulti, the browser client): who may move the room.
+/// The room key is shared and a browser holds it now, so a list of members,
+/// a rotation and a clear are taken from the host by TRANSPORT PEER alone, a
+/// clear and a line of the room only from a sender the DM gate admits, and
+/// each only from its own sealer. `Command::Reconcile` (net.rs) asks that
+/// gate of every member after a start (`Rooms::unadmitted_members`).
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn gk() -> Key {
+        [11u8; 32]
+    }
+
+    /// A sequence number far above any a node numbers its own frames with:
+    /// where a forged frame sits, however long the room has run.
+    const FORGED_SEQ: u64 = 9_000_000_000_000;
+
+    fn id(rooms: &Rooms) -> PeerId {
+        rooms.my_id.parse().expect("a peer id")
+    }
+
+    /// A host and two members, `one` and `two`: seated by the host's real
+    /// deliveries, and each told the whole list.
+    fn room() -> (Rooms, Rooms, Rooms) {
+        let mut host = Rooms::new(gk(), PeerId::random().to_string(), "host".into());
+        host.become_host(None, 1);
+        let mut members = ["one", "two"]
+            .map(|name| Rooms::new(gk(), PeerId::random().to_string(), name.to_owned()));
+        for joining in 0..members.len() {
+            members[joining].set_join_target(&id(&host));
+            for event in host.handle(id(&members[joining]), members[joining].join_envelope()) {
+                if let RoomEvent::Send { peer, envelope } = event {
+                    for member in members.iter_mut() {
+                        if id(member) == peer {
+                            member.handle(id(&host), envelope);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for rooms in [&host, &members[0], &members[1]] {
+            assert_eq!(rooms.members().len(), 3, "everyone holds the whole list");
+        }
+        let [one, two] = members;
+        (host, one, two)
+    }
+
+    /// The room's key in a test's hand: what any member holds, and so what
+    /// it may seal.
+    fn key_holder(rooms: &Rooms) -> RoomCrypto {
+        let st = rooms.state().expect("seated");
+        let mut holder = RoomCrypto::from_delivered(st.crypto.room_id, *st.crypto.room_key());
+        holder.epoch = st.crypto.epoch;
+        holder
+    }
+
+    /// What handling said of itself: the contexts of its refusals.
+    fn said(events: &[RoomEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                RoomEvent::ProtocolError { context } => Some(context.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Ids as sorted text — a list has no order of its own.
+    fn listed<T: ToString>(peers: impl IntoIterator<Item = T>) -> Vec<String> {
+        let mut ids: Vec<String> = peers.into_iter().map(|peer| peer.to_string()).collect();
+        ids.sort();
+        ids
+    }
+
+    /// Its member list, sorted.
+    fn roster(rooms: &Rooms) -> Vec<String> {
+        listed(rooms.members().into_iter().map(|member| member.peer))
+    }
+
+    /// `rooms` asks a gate that admits exactly the identities in `admitted`
+    /// at the moment of asking — as the shell's reads its live directory.
+    fn admit_only(rooms: &mut Rooms, admitted: &Arc<Mutex<Vec<PeerId>>>) {
+        let admitted = admitted.clone();
+        rooms.set_dm_gate(Some(Arc::new(move |peer: &str| {
+            admitted
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|allowed| allowed.to_string() == peer)
+        })));
+    }
+
+    /// The list of members is the host's to tell — by the transport's peer,
+    /// not by the seal. A list a member sends, sealed under the room key in
+    /// the host's name or in its own, moves nothing and is answered nothing,
+    /// and — never opened — claims no sequence number of the host's: the very
+    /// frame, come from the host, is applied.
+    #[test]
+    fn a_member_list_is_taken_from_the_host_by_transport_peer_alone() {
+        let (host, mut one, two) = room();
+        let (host_id, one_id, two_id) = (id(&host), id(&one), id(&two));
+        let holder = key_holder(&host);
+        let stranger = PeerId::random();
+        let list = serde_json::to_vec(&MembersPayload {
+            members: [&host_id, &one_id, &stranger]
+                .map(|peer| MemberInfo {
+                    peer: peer.to_string(),
+                    name: String::new(),
+                })
+                .to_vec(),
+        })
+        .unwrap();
+        let seal = |name: &str| holder.seal(name, FORGED_SEQ, crypto::kinds::MEMBERS, &list);
+        let as_host = seal(&host_id.to_string());
+        let as_two = seal(&two_id.to_string());
+        let before = roster(&one);
+
+        // From a member — in the host's name, and in its own: nothing.
+        for frame in [as_host.clone(), as_two] {
+            let events = one.handle(two_id, Envelope::Members { frame });
+            assert!(events.is_empty(), "answered nothing: {events:?}");
+            assert_eq!(roster(&one), before, "its list is not moved");
+        }
+        // The very frame, come from the host: the list.
+        let events = one.handle(host_id, Envelope::Members { frame: as_host });
+        assert!(
+            matches!(events.as_slice(), [RoomEvent::MembersChanged { .. }]),
+            "{events:?}"
+        );
+        assert_eq!(roster(&one), listed([host_id, one_id, stranger]));
+    }
+
+    /// A rotation is the host's by transport peer too. The host's real
+    /// frame, sent by a member, gets the answer it always got and turns no
+    /// epoch — and, never opened, claims no sequence number of the host's:
+    /// come from the host, the same frame turns it.
+    #[test]
+    fn a_rotation_is_taken_from_the_host_by_transport_peer_alone() {
+        let (mut host, mut one, two) = room();
+        let (host_id, two_id) = (id(&host), id(&two));
+        let frame = host.rotate().expect("the host rotates");
+        let epoch = one.state().unwrap().crypto.epoch;
+
+        let events = one.handle(
+            two_id,
+            Envelope::Rotate {
+                frame: frame.clone(),
+            },
+        );
+        assert_eq!(said(&events), ["rotation from non-host rejected"]);
+        assert_eq!(
+            one.state().unwrap().crypto.epoch,
+            epoch,
+            "no rotation of a member's sending lands"
+        );
+
+        let events = one.handle(host_id, Envelope::Rotate { frame });
+        assert!(
+            matches!(
+                events.as_slice(),
+                [RoomEvent::Rotated { new_epoch, .. }] if *new_epoch == epoch + 1
+            ),
+            "{events:?}"
+        );
+        assert_eq!(
+            one.state().unwrap().crypto.room_key(),
+            host.state().unwrap().crypto.room_key(),
+            "the host's key"
+        );
+    }
+
+    /// A clear of the room is taken from an admitted sender only. Whom the
+    /// gate does not admit — the host itself, its list not read yet — wipes
+    /// nothing here, and is answered nothing; listed, its clear wipes.
+    #[test]
+    fn a_clear_is_taken_from_an_admitted_sender_only() {
+        let (mut host, mut one, mut two) = room();
+        let (host_id, two_id) = (id(&host), id(&two));
+        let admitted: Arc<Mutex<Vec<PeerId>>> = Default::default();
+        admit_only(&mut one, &admitted);
+        let clear = host.clear_envelope().expect("hosting");
+
+        assert!(
+            one.handle(
+                host_id,
+                Envelope::Clear {
+                    frame: clear.clone()
+                }
+            )
+            .is_empty(),
+            "not admitted: nothing"
+        );
+        admitted.lock().unwrap().push(host_id);
+        assert!(
+            matches!(
+                one.handle(host_id, Envelope::Clear { frame: clear })
+                    .as_slice(),
+                [RoomEvent::MessagesCleared { .. }]
+            ),
+            "listed: its clear wipes"
+        );
+        let clear = two.clear_envelope().expect("seated");
+        assert!(
+            one.handle(two_id, Envelope::Clear { frame: clear })
+                .is_empty(),
+            "a member the list does not have: nothing"
+        );
+    }
+
+    /// A wipe of the room is its sealer's own, as a line is. The HOST
+    /// sending a Clear sealed in ANOTHER member's name — the key is shared,
+    /// so the host may seal any name too — is refused with a log line, wipes
+    /// nothing, and, never opened, claims no sequence number of the name it
+    /// borrowed. Sealed in a member's name with a huge number, it would have
+    /// made every later line of that member's read as replayed here until
+    /// the node restarted: the member's own next line is still shown. (No
+    /// gate set: only this is at play.)
+    #[test]
+    fn a_clear_must_come_from_its_sender() {
+        let (host, mut one, mut two) = room();
+        let (host_id, one_id, two_id) = (id(&host), id(&one), id(&two));
+        let room_hex = host.room_hex().to_owned();
+        let wipe_as = |name: &PeerId| Envelope::Clear {
+            frame: key_holder(&host).seal(&name.to_string(), FORGED_SEQ, crypto::kinds::CLEAR, b""),
+        };
+        fn seen(rooms: &Rooms, name: &PeerId) -> Option<u64> {
+            rooms
+                .state()
+                .unwrap()
+                .seen_seq
+                .get(&name.to_string())
+                .copied()
+        }
+        // In the other member's name, and in this node's own: the same
+        // refusal. (A number may be here already, from the seating; the
+        // forged wipe must leave it where it is.)
+        for borrowed in [&one_id, &two_id] {
+            let before = seen(&one, borrowed);
+            let events = one.handle(host_id, wipe_as(borrowed));
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, RoomEvent::MessagesCleared { .. })),
+                "wipes nothing: {events:?}"
+            );
+            assert_eq!(said(&events), ["clear frame not from its sender"]);
+            assert_eq!(
+                seen(&one, borrowed),
+                before,
+                "claimed no number of {borrowed}'s"
+            );
+        }
+        // The other member's very next line — numbered far below the forged
+        // wipe.
+        let own = two.seal_chat(&room_hex, b"two's own").expect("seated");
+        assert!(
+            matches!(
+                one.handle(two_id, Envelope::Chat { frame: own }).as_slice(),
+                [RoomEvent::Message { sender, body, .. }]
+                    if sender == &two_id.to_string() && body == b"two's own"
+            ),
+            "a line numbered below the forged wipe: the forged one claimed no number"
+        );
+    }
+
+    /// A wipe of the room is the host's alone, by TRANSPORT PEER — as a
+    /// rotation is. The gate admits any listed talker, a browser included,
+    /// and the room key is shared: seated, any of them could seal a Clear
+    /// under its own name and wipe the history on every machine. A seated
+    /// member's own Clear is refused with a log line and wipes nothing — at
+    /// the host, at another member, and with the gate admitting the sender
+    /// too — and claims no number of the sender's, whose next line is still
+    /// shown. A node seated in no room wipes nothing either. (Nothing
+    /// legitimately sends a Clear but the host.)
+    #[test]
+    fn a_clear_is_the_host_s_alone_whatever_the_gate_says() {
+        let (mut host, mut one, mut two) = room();
+        let (host_id, two_id) = (id(&host), id(&two));
+        let room_hex = host.room_hex().to_owned();
+        let is_wipe = |event: &RoomEvent| matches!(event, RoomEvent::MessagesCleared { .. });
+        let wipe = two.clear_envelope().expect("seated");
+        for (where_, listener) in [("the host", &mut host), ("the other member", &mut one)] {
+            let events = listener.handle(
+                two_id,
+                Envelope::Clear {
+                    frame: wipe.clone(),
+                },
+            );
+            assert!(!events.iter().any(is_wipe), "at {where_}: {events:?}");
+            assert_eq!(
+                said(&events),
+                ["clear from non-host rejected"],
+                "at {where_}"
+            );
+        }
+        // Admitted by the gate — as a listed browser is: the same refusal.
+        admit_only(&mut one, &Arc::new(Mutex::new(vec![host_id, two_id])));
+        let wipe = two.clear_envelope().expect("seated");
+        let events = one.handle(two_id, Envelope::Clear { frame: wipe });
+        assert!(!events.iter().any(is_wipe), "{events:?}");
+        assert_eq!(said(&events), ["clear from non-host rejected"]);
+        // The refusal claimed no number of the sender's: its next line is shown.
+        let own = two.seal_chat(&room_hex, b"two's own").expect("seated");
+        assert!(
+            matches!(
+                one.handle(two_id, Envelope::Chat { frame: own }).as_slice(),
+                [RoomEvent::Message { sender, body, .. }]
+                    if sender == &two_id.to_string() && body == b"two's own"
+            ),
+            "the member's next line, numbered past the refused wipe"
+        );
+        // Seated in no room: the host's own wipe wipes nothing here either.
+        let mut loose = Rooms::new(gk(), PeerId::random().to_string(), "loose".into());
+        let wipe = host.clear_envelope().expect("hosting");
+        let events = loose.handle(host_id, Envelope::Clear { frame: wipe });
+        assert!(!events.iter().any(is_wipe), "{events:?}");
+        assert_eq!(said(&events), ["clear from non-host rejected"]);
+    }
+
+    /// A Clear from the host, under the host's own name, is handled as ever
+    /// — with no gate set (with a gate that lists the host: the test above).
+    /// Opened, it claims the host's number, so the same frame again is a
+    /// replay, as any re-sent frame is.
+    #[test]
+    fn a_clear_from_its_own_sender_is_handled() {
+        let (mut host, mut one, _two) = room();
+        let host_id = id(&host);
+        let room_hex = host.room_hex().to_owned();
+        let wipe = host.clear_envelope().expect("hosting");
+        let seq = wipe.seq;
+        assert!(
+            matches!(
+                one.handle(host_id, Envelope::Clear { frame: wipe.clone() })
+                    .as_slice(),
+                [RoomEvent::MessagesCleared { room_id_hex }] if room_id_hex == &room_hex
+            ),
+            "the host's own wipe, from the host"
+        );
+        assert_eq!(
+            one.state().unwrap().seen_seq.get(&host_id.to_string()),
+            Some(&seq),
+            "opened: it claimed the host's number"
+        );
+        // The same frame again: a replay, said so — and nothing wipes twice.
+        let again = one.handle(host_id, Envelope::Clear { frame: wipe });
+        assert_eq!(
+            said(&again),
+            [format!("clear: replayed sequence {seq} from {host_id}")]
+        );
+        assert!(
+            !again
+                .iter()
+                .any(|event| matches!(event, RoomEvent::MessagesCleared { .. })),
+            "{again:?}"
+        );
+    }
+
+    /// A line of the ROOM from a sender the gate has not yet is HELD, as a
+    /// direct message is — a browser's first line is not lost to the
+    /// account's list being behind — within the same bound; a recheck
+    /// answers it, as that sender's line, once the list has it.
+    #[test]
+    fn a_room_line_from_a_sender_not_admitted_yet_is_held_and_answered_by_a_recheck() {
+        let (_host, mut one, mut two) = room();
+        let two_id = id(&two);
+        let admitted: Arc<Mutex<Vec<PeerId>>> = Default::default();
+        admit_only(&mut one, &admitted);
+        let room_hex = one.room_hex().to_owned();
+        let frame = two.seal_chat(&room_hex, b"the first line").expect("seated");
+        assert!(
+            one.handle(
+                two_id,
+                Envelope::Chat {
+                    frame: frame.clone()
+                }
+            )
+            .is_empty(),
+            "nothing is shown — not yet"
+        );
+        assert_eq!(one.held_count(), 1);
+        // Over the bound: dropped, as a direct message's would be.
+        let too_large = Sealed {
+            room_id_hex: room_hex.clone(),
+            epoch: frame.epoch,
+            sender: two_id.to_string(),
+            seq: frame.seq + 1,
+            nonce_b64: "AA".to_owned(),
+            ct_b64: "A".repeat(DM_FRAME_MAX_B64 + 1),
+        };
+        assert!(
+            one.handle(two_id, Envelope::Chat { frame: too_large })
+                .is_empty()
+        );
+        assert_eq!(one.held_count(), 1, "nothing over the bound is kept");
+
+        // A recheck before the list has the sender: nothing yet — nothing
+        // lost.
+        assert!(one.replay_held(Instant::now()).is_empty());
+        assert_eq!(one.held_count(), 1);
+
+        // Listed: answered, as that sender's line in the room.
+        admitted.lock().unwrap().push(two_id);
+        let replayed = one.replay_held(Instant::now());
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0].0, two_id);
+        assert!(
+            matches!(
+                replayed[0].1.as_slice(),
+                [RoomEvent::Message { room_id_hex, sender, body, .. }]
+                    if room_id_hex == &room_hex
+                        && sender == &two_id.to_string()
+                        && body == b"the first line"
+            ),
+            "{replayed:?}"
+        );
+        assert_eq!(one.held_count(), 0);
+    }
+
+    /// A line of the room is its sealer's own. A member sending a frame
+    /// sealed in ANOTHER member's name — the key is shared, so anyone may
+    /// seal any name — is refused with a log line, shown as nobody's, and,
+    /// never opened, claims no sequence number of that name: the member's
+    /// own next line is still shown. (No gate set: only this is at play.)
+    #[test]
+    fn a_room_line_must_come_from_its_sender() {
+        let (mut host, mut one, mut two) = room();
+        let (one_id, two_id) = (id(&one), id(&two));
+        let room_hex = host.room_hex().to_owned();
+        let forged = key_holder(&host).seal(
+            &one_id.to_string(),
+            FORGED_SEQ,
+            crypto::kinds::CHAT,
+            b"as one",
+        );
+        let events = host.handle(two_id, Envelope::Chat { frame: forged });
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, RoomEvent::Message { .. })),
+            "shown as nobody's line: {events:?}"
+        );
+        assert_eq!(said(&events), ["chat frame not from its sender"]);
+
+        // `one`'s own next line, under its own name and from itself: shown.
+        let own = one.seal_chat(&room_hex, b"one's own").expect("seated");
+        assert!(
+            matches!(
+                host.handle(one_id, Envelope::Chat { frame: own }).as_slice(),
+                [RoomEvent::Message { sender, body, .. }]
+                    if sender == &one_id.to_string() && body == b"one's own"
+            ),
+            "a line numbered below the forged one: the forged one claimed no number"
+        );
+        // And `two`'s, from itself.
+        let own = two.seal_chat(&room_hex, b"two's own").expect("seated");
+        assert!(matches!(
+            host.handle(two_id, Envelope::Chat { frame: own }).as_slice(),
+            [RoomEvent::Message { sender, .. }] if sender == &two_id.to_string()
+        ));
+    }
+
+    /// What `Command::Reconcile` puts out: exactly the members the gate
+    /// does not admit — never this node itself, never its host though the
+    /// gate refuse it too — and nobody without a gate, or without a seat.
+    #[test]
+    fn the_unadmitted_members_are_exactly_those_the_gate_refuses() {
+        // Without a gate (the source's rule): nobody — at the host, at a
+        // member. Unseated: there is nobody to ask of.
+        let (mut host, one, mut two) = room();
+        assert!(host.unadmitted_members().is_empty());
+        assert!(one.unadmitted_members().is_empty());
+        let loose = Rooms::new(gk(), PeerId::random().to_string(), "loose".into());
+        assert!(loose.unadmitted_members().is_empty());
+
+        let (host_id, one_id, two_id) = (id(&host), id(&one), id(&two));
+        // A gate with nobody on it, at a member: the other member — not the
+        // host, though it is refused too, and not itself.
+        let admitted: Arc<Mutex<Vec<PeerId>>> = Default::default();
+        admit_only(&mut two, &admitted);
+        assert_eq!(listed(two.unadmitted_members()), listed([one_id]));
+        // The host listed, the other member not: the other member alone.
+        admitted.lock().unwrap().push(host_id);
+        assert_eq!(listed(two.unadmitted_members()), listed([one_id]));
+        // Everyone listed: nobody.
+        admitted.lock().unwrap().push(one_id);
+        assert!(two.unadmitted_members().is_empty());
+        // At the host, a gate with nobody on it: both members.
+        let admitted: Arc<Mutex<Vec<PeerId>>> = Default::default();
+        admit_only(&mut host, &admitted);
+        assert_eq!(listed(host.unadmitted_members()), listed([one_id, two_id]));
+    }
+}
+
+/// Pin deviation #12 (DeepMulti, the browser client): a display name shows
+/// nothing invisible.
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    /// A zero-width or a text-direction character makes two names look one;
+    /// none enters a name. An accented letter is a letter.
+    #[test]
+    fn a_name_carries_no_invisible_character() {
+        assert_eq!(sanitize_name("Ig\u{202E}or\u{200B}"), "Igor");
+        for invisible in [
+            '\u{00AD}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+            '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2061}', '\u{2062}',
+            '\u{2063}', '\u{2064}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{FEFF}',
+        ] {
+            assert_eq!(
+                sanitize_name(&format!("a{invisible}b")),
+                "ab",
+                "U+{:04X}",
+                invisible as u32
+            );
+        }
+        assert_eq!(sanitize_name("Zoë"), "Zoë");
+        assert_eq!(sanitize_name("Ángel"), "Ángel");
+        // As before: trimmed, thirty-two at most, no control characters.
+        assert_eq!(sanitize_name("  zoë\t  "), "zoë");
+        assert_eq!(sanitize_name(&"é".repeat(40)).chars().count(), 32);
     }
 }

@@ -167,14 +167,24 @@ pub enum Command {
     RequestState,
     /// Pin deviation #12 (DeepMulti, the browser client): `peer` (base58)
     /// is no longer one of the room's — the shell's list of the room no
-    /// longer has it. Its seat is dropped here ([`crate::rooms::Rooms::evict`])
-    /// and so is anything still queued for it.
+    /// longer has it. Its seat is dropped here ([`crate::rooms::Rooms::evict`]),
+    /// its saved contact with it, and so is anything still queued for it.
     Evict { peer: String },
-    /// Pin deviation #12: put the direct-message envelopes the node HELD
-    /// for senders its DM gate did not admit through the gate again — the
-    /// shell asks whenever its list of the room changed
-    /// ([`crate::rooms::Rooms::replay_held`]).
+    /// Pin deviation #12: put the envelopes the node HELD for senders its
+    /// DM gate did not admit — direct messages, and lines of the room —
+    /// through the gate again; the shell asks whenever its list of the room
+    /// changed ([`crate::rooms::Rooms::replay_held`]).
     Recheck,
+    /// Pin deviation #12: every member the DM gate does not admit is put
+    /// out, each as [`Command::Evict`] does
+    /// ([`crate::rooms::Rooms::unadmitted_members`]). The shell sends it
+    /// once per node start, off the first read of the account's list after
+    /// the node has been up a minute: the members are rebuilt from the saved
+    /// contacts, and a peer unlisted while this computer was off is still
+    /// among them. Never off a read from the node's own start — a machine
+    /// whose app is starting says no chat identity for a few seconds, and
+    /// the gate would not admit it.
+    Reconcile,
     /// Stop the node task (releases ports + DB so a restart can rebind).
     Shutdown,
 }
@@ -300,8 +310,11 @@ pub struct NodeConfig {
     pub voucher_signer: Option<crate::rooms::VoucherSigner>,
     /// Pin deviation #11 (DeepMulti, ADR-019 step 3): with a DM gate, only
     /// a chat identity the shell allows may talk to this node in a direct
-    /// message — invite or frame ([`crate::rooms::DmGate`]). `None` is the
-    /// source's behaviour.
+    /// message — invite or frame ([`crate::rooms::DmGate`]). Pin deviation
+    /// #12: nor into its room — a line or a clear of the room is taken from
+    /// an admitted sender only — and nothing of the room is mailed to a
+    /// seated member it does not admit ([`mailed_members`]: fail closed on
+    /// the way out, as on the way in). `None` is the source's behaviour.
     pub dm_gate: Option<crate::rooms::DmGate>,
     /// Pin deviation #12: with a hook, whether a listed browser is AROUND
     /// right now ([`BrowserAround`]). While one is, the site mailbox is
@@ -318,9 +331,9 @@ pub struct NodeConfig {
     /// a computer that is off costs nothing. `None`, or `true`: the node
     /// does not know, and warms the mesh as before.
     pub peer_online: Option<PeerOnline>,
-    /// Pin deviation #12: with a hook, who is told that a direct-message
-    /// envelope was held for a sender the DM gate did not admit
-    /// ([`crate::rooms::DmHeld`]). `None`: nobody.
+    /// Pin deviation #12: with a hook, who is told that an envelope — a
+    /// direct message's, or a line of the room's — was held for a sender the
+    /// DM gate did not admit ([`crate::rooms::DmHeld`]). `None`: nobody.
     pub on_dm_held: Option<crate::rooms::DmHeld>,
     /// Mailbox-only member (what the web portal is): register with NO
     /// direct addresses and deliver exclusively through the site
@@ -1336,13 +1349,6 @@ async fn hand_off_mail(
         .iter()
         .map(|(p, e)| (p.to_string(), e.clone()))
         .collect();
-    // What did not go through waits where it was.
-    let keep = |outbox: &mut HashMap<PeerId, VecDeque<Envelope>>,
-                batch: Vec<(PeerId, Envelope)>| {
-        for (peer, env) in batch {
-            enqueue(outbox, peer, env);
-        }
-    };
     match hub.mail_push_many(identity, &items).await {
         PushOutcome::Pushed => {
             traffic.push_wait = None;
@@ -1360,7 +1366,7 @@ async fn hand_off_mail(
             });
         }
         PushOutcome::Throttled { retry_after_ms } => {
-            keep(outbox, batch);
+            requeue_front(outbox, batch, event_tx);
             // Not a failure: the hub limits how often it is pushed, and
             // said when to come back (the next tick at the earliest).
             traffic.push_wait = Some(PushWait::throttled(retry_after_ms, Instant::now()));
@@ -1371,12 +1377,54 @@ async fn hand_off_mail(
             });
         }
         PushOutcome::Failed { error } => {
-            keep(outbox, batch);
+            requeue_front(outbox, batch, event_tx);
             traffic.push_wait = Some(PushWait::failed(traffic.push_wait.as_ref(), Instant::now()));
             let _ = event_tx.send(NodeEvent::Log {
                 message: format!("mailbox push: {error}"),
             });
         }
+    }
+}
+
+/// A push that did not go through puts its batch back WHERE IT WAS: at the
+/// front of each peer's queue, in its order. The batch is the oldest of what
+/// was queued — put at the back instead, as it was once, the oldest sixteen
+/// went out behind the four that had stayed. A queue the put-back leaves
+/// over 64 loses its NEWEST envelopes, the oldest being the ones waited for;
+/// that is said once.
+fn requeue_front(
+    outbox: &mut HashMap<PeerId, VecDeque<Envelope>>,
+    batch: Vec<(PeerId, Envelope)>,
+    event_tx: &mpsc::UnboundedSender<NodeEvent>,
+) {
+    let mut touched: Vec<PeerId> = Vec::new();
+    for (peer, env) in batch.into_iter().rev() {
+        outbox.entry(peer).or_default().push_front(env);
+        if !touched.contains(&peer) {
+            touched.push(peer);
+        }
+    }
+    let mut lost: Vec<(PeerId, usize)> = Vec::new();
+    for peer in touched {
+        let q = outbox.entry(peer).or_default();
+        let mut over = 0;
+        while q.len() > 64 {
+            q.pop_back();
+            over += 1;
+        }
+        if over > 0 {
+            lost.push((peer, over));
+        }
+    }
+    if !lost.is_empty() {
+        let envelopes: usize = lost.iter().map(|(_, n)| n).sum();
+        let queues: Vec<String> = lost.iter().map(|(peer, _)| peer.to_string()).collect();
+        let _ = event_tx.send(NodeEvent::Log {
+            message: format!(
+                "outbox: {envelopes} newest envelope(s) dropped from {} — over 64 after a mailbox push was kept back",
+                queues.join(", ")
+            ),
+        });
     }
 }
 
@@ -1533,6 +1581,25 @@ fn default_route_ip() -> std::net::Ipv4Addr {
         .unwrap_or_else(|_| "127.0.0.1".parse().unwrap())
 }
 
+/// Pin deviation #12: whom a room line, a key rotation or a clear is
+/// mailed to — every seated member but this node's own that the DM gate
+/// admits right now ([`Rooms::gate_admits`]: the rule `unadmitted_members`
+/// puts members out by). Fail closed on the way out, as on the way in: the
+/// members are rebuilt from the saved contacts at every start, so a browser
+/// the account put out while this computer was off — or while the account
+/// server could not say — is seated again until a reconcile, and a list
+/// nobody could re-read names no browser. Until then it is mailed nothing
+/// of the room. Nothing is evicted here: the seat is the reconcile's to
+/// take. The gate is asked of every peer before the caller awaits
+/// anything, so no lock is held across an await.
+fn mailed_members(rooms: &Rooms, me: &PeerId) -> Vec<PeerId> {
+    rooms
+        .member_peers()
+        .into_iter()
+        .filter(|peer| peer != me && rooms.gate_admits(peer))
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_command(
     swarm: &mut Swarm<Behaviour>,
@@ -1562,24 +1629,27 @@ async fn handle_command(
                 });
                 return;
             };
-            // The seat ([`Rooms::evict`]) — the others are told by what
-            // comes back — and then everything still on its way to the
-            // peer: nothing more is sent to it, by wire or by mail.
-            let events = rooms.evict(evicted);
-            process_room_events(rooms, store, &evicted, &events, event_tx);
-            for ev in events {
-                dispatch_room_event(swarm, outbox, inflight, &evicted, ev, false, event_tx);
+            evict_peer(
+                swarm, rooms, store, outbox, inflight, mail_wait, event_tx, evicted,
+            );
+        }
+        Command::Reconcile => {
+            // Pin deviation #12: every member the gate does not admit, each
+            // the way an eviction goes.
+            for peer in rooms.unadmitted_members() {
+                evict_peer(
+                    swarm, rooms, store, outbox, inflight, mail_wait, event_tx, peer,
+                );
             }
-            outbox.remove(&evicted);
-            inflight.remove(&evicted);
-            mail_wait.remove(&evicted);
         }
         Command::Recheck => {
             // Pin deviation #12 (D4): held envelopes, through the gate
             // again. Each is its sender's: the events are handled exactly
-            // where the envelope's own handling would have made them. (A
-            // held envelope is a direct conversation's, where the flag
-            // `via_site` is not read.)
+            // where the envelope's own handling would have made them. (The
+            // flag says `via_site` of them all: a held envelope is a direct
+            // conversation's, where the shell does not read it — or a line of
+            // the room's from a sender not admitted yet, mostly a browser's,
+            // and a browser answers only through the site.)
             for (from, events) in rooms.replay_held(Instant::now()) {
                 process_room_events(rooms, store, &from, &events, event_tx);
                 for ev in events {
@@ -1607,7 +1677,8 @@ async fn handle_command(
                         true,
                     );
                 }
-                // DM frames go only to the peer; main room fans out.
+                // DM frames go only to the peer; main room fans out — to
+                // the members the gate admits only (`mailed_members`).
                 if let Some(dm) = rooms.dm(room) {
                     let peer = dm.peer;
                     enqueue(outbox, peer, Envelope::Chat { frame });
@@ -1617,10 +1688,7 @@ async fn handle_command(
                     .await;
                     return;
                 }
-                for peer in rooms.member_peers() {
-                    if peer == identity.peer_id() {
-                        continue;
-                    }
+                for peer in mailed_members(rooms, &identity.peer_id()) {
                     enqueue(
                         outbox,
                         peer,
@@ -1650,10 +1718,7 @@ async fn handle_command(
                         new_epoch: st.crypto.epoch,
                     });
                 }
-                for peer in rooms.member_peers() {
-                    if peer == identity.peer_id() {
-                        continue;
-                    }
+                for peer in mailed_members(rooms, &identity.peer_id()) {
                     enqueue(
                         outbox,
                         peer,
@@ -1709,10 +1774,7 @@ async fn handle_command(
                 let room = rooms.room_hex().to_string();
                 let _ = store.lock().unwrap().clear_messages(&room);
                 let _ = event_tx.send(NodeEvent::MessagesCleared { room: room.clone() });
-                for peer in rooms.member_peers() {
-                    if peer == identity.peer_id() {
-                        continue;
-                    }
+                for peer in mailed_members(rooms, &identity.peer_id()) {
                     enqueue(
                         outbox,
                         peer,
@@ -1772,13 +1834,50 @@ async fn handle_command(
     }
 }
 
+/// Pin deviation #12: `peer` is no member any more — its seat
+/// ([`Rooms::evict`]; the others are told by what comes back), its saved
+/// contact, and anything still on its way to it: nothing more is sent to it,
+/// by wire or by mail. The contact goes with the seat because the members
+/// are rebuilt from the contacts at every start: without this an evicted
+/// peer came back as a member after any restart.
+#[allow(clippy::too_many_arguments)]
+fn evict_peer(
+    swarm: &mut Swarm<Behaviour>,
+    rooms: &mut Rooms,
+    store: &std::sync::Mutex<Store>,
+    outbox: &mut HashMap<PeerId, VecDeque<Envelope>>,
+    inflight: &mut HashMap<PeerId, VecDeque<Envelope>>,
+    mail_wait: &mut HashMap<PeerId, u32>,
+    event_tx: &mpsc::UnboundedSender<NodeEvent>,
+    evicted: PeerId,
+) {
+    let events = rooms.evict(evicted);
+    process_room_events(rooms, store, &evicted, &events, event_tx);
+    for ev in events {
+        dispatch_room_event(swarm, outbox, inflight, &evicted, ev, false, event_tx);
+    }
+    outbox.remove(&evicted);
+    inflight.remove(&evicted);
+    mail_wait.remove(&evicted);
+    if let Err(e) = store.lock().unwrap().remove_contact(&evicted.to_string()) {
+        let _ = event_tx.send(NodeEvent::Log {
+            message: format!("evict: the contact of {evicted} stays: {e}"),
+        });
+    }
+}
+
 fn join_status_hint(cfg: &NodeConfig) -> bool {
     cfg.assume_host
 }
 
-/// How long the online join flow waits before it queues the same Join
-/// for the same host again (a lost Join: the worst-case mail round trip
-/// is ~80 s).
+/// How long the online join flow waits before it queues the same Join for
+/// the same host again — a fallback for a Join that got no answer. By mail
+/// an answer takes its time: the Join is handed to the site within
+/// [`MAIL_HANDOFF_TICKS`] ticks and read at the host's next drain, and the
+/// answer comes back the same way — each drain up to [`MAIL_SLOW`] after
+/// the last ([`MAIL_FAST`] only while a browser is around) — so some
+/// 130 s at the very worst. At that worst, ONE duplicate Join goes out
+/// just before the answer lands; never a flood.
 const JOIN_RESEND: Duration = Duration::from_secs(120);
 /// Pin deviation #9: the same, once the host REFUSED the Join. The shell
 /// that vouches a Join goes by a list of the room it reads every sixty
@@ -2024,9 +2123,13 @@ async fn room_orchestration(
                 // the outbox's handoff to the site mailbox is the only
                 // way in. Connected hosts flush immediately; otherwise
                 // the mail handoff delivers it after a couple of failed
-                // dial ticks. The 120 s cadence covers a lost Join (the
-                // worst-case mail round trip is ~80 s) without flooding
-                // the host's inbox with duplicate re-admits.
+                // dial ticks. A Join that got no answer is sent again
+                // after JOIN_RESEND ([`join_due`]): by mail its answer's
+                // round trip runs to some 130 s at the very worst — two
+                // hand-offs of a tick or two, and a drain of up to
+                // MAIL_SLOW on each side — so at that worst one duplicate
+                // re-admit reaches the host before the first answer lands,
+                // and never a flood.
                 // Pin deviation #9: a refused Join is sent again soon.
                 let retry_due = join_due(
                     *join_mail,
@@ -2340,10 +2443,7 @@ fn handle_swarm_event(
                 // retries (directly, or via the site mailbox while the
                 // peer is unreachable). Recipients dedupe by sequence.
                 if let Some(q) = inflight.remove(&peer) {
-                    let o = outbox.entry(peer).or_default();
-                    for env in q {
-                        o.push_front(env);
-                    }
+                    requeue_inflight(outbox, peer, q);
                 }
                 let _ = event_tx.send(NodeEvent::Log {
                     message: format!("outbound to {peer} failed: {error}"),
@@ -2385,6 +2485,20 @@ fn handle_swarm_event(
             }
         }
         _ => {}
+    }
+}
+
+/// The shadow of what was sent to `peer` ([`track_inflight`]), put back the
+/// way it was queued: oldest first, ahead of whatever was queued after it.
+/// (Pushed back in the shadow's own order once, it went newest first.)
+fn requeue_inflight(
+    outbox: &mut HashMap<PeerId, VecDeque<Envelope>>,
+    peer: PeerId,
+    shadow: VecDeque<Envelope>,
+) {
+    let o = outbox.entry(peer).or_default();
+    for env in shadow.into_iter().rev() {
+        o.push_front(env);
     }
 }
 
@@ -2571,6 +2685,75 @@ mod tests {
             JOIN_FAST_TRIES + 1,
             now
         ));
+    }
+
+    /// Pin deviation #12: a room line, a key rotation and a clear are
+    /// mailed to every seated member the DM gate admits, and to none it
+    /// refuses — though the refused one keeps its seat, which is the
+    /// reconcile's to take, and is mailed again the moment the gate admits
+    /// it. With no gate, as in the source: everyone but this node.
+    #[test]
+    fn nothing_of_the_room_is_mailed_to_a_member_the_gate_refuses() {
+        use std::sync::{Arc, Mutex};
+        fn sorted(peers: &[PeerId]) -> Vec<String> {
+            let mut ids: Vec<String> = peers.iter().map(|peer| peer.to_string()).collect();
+            ids.sort();
+            ids
+        }
+        let mut host = Rooms::new([11u8; 32], PeerId::random().to_string(), "host".into());
+        host.become_host(None, 1);
+        let me: PeerId = host.my_id().parse().expect("a peer id");
+        let mut members: Vec<Rooms> = ["one", "two"]
+            .map(|name| Rooms::new([11u8; 32], PeerId::random().to_string(), name.to_owned()))
+            .into_iter()
+            .collect();
+        let ids: Vec<PeerId> = members
+            .iter()
+            .map(|member| member.my_id().parse().expect("a peer id"))
+            .collect();
+        for (member, guest) in members.iter_mut().zip(&ids) {
+            let join = member.join_envelope();
+            let seated = |list: &[crate::rooms::MemberInfo]| {
+                list.iter().any(|seated| seated.peer == guest.to_string())
+            };
+            assert!(
+                host.handle(*guest, join)
+                    .iter()
+                    .any(|event| matches!(event, RoomEvent::MembersChanged { members, .. } if seated(members))),
+                "seated at the host"
+            );
+        }
+        // No gate — the source's rule: everyone but this node.
+        assert_eq!(sorted(&mailed_members(&host, &me)), sorted(&ids));
+        // A gate admitting one of them: the other is mailed nothing — and
+        // keeps its seat, which a reconcile takes as before.
+        let admitted: Arc<Mutex<Vec<PeerId>>> = Default::default();
+        let gate_of = admitted.clone();
+        host.set_dm_gate(Some(Arc::new(move |peer: &str| {
+            gate_of
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|allowed| allowed.to_string() == peer)
+        })));
+        admitted.lock().unwrap().push(ids[0]);
+        assert_eq!(
+            sorted(&mailed_members(&host, &me)),
+            sorted(&ids[..1]),
+            "the refused member is mailed nothing"
+        );
+        assert_eq!(host.members().len(), 3, "and keeps its seat");
+        assert_eq!(
+            sorted(&host.unadmitted_members()),
+            sorted(&ids[1..]),
+            "the reconcile's to put out, as before"
+        );
+        // Admitted again: mailed again — the gate is asked anew each time.
+        admitted.lock().unwrap().push(ids[1]);
+        assert_eq!(sorted(&mailed_members(&host, &me)), sorted(&ids));
+        // Put out: not mailed, as an eviction always left it.
+        host.evict(ids[1]);
+        assert_eq!(sorted(&mailed_members(&host, &me)), sorted(&ids[..1]));
     }
 
     /// Pin deviation #10: a looked-up record is dialled at its first 32
@@ -2903,5 +3086,115 @@ mod tests {
             Envelope::Leave { room_id_hex } => assert_eq!(room_id_hex, "0"),
             other => panic!("a Leave, got {other:?}"),
         }
+    }
+
+    /// A queue's envelopes, in their order, each by the name it was queued
+    /// under.
+    fn order_of(q: &VecDeque<Envelope>) -> Vec<String> {
+        q.iter()
+            .map(|env| match env {
+                Envelope::Leave { room_id_hex } => room_id_hex.clone(),
+                other => panic!("a Leave, got {other:?}"),
+            })
+            .collect()
+    }
+
+    /// `0..n`, as text.
+    fn counted(n: u64) -> Vec<String> {
+        (0..n).map(|k| k.to_string()).collect()
+    }
+
+    /// A push that did not go through puts its batch back WHERE IT WAS: a
+    /// twenty-deep queue hands its oldest sixteen over, and is the same
+    /// twenty afterwards — oldest first, not the sixteen behind the four
+    /// that stayed.
+    #[test]
+    fn a_push_that_did_not_go_through_leaves_the_queue_in_its_order() {
+        let only = PeerId::random();
+        let mut outbox: HashMap<PeerId, VecDeque<Envelope>> = HashMap::new();
+        for n in 0..20 {
+            enqueue(&mut outbox, only, queued(&n.to_string()));
+        }
+        let mut mail_wait = HashMap::new();
+        let mut batch = Vec::new();
+        hand_off(
+            only,
+            Reach::MailOnly,
+            &mut outbox,
+            &mut mail_wait,
+            &mut batch,
+        );
+        assert_eq!(batch.len(), MAIL_BATCH_MAX);
+        assert_eq!(order_of(&outbox[&only]), ["16", "17", "18", "19"]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        requeue_front(&mut outbox, batch, &tx);
+        assert_eq!(order_of(&outbox[&only]), counted(20));
+    }
+
+    /// A direct send that failed puts the shadow of what was sent back the
+    /// same way: what was queued after it stays behind it. A twenty-deep
+    /// queue flushed whole, four queued while it was out, and the twenty put
+    /// back — the same twenty-four, oldest first.
+    #[test]
+    fn a_failed_send_puts_what_it_took_back_in_its_order() {
+        let only = PeerId::random();
+        let mut outbox: HashMap<PeerId, VecDeque<Envelope>> = HashMap::new();
+        let mut inflight = HashMap::new();
+        for n in 0..20 {
+            enqueue(&mut outbox, only, queued(&n.to_string()));
+        }
+        // What flush_outbox does for a connected peer, the swarm left out:
+        // the queue goes into the shadow, oldest first.
+        while let Some(env) = outbox.get_mut(&only).unwrap().pop_front() {
+            track_inflight(&mut inflight, only, env.clone());
+        }
+        for n in 20..24 {
+            enqueue(&mut outbox, only, queued(&n.to_string()));
+        }
+        let shadow = inflight.remove(&only).expect("the shadow");
+        requeue_inflight(&mut outbox, only, shadow);
+        assert_eq!(order_of(&outbox[&only]), counted(24));
+    }
+
+    /// The queues stay bounded by a put-back too: the longest a queue can be
+    /// (65 — `enqueue` looks before it pushes), handed over and put back,
+    /// loses its newest envelope — the oldest are the ones waited for — the
+    /// rest in order; and that is said once.
+    #[test]
+    fn a_put_back_keeps_the_queue_bounded_and_says_what_went() {
+        let only = PeerId::random();
+        let mut outbox: HashMap<PeerId, VecDeque<Envelope>> = HashMap::new();
+        for n in 0..65 {
+            enqueue(&mut outbox, only, queued(&n.to_string()));
+        }
+        assert_eq!(outbox[&only].len(), 65, "the most a queue can be");
+        let mut mail_wait = HashMap::new();
+        let mut batch = Vec::new();
+        hand_off(
+            only,
+            Reach::MailOnly,
+            &mut outbox,
+            &mut mail_wait,
+            &mut batch,
+        );
+        assert_eq!(batch.len(), MAIL_BATCH_MAX);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        requeue_front(&mut outbox, batch, &tx);
+        assert_eq!(
+            order_of(&outbox[&only]),
+            counted(64),
+            "the newest went, the rest in their order"
+        );
+        let said = rx.try_recv().expect("what the bound took is said");
+        assert!(
+            matches!(
+                &said,
+                NodeEvent::Log { message }
+                    if message.contains("1 newest envelope(s) dropped from")
+                        && message.contains(&only.to_string())
+            ),
+            "{said:?}"
+        );
+        assert!(rx.try_recv().is_err(), "said once");
     }
 }

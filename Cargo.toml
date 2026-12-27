@@ -105,9 +105,25 @@ members = [
     # its Retry-After says, capped at five minutes — said by PushOutcome's
     # kind, never by matching an error's text); the registration cycle is
     # 240 s (HUB_REFRESH), a failed one coming back after its wait; a seated
-    # guest re-reads the room record every 120 s (GUEST_CHECK). With no hooks
-    # set, who may join and who may talk are the source's rules; the wire
-    # format, the admission proof and the crypto are untouched.
+    # guest re-reads the room record every 120 s (GUEST_CHECK). Two reviews
+    # of 0.22.0 found, and closed: an evicted peer's saved contact goes with
+    # its seat — the members are rebuilt from the contacts at every start, so
+    # it came back as a member after any restart — and Command::Reconcile,
+    # sent by the shell once per node start, off the first read of the
+    # account's list after the node has been up a minute (never off a read
+    # from the node's own start: a machine whose app is starting says no
+    # chat identity for a few seconds), asks the DM gate of every member and
+    # puts out each one it does not admit, the way an eviction does. The
+    # room key is shared and a browser holds it now, so a member list, a
+    # rotation and a clear are taken from the host by transport peer alone,
+    # and a room line is its sealer's own, gate or no gate; a clear or a
+    # line of the room is taken from an admitted sender only, a line from a
+    # sender the gate has not yet is held, as a direct message is, and a
+    # room line, a rotation and a clear are mailed to a seated member the
+    # DM gate admits only — fail closed on the way out, as on the way in.
+    # Display names carry no invisible characters. With no hooks set, who
+    # may join and who may talk are the source's rules; the wire format, the
+    # admission proof and the crypto are untouched.
     # build.rs writes its per-clone secret to crates/secrets/ (gitignored).
     "crates/onlyhumans-core",
 ]

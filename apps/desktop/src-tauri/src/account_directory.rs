@@ -22,6 +22,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -142,6 +143,27 @@ fn around_since(advanced_at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(advanced_at) <= BROWSER_AROUND_WINDOW
 }
 
+/// How far apart this computer's clock and the server's may be for a
+/// browser's FIRST listing to count by its stamp
+/// ([`first_listing_is_fresh`]) — generous on purpose. A computer whose
+/// clock is further out than that starts its fast drains later (the first
+/// growth still counts, by its own clock alone), never wrongly for good.
+const BROWSER_FRESH_TOLERANCE: Duration = Duration::from_secs(15 * 60);
+
+/// [`Snapshot::set_browsers`]'s rule for a FIRST listing, as a function: is
+/// the server's stamp `seen_at_ms` fresh at `now_ms`, this computer's wall
+/// clock — inside the around window, give or take
+/// [`BROWSER_FRESH_TOLERANCE`]? No stamp is not fresh. The one place the two
+/// clocks are compared, and for this only: a browser whose tab closed days
+/// ago stays listed as long as its sign-in stands (fourteen days), and must
+/// not open three minutes of fast drains at every start of every computer
+/// (a review's finding, 2026-12-27).
+fn first_listing_is_fresh(seen_at_ms: Option<u64>, now_ms: u64) -> bool {
+    let fresh_for = u64::try_from(BROWSER_AROUND_WINDOW.as_millis()).unwrap_or(u64::MAX)
+        + u64::try_from(BROWSER_FRESH_TOLERANCE.as_millis()).unwrap_or(u64::MAX);
+    seen_at_ms.is_some_and(|seen| now_ms.abs_diff(seen) <= fresh_for)
+}
+
 /// [`AccountDirectory::peer_online`]'s rule, as a function: was a machine
 /// last heard from at `last_seen_at_ms` (the server's stamp) inside
 /// [`ONLINE_WINDOW_MS`] of `now_ms`? No stamp is not "off".
@@ -233,6 +255,13 @@ pub enum Talker {
     Browser(AccountBrowserDto),
 }
 
+/// The directory's name for a browser without its " (browser)" — exactly
+/// that suffix, and only at the end (the rail's own rule, MachinesRail
+/// `withoutBrowserSuffix`).
+fn without_browser_suffix(name: &str) -> &str {
+    name.strip_suffix(" (browser)").unwrap_or(name)
+}
+
 impl Talker {
     /// What the one who talks is known by here — the machine's own key, or
     /// a browser's: its conversation is kept under it.
@@ -267,7 +296,9 @@ struct Snapshot {
     browsers_at: Option<Instant>,
     /// Per listed browser, when its `seen_at` last grew: the value this
     /// machine saw then, and the moment it saw it grow. The FIRST listing
-    /// counts as a growth — a browser just listed is around.
+    /// counts as a growth while its stamp is fresh by this machine's own
+    /// clock ([`first_listing_is_fresh`]) — a browser just listed is
+    /// around; one listed with an old stamp is not, until its stamp grows.
     seen: HashMap<String, Seen>,
     /// The browsers the last read or clear took OFF the list, each once —
     /// for the heartbeat to put out of the chat node
@@ -275,10 +306,12 @@ struct Snapshot {
     evicted: Vec<String>,
 }
 
-/// A browser's `seen_at` as this machine last saw it grow, and when.
+/// A browser's `seen_at` as this machine last saw it grow, and when. No
+/// `advanced_at`: listed, and not seen to grow yet — a first listing whose
+/// stamp was not fresh ([`first_listing_is_fresh`]).
 struct Seen {
     seen_at: Option<u64>,
-    advanced_at: Instant,
+    advanced_at: Option<Instant>,
 }
 
 impl AccountMachineDto {
@@ -362,7 +395,7 @@ impl Snapshot {
     /// replaces the one before, the clock of its age starts again, and
     /// what went off the list is remembered for the node
     /// ([`Self::evicted`]).
-    fn set_browsers(&mut self, browsers: Vec<AccountBrowserDto>, now: Instant) {
+    fn set_browsers(&mut self, browsers: Vec<AccountBrowserDto>, now: Instant, now_ms: u64) {
         self.evicted.extend(
             self.browsers
                 .iter()
@@ -384,7 +417,11 @@ impl Snapshot {
                         browser.peer.clone(),
                         Seen {
                             seen_at: browser.seen_at_ms,
-                            advanced_at: now,
+                            // The first listing is a growth while its stamp is
+                            // fresh ([`first_listing_is_fresh`]); one that is
+                            // not is around from its first real growth.
+                            advanced_at: first_listing_is_fresh(browser.seen_at_ms, now_ms)
+                                .then_some(now),
                         },
                     );
                 }
@@ -393,7 +430,7 @@ impl Snapshot {
                 // sighting at all — never a reason to keep a tab around.
                 Some(seen) if browser.seen_at_ms > seen.seen_at => {
                     seen.seen_at = browser.seen_at_ms;
-                    seen.advanced_at = now;
+                    seen.advanced_at = Some(now);
                 }
                 Some(_) => {}
             }
@@ -483,19 +520,29 @@ impl Snapshot {
 /// browsers (0.22.0).
 pub struct AccountDirectory {
     snapshot: Mutex<Snapshot>,
+    /// Whether the account's list was READ since it was last cleared
+    /// ([`Self::clear`]) — by the server's own answer, whoever it named.
+    /// The chat node is asked about its members only after a read (0.22.0):
+    /// a list nobody read yet names nobody, and would put everybody out.
+    read_since_clear: AtomicBool,
     /// This computer's own monotonic clock, the one the browser rules go
-    /// by — never a comparison of its clock with the server's. Its own
-    /// thing so a test can turn it.
+    /// by — all but one ([`first_listing_is_fresh`]), never a comparison of
+    /// its clock with the server's. Its own thing so a test can turn it.
     clock: Clock,
+    /// This computer's wall clock in milliseconds, for that one rule.
+    wall_ms: WallClock,
 }
 
 type Clock = std::sync::Arc<dyn Fn() -> Instant + Send + Sync>;
+type WallClock = std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
 
 impl Default for AccountDirectory {
     fn default() -> Self {
         Self {
             snapshot: Mutex::new(Snapshot::default()),
+            read_since_clear: AtomicBool::new(false),
             clock: std::sync::Arc::new(Instant::now),
+            wall_ms: std::sync::Arc::new(crate::chat::now_ms),
         }
     }
 }
@@ -514,9 +561,12 @@ impl AccountDirectory {
         browsers: Vec<AccountBrowserDto>,
     ) {
         let now = (self.clock)();
+        let now_ms = (self.wall_ms)();
         let mut snapshot = self.snapshot.lock().expect("account directory");
         snapshot.set_machines(own_installation_id, rows);
-        snapshot.set_browsers(browsers, now);
+        snapshot.set_browsers(browsers, now, now_ms);
+        drop(snapshot);
+        self.read_since_clear.store(true, Ordering::SeqCst);
     }
 
     /// The machines as [`Self::update`] reads them, and the browsers KEPT
@@ -529,6 +579,35 @@ impl AccountDirectory {
     pub fn update_machines(&self, own_installation_id: &str, rows: Vec<AccountMachineDto>) {
         let mut snapshot = self.snapshot.lock().expect("account directory");
         snapshot.set_machines(own_installation_id, rows);
+        drop(snapshot);
+        self.read_since_clear.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the account's list was read since it was last cleared
+    /// (0.22.0) — by the server's own answer, whoever it named, even nobody.
+    /// For the tests only: the chat node is asked about its members by
+    /// [`Self::browsers_admitted`] (a list young enough to name a browser
+    /// was read), and nothing in the app reads this any more.
+    #[cfg(test)]
+    pub fn read_since_clear(&self) -> bool {
+        self.read_since_clear.load(Ordering::SeqCst)
+    }
+
+    /// Whether the browser list is young enough to admit anybody (0.22.0):
+    /// read from the account server within [`BROWSER_LIST_MAX_AGE`] by this
+    /// computer's own clock — the one rule every gate asks before it names
+    /// a browser ([`Self::browser_of_chat`], [`Self::talker_of_chat`]).
+    /// False until a list was read, and for one that an answer could not
+    /// read and so KEPT ([`Self::update_machines`]): kept is not re-read.
+    /// Asked of the list before the chat node puts members out of the room
+    /// ([`crate::human_chat::the_list_speaks_of`]): past this age a list
+    /// names no browser — though it still names the machines — so asked off
+    /// it, the node put out every browser of the room (a review's finding).
+    pub fn browsers_admitted(&self) -> bool {
+        self.snapshot
+            .lock()
+            .expect("account directory")
+            .browsers_admitted((self.clock)())
     }
 
     /// Current rows (the rail command).
@@ -604,6 +683,8 @@ impl AccountDirectory {
             evicted,
             ..Snapshot::default()
         };
+        drop(snapshot);
+        self.read_since_clear.store(false, Ordering::SeqCst);
     }
 
     /// The browsers the last read or clear took OFF the list (0.22.0) —
@@ -675,6 +756,52 @@ impl AccountDirectory {
             .cloned()
     }
 
+    /// What a browser of the account is called where its name is read
+    /// outside the rail (0.22.0): the directory's own name without its
+    /// " (browser)", then " · website" — and, where two listed browsers
+    /// share that name, the LAST six characters of its peer id, as the rail
+    /// tells them apart (MachinesRail `browserRows`). None for a peer id the
+    /// list does not name. For the tests only: the assistant's prompt reads
+    /// [`Self::browser_name`] and puts the name through its own text rules
+    /// first ([`crate::agent::ask_shown_name`]).
+    #[cfg(test)]
+    pub fn browser_shown_name(&self, peer: &str) -> Option<String> {
+        let (name, tail) = self.browser_name(peer)?;
+        Some(match tail {
+            Some(tail) => format!("{name} {tail} · website"),
+            None => format!("{name} · website"),
+        })
+    }
+
+    /// A browser's name in its two parts, for a reader that
+    /// puts the name through its own text rules before the " · website"
+    /// (0.22.0: the assistant's prompt, [`crate::agent::ask_shown_name`]):
+    /// the directory's own name without its " (browser)", and — only where
+    /// two listed browsers share that name — the last six characters of its
+    /// peer id. The list's own text, unfiltered. None for a peer id the
+    /// list does not name.
+    pub fn browser_name(&self, peer: &str) -> Option<(String, Option<String>)> {
+        let snapshot = self.snapshot.lock().expect("account directory");
+        let me = snapshot
+            .browsers
+            .iter()
+            .find(|browser| browser.peer.eq_ignore_ascii_case(peer))?;
+        let name = without_browser_suffix(&me.name);
+        let shared = snapshot
+            .browsers
+            .iter()
+            .filter(|browser| without_browser_suffix(&browser.name) == name)
+            .count()
+            > 1;
+        let tail = shared.then(|| {
+            me.peer
+                .get(me.peer.len().saturating_sub(6)..)
+                .unwrap_or(&me.peer)
+                .to_owned()
+        });
+        Some((name.to_owned(), tail))
+    }
+
     /// Who may talk to this machine in a direct message — the chat identity
     /// `peer` of `room`, when it is one proven machine's
     /// ([`Self::machine_of_chat`]) or one proven browser's
@@ -705,14 +832,18 @@ impl AccountDirectory {
     /// to arrive. By this machine's clock alone and the server's STAMPS,
     /// never by comparing the two clocks: a computer whose clock is wrong
     /// must not drain seventy-two times an hour for good, nor never. A
-    /// closed tab stops advancing within about a minute.
+    /// closed tab stops advancing within about a minute — and a FIRST
+    /// listing counts only while its stamp is fresh
+    /// ([`first_listing_is_fresh`]): a tab closed days ago stays listed as
+    /// long as its sign-in stands.
     pub fn any_browser_around(&self) -> bool {
         let snapshot = self.snapshot.lock().expect("account directory");
         let now = (self.clock)();
         snapshot
             .seen
             .values()
-            .any(|seen| around_since(seen.advanced_at, now))
+            .filter_map(|seen| seen.advanced_at)
+            .any(|at| around_since(at, now))
     }
 
     /// Is the chat identity `peer` one the account server heard from
@@ -747,7 +878,9 @@ impl AccountDirectory {
     pub(crate) fn with_clock(clock: Clock) -> Self {
         Self {
             snapshot: Mutex::new(Snapshot::default()),
+            read_since_clear: AtomicBool::new(false),
             clock,
+            wall_ms: std::sync::Arc::new(|| tests::WALL),
         }
     }
 
@@ -1310,6 +1443,10 @@ mod tests {
 
     const ROOM: &str = "ababababababababababababababababab";
     const OTHER_ROOM: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    /// The wall clock of a directory on a clock of its own: a stamp near it
+    /// is fresh ([`super::first_listing_is_fresh`]), the small stamps the
+    /// tests write are not.
+    pub(super) const WALL: u64 = 1_800_000_000_000;
 
     /// 0.22.0: a browser's proof is checked exactly as the website client
     /// and the account server make it — the known answer the two sides
@@ -1601,18 +1738,20 @@ mod tests {
     }
 
     /// 0.22.0: a browser is AROUND while the website keeps seeing its tab —
-    /// by this computer's own clock: the first listing counts as a sighting,
-    /// a stamp that grew counts again, a stamp that stayed is no new
-    /// sighting, and three minutes after the last growth the tab is gone.
+    /// by this computer's own clock: a first listing counts while its stamp
+    /// is fresh, a stamp that grew counts again, a stamp that stayed is no
+    /// new sighting, and three minutes after the last growth the tab is gone.
     #[test]
     fn a_browser_is_around_while_its_seen_at_keeps_growing() {
         let (web, other) = (identity("around-web"), identity("around-other"));
         let (web_peer, other_peer) = (web.id_string(), other.id_string());
         let (directory, hands) = timed();
         assert!(!directory.any_browser_around(), "no list: nobody");
-        // The first listing counts: around at once, with a stamp or without.
+        // The first listing counts while its stamp is fresh by this
+        // machine's own clock — the website saw the tab a minute ago. One
+        // listed with no stamp is not around until its stamp grows.
         let mine = vec![
-            browser(&web_peer, ROOM, Some(1_000)),
+            browser(&web_peer, ROOM, Some(WALL - 60_000)),
             browser(&other_peer, ROOM, None),
         ];
         directory.update("me", vec![row("me", Some(ROOM))], mine.clone());
@@ -1640,7 +1779,7 @@ mod tests {
         // three minutes run from that moment on this machine's clock.
         hands.pass(4, 0);
         let grown = vec![
-            browser(&web_peer, ROOM, Some(61_000)),
+            browser(&web_peer, ROOM, Some(WALL)),
             browser(&other_peer, ROOM, None),
         ];
         directory.update("me", vec![row("me", Some(ROOM))], grown.clone());
@@ -1655,7 +1794,7 @@ mod tests {
         directory.update(
             "me",
             vec![row("me", Some(ROOM))],
-            vec![browser(&web_peer, ROOM, Some(61_000))],
+            vec![browser(&web_peer, ROOM, Some(WALL))],
         );
         assert!(
             !directory.any_browser_around(),
@@ -1676,8 +1815,20 @@ mod tests {
             vec![browser(&web_peer, ROOM, None)],
         );
         assert!(!directory.any_browser_around(), "no stamp any more");
-        // None → a stamp IS a growth: the other's first one (it was listed
-        // without, and its first listing's three minutes are long over).
+        // None → a stamp IS a growth: the other's, listed without one (not
+        // around for it) and then seen with one.
+        directory.update(
+            "me",
+            vec![row("me", Some(ROOM))],
+            vec![
+                browser(&web_peer, ROOM, Some(1)),
+                browser(&other_peer, ROOM, None),
+            ],
+        );
+        assert!(
+            !directory.any_browser_around(),
+            "listed without a stamp: not around"
+        );
         directory.update(
             "me",
             vec![row("me", Some(ROOM))],
@@ -1688,7 +1839,7 @@ mod tests {
         );
         assert!(
             directory.any_browser_around(),
-            "seen with a stamp for the first time"
+            "seen with a stamp, where it had none"
         );
         // One browser around is enough, whoever else is not: the other's
         // stamp grows, web's does not.
@@ -1702,8 +1853,11 @@ mod tests {
             directory.any_browser_around(),
             "the other's grew, web's did not"
         );
-        // A browser that went off the list is forgotten: back with the
-        // stamp it left on, it is a first listing again — and around.
+        // A browser that went off the list is forgotten. Back with an OLD
+        // stamp — a tab closed days ago, listed as long as its sign-in
+        // stands — it is a first listing, and NOT around (a review's
+        // finding: it opened three minutes of fast drains at every start);
+        // back with a fresh one, it is.
         directory.update("me", vec![row("me", Some(ROOM))], Vec::new());
         assert!(!directory.any_browser_around());
         directory.update(
@@ -1711,13 +1865,25 @@ mod tests {
             vec![row("me", Some(ROOM))],
             vec![browser(&other_peer, ROOM, Some(500_000))],
         );
-        assert!(directory.any_browser_around());
+        assert!(
+            !directory.any_browser_around(),
+            "a first listing with an old stamp is not around"
+        );
+        directory.update(
+            "me",
+            vec![row("me", Some(ROOM))],
+            vec![browser(&other_peer, ROOM, Some(WALL - 1))],
+        );
+        assert!(
+            directory.any_browser_around(),
+            "a first listing with a fresh stamp is"
+        );
         // An answer that could not read the list moves nothing: what was
         // around stays as around as the clock says.
         hands.pass(12, 0);
         directory.update_machines("me", vec![row("me", Some(ROOM))]);
         assert!(directory.any_browser_around());
-        // The stamp is not compared with this machine's clock: a stamp from
+        // A GROWTH is not compared with this machine's clock: a stamp from
         // another era, seen to grow, is a tab around all the same.
         directory.update(
             "me",
@@ -1726,6 +1892,133 @@ mod tests {
         );
         assert!(directory.any_browser_around());
         assert_eq!(BROWSER_AROUND_WINDOW, Duration::from_secs(3 * 60));
+    }
+
+    /// 0.22.0 (a review's finding): a browser's FIRST listing counts as
+    /// "around" only while its stamp is fresh by this machine's own clock,
+    /// give or take a quarter of an hour — a tab closed days ago stays
+    /// listed as long as its sign-in stands, and must not open three minutes
+    /// of fast drains at every start.
+    #[test]
+    fn a_first_listing_is_around_only_while_its_stamp_is_fresh() {
+        const WINDOW_MS: u64 = 3 * 60_000;
+        const TOLERANCE_MS: u64 = 15 * 60_000;
+        assert_eq!(BROWSER_FRESH_TOLERANCE, Duration::from_secs(15 * 60));
+        assert!(first_listing_is_fresh(Some(WALL), WALL), "seen now");
+        assert!(
+            first_listing_is_fresh(Some(WALL - WINDOW_MS - TOLERANCE_MS), WALL),
+            "eighteen minutes ago, to the millisecond"
+        );
+        assert!(
+            !first_listing_is_fresh(Some(WALL - WINDOW_MS - TOLERANCE_MS - 1), WALL),
+            "and a millisecond more"
+        );
+        // The bound is the same on both sides: a stamp ahead of this clock
+        // is a clock behind the server's, by as much.
+        assert!(
+            first_listing_is_fresh(Some(WALL + WINDOW_MS + TOLERANCE_MS), WALL),
+            "a clock eighteen minutes behind the server's"
+        );
+        assert!(
+            !first_listing_is_fresh(Some(WALL + WINDOW_MS + TOLERANCE_MS + 1), WALL),
+            "and a millisecond further"
+        );
+        assert!(!first_listing_is_fresh(None, WALL), "no stamp is not fresh");
+        let web = identity("fresh-web");
+        let (directory, _hands) = timed();
+        // Listed with a stamp from another day: listed, and no tab around.
+        directory.update(
+            "me",
+            vec![row("me", Some(ROOM))],
+            vec![browser(&web.id_string(), ROOM, Some(WALL - 86_400_000))],
+        );
+        assert_eq!(directory.browsers().len(), 1);
+        assert!(
+            !directory.any_browser_around(),
+            "a tab closed a day ago is no tab around"
+        );
+    }
+
+    /// 0.22.0 (a review's finding): the chat node is asked about its
+    /// members only after the account's list was read — never off a list
+    /// nobody read, and not again after a clear.
+    #[test]
+    fn the_list_counts_as_read_only_after_a_read_and_not_after_a_clear() {
+        let (directory, _hands) = timed();
+        assert!(!directory.read_since_clear(), "no read yet");
+        directory.update("me", vec![row("me", Some(ROOM))], Vec::new());
+        assert!(directory.read_since_clear());
+        directory.update_machines("me", vec![row("me", Some(ROOM))]);
+        assert!(
+            directory.read_since_clear(),
+            "a read that could not read the browsers is a read"
+        );
+        directory.clear();
+        assert!(
+            !directory.read_since_clear(),
+            "cleared: nobody is named until the next read"
+        );
+        directory.update("me", vec![row("me", Some(ROOM))], Vec::new());
+        assert!(directory.read_since_clear());
+        assert!(!AccountDirectory::default().read_since_clear());
+    }
+
+    /// 0.22.0: what a browser is called outside the rail — the directory's
+    /// name without " (browser)", then " · website"; two of one name are
+    /// told apart by the last six characters of their peer ids.
+    #[test]
+    fn a_browser_is_called_by_its_name_without_the_suffix_then_website() {
+        let (a, b, c) = (
+            identity("shown-a"),
+            identity("shown-b"),
+            identity("shown-c"),
+        );
+        let (pa, pb, pc) = (a.id_string(), b.id_string(), c.id_string());
+        let directory = AccountDirectory::default();
+        directory.update(
+            "me",
+            vec![row("me", Some(ROOM))],
+            vec![
+                AccountBrowserDto {
+                    name: "fleetowner (browser)".into(),
+                    ..browser(&pa, ROOM, None)
+                },
+                AccountBrowserDto {
+                    name: "fleetowner (browser)".into(),
+                    ..browser(&pb, ROOM, None)
+                },
+                AccountBrowserDto {
+                    name: "other (browser) (browser)".into(),
+                    ..browser(&pc, ROOM, None)
+                },
+            ],
+        );
+        fn tail(peer: &str) -> &str {
+            peer.get(peer.len() - 6..).unwrap_or(peer)
+        }
+        assert_eq!(
+            directory.browser_shown_name(&pa),
+            Some(format!("fleetowner {} · website", tail(&pa)))
+        );
+        assert_eq!(
+            directory.browser_shown_name(&pb),
+            Some(format!("fleetowner {} · website", tail(&pb)))
+        );
+        assert_eq!(
+            directory.browser_shown_name(&pc),
+            Some("other (browser) · website".to_owned()),
+            "exactly the suffix goes, and only at the end"
+        );
+        assert_eq!(
+            directory.browser_shown_name(&pa.to_uppercase()),
+            directory.browser_shown_name(&pa),
+            "a peer id in any case of letter"
+        );
+        assert_eq!(
+            directory.browser_shown_name("12D3KooWnobody"),
+            None,
+            "a peer id the list does not name"
+        );
     }
 
     /// 0.22.0: a browser the list no longer names is handed to the node
