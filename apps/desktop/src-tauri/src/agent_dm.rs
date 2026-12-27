@@ -1968,6 +1968,21 @@ mod tests {
         );
     }
 
+    /// This build takes a stop that names its ask, so it can be stopped —
+    /// but only if its own number is [`STOP_SINCE`] or later, for every
+    /// other computer reads that number. The release raises the version in
+    /// the commit this test stands in: a release that forgot the number
+    /// fails here, not in the fleet.
+    #[test]
+    fn this_build_is_new_enough_to_be_stopped() {
+        let own = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            too_old_to_stop("this computer", Some(own)),
+            None,
+            "this build is {own}; a stop needs {STOP_SINCE:?} or later"
+        );
+    }
+
     /// The file as the app compiles it — everything above its tests.
     fn code_above_the_tests() -> &'static str {
         include_str!("agent_dm.rs")
