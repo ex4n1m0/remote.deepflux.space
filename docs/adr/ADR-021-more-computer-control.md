@@ -5,6 +5,11 @@ Status: **implemented and released as 0.16.1** on branch `feat/deepclaw`
 Extends ADR-020 (Deeparzak) and ADR-015 (native computer use); changes the
 account's sign-up rule of ADR-019.
 
+**Note, 2027-01-03 (0.23.0, ADR-034):** the working light — the amber strip
+at the top of the monitor — is gone by the owner's ruling ("this is not
+needed, work silently is better"). The stop key, its chord and every reason
+a stop may give are as this record describes; only the strip was removed.
+
 ## The owner's words (2026-12-20)
 
 > "do a check on all the tools that are currently added to DEEPARZAK and

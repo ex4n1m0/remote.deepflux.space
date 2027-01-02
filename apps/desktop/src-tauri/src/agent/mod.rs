@@ -398,6 +398,310 @@ pub enum AssistantEvent {
     },
 }
 
+/// One thing that happened in a turn another machine asked for (0.23.0):
+/// what the pane HERE is shown as it happens (ADR-030), sent on to the
+/// machine that asked, so it sees the work move where it used to wait in
+/// silence until the answer (the owner, 2027-01-02: "we don't get any
+/// progress indication … even if it's just updated every 5 seconds will be
+/// better than nothing"). Bounded by [`progress_of`]; a batch of them is one
+/// direct message of the `progress` role
+/// ([`crate::agent_dm::send_progress`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProgressEvent {
+    /// The turn began: the machine that was asked took the ask up.
+    Started,
+    /// The model's own chain of thought for one step, when the upstream
+    /// returns it.
+    Thinking { text: String },
+    /// The model's words written while it works.
+    Words { text: String },
+    /// A tool call begins: its number in the turn, its name and the model's
+    /// real input, before it runs.
+    ToolStart {
+        call: u64,
+        name: String,
+        args: String,
+    },
+    /// That tool call's real output, bounded; `call` is the start's.
+    ToolDone {
+        call: u64,
+        name: String,
+        summary: String,
+    },
+}
+
+/// 0.23.0: how a send of the turn's progress to the machine that asked
+/// ended — said by the sender ([`crate::agent_dm::send_progress`]) and read
+/// by [`TurnProgress::send_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Went {
+    /// At least one message went out.
+    Sent,
+    /// Nothing went, and nothing is wrong: by mail the slot was busy before
+    /// the first message. The events are still the truth of the turn — they
+    /// are kept, and go when the slot is free.
+    Held,
+    /// Nothing went, and nothing is the turn's to keep: the asker is gone or
+    /// takes nothing by mail, the chat is down, or the chat thread did not
+    /// take it. It said what happened THEN.
+    Dropped,
+}
+
+/// 0.23.0 — what one event may carry to the machine that asked, in BYTES
+/// of text: smaller than the pane's ([`THINKING_DISPLAY_CAP`] and the rest),
+/// for it crosses a sealed frame of one direct message, several events at a
+/// time, and is read at a glance from another computer. In bytes on purpose:
+/// one event, written as JSON, must always fit one message whatever its
+/// characters — a character is up to four bytes, and one that JSON escapes
+/// becomes six, and the batch is escaped once more as it travels as one
+/// text (every backslash of it doubles: seven a character, the most a byte
+/// can cost) — so even the largest of these (1,000 escaped characters:
+/// 7,000 bytes on the wire) stays under a message's budget, and the first
+/// event of a batch is never one too large to send.
+const PROGRESS_TEXT_CAP: usize = 1_000;
+const PROGRESS_ARGS_CAP: usize = 600;
+const PROGRESS_SUMMARY_CAP: usize = 800;
+
+/// `text` under `cap` BYTES — [`bounded`]'s rule over bytes rather than
+/// characters, so what it returns has a size the wire can count on: whole
+/// under the cap; past it the longest start that fits, on a character
+/// boundary, and an honest line about what was cut.
+fn bounded_bytes(text: &str, cap: usize) -> String {
+    if text.len() <= cap {
+        return text.to_owned();
+    }
+    let kept = clipped_bytes(text, cap);
+    format!(
+        "{kept}\n[… cut here — first {} of {} characters]",
+        kept.chars().count(),
+        text.chars().count()
+    )
+}
+
+/// The longest start of `text` within `cap` bytes, on a character boundary
+/// and with nothing added: for a tool's name, which is one short word for
+/// every tool there is.
+fn clipped_bytes(text: &str, cap: usize) -> &str {
+    if text.len() <= cap {
+        return text;
+    }
+    let mut end = cap;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// A tool's name as it travels to the machine that asked: whole for every
+/// tool of this app; a longer word — none of this app's — is cut at 120
+/// bytes, so a stranger's string costs no more of a message.
+fn name_of(name: &str) -> String {
+    clipped_bytes(name, 120).to_owned()
+}
+
+/// One event of a turn as the machine that asked hears of it (0.23.0):
+/// its thinking, its words, each tool call's start and result — bounded in
+/// bytes ([`bounded_bytes`]), each with an honest line about what was cut.
+/// Nothing else is of the asker's: the busy flag, the end of the turn, a
+/// question put to the person HERE (which only they may answer), and the
+/// final answer, which travels as the reply itself.
+pub(crate) fn progress_of(event: &AssistantEvent) -> Option<ProgressEvent> {
+    match event {
+        AssistantEvent::Thinking { text } => Some(ProgressEvent::Thinking {
+            text: bounded_bytes(text, PROGRESS_TEXT_CAP),
+        }),
+        AssistantEvent::Message { role, content } if role == "assistant" => {
+            Some(ProgressEvent::Words {
+                text: bounded_bytes(content, PROGRESS_TEXT_CAP),
+            })
+        }
+        AssistantEvent::ToolStart { call, name, args } => Some(ProgressEvent::ToolStart {
+            call: *call,
+            name: name_of(name),
+            args: bounded_bytes(args, PROGRESS_ARGS_CAP),
+        }),
+        AssistantEvent::ToolCall {
+            call,
+            name,
+            summary,
+            ..
+        } => Some(ProgressEvent::ToolDone {
+            call: *call,
+            name: name_of(name),
+            summary: bounded_bytes(summary, PROGRESS_SUMMARY_CAP),
+        }),
+        AssistantEvent::Message { .. }
+        | AssistantEvent::Busy { .. }
+        | AssistantEvent::Done { .. }
+        | AssistantEvent::Error { .. }
+        | AssistantEvent::Confirm { .. }
+        | AssistantEvent::ConfirmDone { .. } => None,
+    }
+}
+
+/// How often at most the machine that asked hears of the turn it asked for:
+/// one message every five seconds, and the rest once more before the
+/// answer. What happens in between is not lost — it goes with the next
+/// message ([`TurnProgress::note`]).
+const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+/// At most this many events wait for the next message; past it the oldest
+/// give way. A turn's whole five seconds are a handful; this is a ceiling,
+/// not a pace. (More than one message carries — `agent_dm` packs them into
+/// as many as they need.)
+pub(crate) const PROGRESS_KEPT: usize = 100;
+
+thread_local! {
+    /// 0.23.0: while a turn that a direct ask started runs on this thread,
+    /// what it keeps for the machine that asked ([`TurnProgress`]), shared
+    /// with the turn's own timer thread ([`watch_progress`]). `None` for
+    /// the person's own turn, a scheduled task's, between turns — and on
+    /// every other thread, where nothing is ever kept.
+    static PROGRESS: std::cell::RefCell<Option<SharedProgress>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A turn's progress as its two threads share it: the worker's, which notes
+/// what happens, and the timer's, which sends what waits.
+type SharedProgress = std::sync::Arc<std::sync::Mutex<TurnProgress>>;
+
+/// What the turn running on this thread keeps for the machine that asked
+/// (0.23.0): the ask it is, what was posted since the last message went,
+/// and when that was. Set as the turn begins, and taken as it ends
+/// ([`flush_progress`]) — before the answer is posted, which is not kept.
+struct TurnProgress {
+    call: String,
+    waiting: Vec<ProgressEvent>,
+    last_sent: Option<std::time::Instant>,
+}
+
+impl TurnProgress {
+    /// The turn that answers the ask `call` begins: said at once, so the
+    /// machine that asked sees its ask was taken up — and its timer thread
+    /// starts, which sends what waits when its five seconds are up.
+    fn begins(app: &AppHandle, call: &str) -> SharedProgress {
+        let progress: SharedProgress = std::sync::Arc::new(std::sync::Mutex::new(Self {
+            call: call.to_owned(),
+            waiting: vec![ProgressEvent::Started],
+            last_sent: None,
+        }));
+        progress
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .send(app, false);
+        // As `watch_for_stop` starts its own: a thread that cannot start
+        // costs the timer alone — each event still tries.
+        let _ = std::thread::Builder::new()
+            .name("agent-progress-watch".into())
+            .spawn({
+                let app = app.clone();
+                let weak = std::sync::Arc::downgrade(&progress);
+                move || watch_progress(app, weak)
+            });
+        progress
+    }
+
+    /// One event of the turn, as the pane had it: kept, and sent on when
+    /// its five seconds have passed. (The rest of the time the timer sends
+    /// it — [`watch_progress`]: a long tool posts nothing while it runs.)
+    fn note(&mut self, app: &AppHandle, event: &AssistantEvent) {
+        let Some(event) = progress_of(event) else {
+            return;
+        };
+        self.waiting.push(event);
+        while self.waiting.len() > PROGRESS_KEPT {
+            self.waiting.remove(0);
+        }
+        if self
+            .last_sent
+            .is_none_or(|at| at.elapsed() >= PROGRESS_EVERY)
+        {
+            self.send(app, false);
+        }
+    }
+
+    /// What is waiting goes now. What could not go is not kept for another
+    /// try — unless it was HELD ([`Went`]): by mail, a busy slot before the
+    /// first message keeps the whole batch for the next try, so a turn by
+    /// mail does not lose what it posted between two slots (a review found
+    /// each mailed message carrying one event, and the last batch nothing).
+    /// `last`: the turn's own last batch (`flush_progress`), which by mail
+    /// goes whatever the mailbox's spacing. Called with the progress held
+    /// ([`SharedProgress`]), so two threads never send the same events, and
+    /// the timer sends nothing after the turn's own last message
+    /// ([`flush_progress`]).
+    fn send(&mut self, app: &AppHandle, last: bool) {
+        let call = self.call.clone();
+        self.send_with(last, |events, last| {
+            crate::agent_dm::send_progress(app, &call, events, last)
+        });
+    }
+
+    /// [`Self::send`]'s own rule, with the sender as it is given (the app's
+    /// road in the app, a stand-in in a test): what waits is taken, and
+    /// goes back whole when it was held — first of the line, though nothing
+    /// could have been pushed meanwhile, the progress being held throughout.
+    fn send_with(&mut self, last: bool, send: impl FnOnce(&[ProgressEvent], bool) -> Went) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        let events = std::mem::take(&mut self.waiting);
+        match send(&events, last) {
+            Went::Sent => self.last_sent = Some(std::time::Instant::now()),
+            Went::Held => {
+                let mut back = events;
+                back.append(&mut self.waiting);
+                self.waiting = back;
+            }
+            Went::Dropped => {}
+        }
+    }
+}
+
+/// How often the timer thread of a turn's progress looks: what waits goes
+/// between five and five and a half seconds after the last message went.
+const PROGRESS_TICK: Duration = Duration::from_millis(500);
+
+/// The timer thread of a turn's progress (0.23.0): what waits goes once its
+/// five seconds are up, whether or not anything more happens in the turn. A
+/// long tool posts nothing while it runs — without this thread, its start,
+/// and all kept before it, would wait for the tool to end, and the machine
+/// that asked would see "working…" and nothing else meanwhile. Only past a
+/// message that WENT: while none did, each event tries, as before, and a
+/// failed one is not tried again every tick. The thread holds the progress
+/// weakly: the turn's end takes it ([`flush_progress`]), and the thread
+/// then finds nothing, and ends.
+fn watch_progress(app: AppHandle, progress: std::sync::Weak<std::sync::Mutex<TurnProgress>>) {
+    loop {
+        std::thread::sleep(PROGRESS_TICK);
+        let Some(progress) = progress.upgrade() else {
+            return;
+        };
+        let mut progress = progress.lock().unwrap_or_else(|p| p.into_inner());
+        if progress
+            .last_sent
+            .is_some_and(|at| at.elapsed() >= PROGRESS_EVERY)
+        {
+            progress.send(&app, false);
+        }
+    }
+}
+
+/// The turn over ([`run_worker`]), what it still kept for the machine that
+/// asked goes now — before the answer, which follows it the same way; and
+/// nothing after this is kept, the answer's own posting among it.
+fn flush_progress(app: &AppHandle) {
+    let Some(progress) = PROGRESS.with(|cell| cell.borrow_mut().take()) else {
+        return;
+    };
+    // Under the lock: the timer thread, if it holds the progress at this
+    // moment, sends before this and nothing after it.
+    progress
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .send(app, true);
+}
+
 /// The human's answer to a pending question: yes or no.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConfirmAnswer {
@@ -1321,6 +1625,17 @@ fn emit(app: &AppHandle, event: AssistantEvent) {
         return;
     }
     services.assistant.note(&event);
+    // 0.23.0: a turn another machine asked for tells that machine, as it
+    // happens, what its own pane is shown (`TurnProgress`). The shared
+    // progress is taken out of the thread-local first: nothing of it is
+    // borrowed while it is locked and sent.
+    let progress = PROGRESS.with(|cell| cell.borrow().clone());
+    if let Some(progress) = progress {
+        progress
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .note(app, &event);
+    }
     post(app, event);
 }
 
@@ -1929,15 +2244,30 @@ fn run_worker(app: AppHandle, rx: Receiver<Queued>, generation: u64) {
                 continue;
             }
         };
+        // 0.23.0: a turn that a direct ask started tells the machine that
+        // asked what happens in it as it happens — its thinking, its words,
+        // each tool call — at most one message every five seconds, and the
+        // rest before its answer (`TurnProgress`).
+        if let Some(call) = fleet_call_id
+            .as_deref()
+            .filter(|call| crate::agent_dm::is_dm_call(call))
+        {
+            // Begun OUTSIDE the thread-local's borrow: `begins` sends, and
+            // nothing that sends may find that borrow taken (a review).
+            let begun = TurnProgress::begins(&app, call);
+            PROGRESS.with(|cell| {
+                *cell.borrow_mut() = Some(begun);
+            });
+        }
         emit(&app, AssistantEvent::Busy { on: true });
         log.push(ChatTurn::user(&user_text));
         let turn_mark = log.len();
         // ADR-019 step 4: a turn begins — nothing of it has been asked yet
         // (what it asks is what `chat_wait` waits for).
         tools::turn_started();
-        // ADR-021: the light is on for as long as the turn runs; the brake
-        // was armed for this turn alone as the turn began.
-        stop::working_light(true);
+        // ADR-021: the brake counts the key for as long as the turn runs
+        // (0.23.0: in silence — nothing is drawn on the screen).
+        stop::working(true);
         // 0.21.0: and from here a stop taken at this computer is sent on for
         // the asks of this turn at once, whoever holds the worker.
         watch_for_stop(app.clone(), turn);
@@ -1960,10 +2290,11 @@ fn run_worker(app: AppHandle, rx: Receiver<Queued>, generation: u64) {
         // stops sent when a stop taken here is on: the turn's watcher
         // normally sent them already, the moment it was taken.
         let left = services.assistant.turn_ended();
-        // After a brake the red "stopped" light stays up a moment on its
-        // own (see `stop::working_light`).
-        stop::working_light(false);
+        stop::working(false);
         send_stops(&app, left);
+        // 0.23.0: what the turn still kept for the machine that asked goes
+        // before its answer, and nothing after it is kept.
+        flush_progress(&app);
         // ADR-021: the brake also takes back a restart or shutdown the
         // agent scheduled in THIS turn — and the person is told what became
         // of it however the turn ended (a final review finding, 2026-12-20:
@@ -2080,6 +2411,11 @@ impl Drop for BusyGuard {
         let services = self.0.state::<crate::commands::AppServices>();
         assistant_busy(&self.0, false);
         drop(services.assistant.turn_ended());
+        // 0.23.0: a worker dying with a turn's flag still up — outside the
+        // turn's own guard — leaves no brake armed for a turn that is not
+        // running: with nothing drawn any more (ADR-034), that would be
+        // felt only as the next turn refused as stopped.
+        stop::working(false);
     }
 }
 
@@ -2840,6 +3176,434 @@ mod tests {
         let cut = bounded(&emoji, 10);
         assert!(cut.starts_with(&"😀".repeat(10)));
         assert!(cut.contains("first 10 of 12 characters"));
+    }
+
+    /// 0.23.0 (the owner: "get the thinking text back to the user so that
+    /// we can see progress"): what a turn tells the machine that asked is
+    /// what its own pane is shown while it works — the model's thinking and
+    /// words, each tool call's start and result — and nothing else: not the
+    /// ask as it arrived, not the busy flag, the end, a failure or a
+    /// question put to the person here, and not the answer (that is the
+    /// reply). Each bounded for the wire, with an honest line about the cut.
+    #[test]
+    fn progress_is_the_turn_s_thinking_words_and_tools_and_nothing_else() {
+        let words = |role: &str| AssistantEvent::Message {
+            role: role.to_owned(),
+            content: "I'll look at the screen first.".to_owned(),
+        };
+        assert_eq!(
+            progress_of(&AssistantEvent::Thinking {
+                text: "the user wants the time".to_owned(),
+            }),
+            Some(ProgressEvent::Thinking {
+                text: "the user wants the time".to_owned(),
+            })
+        );
+        assert_eq!(
+            progress_of(&words("assistant")),
+            Some(ProgressEvent::Words {
+                text: "I'll look at the screen first.".to_owned(),
+            })
+        );
+        assert_eq!(
+            progress_of(&words("peer-agent")),
+            None,
+            "the ask as it arrived is the asker's own words"
+        );
+        assert_eq!(progress_of(&words("scheduled")), None);
+        assert_eq!(
+            progress_of(&AssistantEvent::ToolStart {
+                call: 1,
+                name: "run_shell".to_owned(),
+                args: "{\"cmd\":\"dir\"}".to_owned(),
+            }),
+            Some(ProgressEvent::ToolStart {
+                call: 1,
+                name: "run_shell".to_owned(),
+                args: "{\"cmd\":\"dir\"}".to_owned(),
+            })
+        );
+        assert_eq!(
+            progress_of(&AssistantEvent::ToolCall {
+                call: 1,
+                name: "run_shell".to_owned(),
+                args: "{\"cmd\":\"dir\"}".to_owned(),
+                summary: "a.txt".to_owned(),
+            }),
+            Some(ProgressEvent::ToolDone {
+                call: 1,
+                name: "run_shell".to_owned(),
+                summary: "a.txt".to_owned(),
+            })
+        );
+        assert_eq!(progress_of(&AssistantEvent::Busy { on: true }), None);
+        assert_eq!(progress_of(&AssistantEvent::Busy { on: false }), None);
+        assert_eq!(progress_of(&AssistantEvent::Done { ok: true }), None);
+        assert_eq!(
+            progress_of(&AssistantEvent::Error {
+                message: "provider error".to_owned(),
+            }),
+            None,
+            "a failure is the reply's own news"
+        );
+        let question = AssistantEvent::Confirm {
+            id: 1,
+            question: "Delete it?".to_owned(),
+            detail: String::new(),
+        };
+        assert!(
+            progress_of(&question).is_none(),
+            "a question put to the person HERE is theirs alone to answer"
+        );
+        assert_eq!(progress_of(&AssistantEvent::ConfirmDone { id: 1 }), None);
+        // Bounded for the wire, smaller than the pane's bounds, and said.
+        let long = |n: usize| "x".repeat(n);
+        let cut = progress_of(&AssistantEvent::Message {
+            role: "assistant".to_owned(),
+            content: long(THINKING_DISPLAY_CAP + 1),
+        })
+        .expect("words");
+        assert!(matches!(cut, ProgressEvent::Words { ref text } if text.contains("cut here")));
+        for (event, cap) in [
+            (
+                progress_of(&AssistantEvent::Thinking { text: long(9_000) }).unwrap(),
+                PROGRESS_TEXT_CAP,
+            ),
+            (
+                progress_of(&AssistantEvent::Message {
+                    role: "assistant".to_owned(),
+                    content: long(9_000),
+                })
+                .unwrap(),
+                PROGRESS_TEXT_CAP,
+            ),
+            (
+                progress_of(&AssistantEvent::ToolStart {
+                    call: 1,
+                    name: "fs_read".to_owned(),
+                    args: long(2_000),
+                })
+                .unwrap(),
+                PROGRESS_ARGS_CAP,
+            ),
+            (
+                progress_of(&AssistantEvent::ToolCall {
+                    call: 1,
+                    name: "fs_read".to_owned(),
+                    args: String::new(),
+                    summary: long(4_000),
+                })
+                .unwrap(),
+                PROGRESS_SUMMARY_CAP,
+            ),
+        ] {
+            let text = serde_json::to_string(&event).expect("serializes");
+            let travel = text.chars().count();
+            assert!(
+                travel < cap + 120,
+                "{cap}: {travel} characters travel — the cut's own line only"
+            );
+        }
+        const {
+            assert!(PROGRESS_TEXT_CAP < THINKING_DISPLAY_CAP);
+            assert!(PROGRESS_SUMMARY_CAP < TOOL_OUTPUT_DISPLAY_CAP);
+            assert!(PROGRESS_EVERY.as_secs() == 5);
+            assert!(PROGRESS_KEPT >= 64);
+        }
+    }
+
+    /// How one travels, so the window and the website read the same shape:
+    /// a `kind` and its own fields, nothing more.
+    #[test]
+    fn a_progress_event_travels_by_its_kind() {
+        assert_eq!(
+            serde_json::to_string(&ProgressEvent::Started).expect("serializes"),
+            "{\"kind\":\"started\"}"
+        );
+        for (event, as_json) in [
+            (ProgressEvent::Started, json!({ "kind": "started" })),
+            (
+                ProgressEvent::Thinking {
+                    text: "where is the clock".to_owned(),
+                },
+                json!({ "kind": "thinking", "text": "where is the clock" }),
+            ),
+            (
+                ProgressEvent::Words {
+                    text: "Looking now.".to_owned(),
+                },
+                json!({ "kind": "words", "text": "Looking now." }),
+            ),
+            (
+                ProgressEvent::ToolStart {
+                    call: 2,
+                    name: "local_screenshot".to_owned(),
+                    args: "{}".to_owned(),
+                },
+                json!({ "kind": "tool_start", "call": 2, "name": "local_screenshot", "args": "{}" }),
+            ),
+            (
+                ProgressEvent::ToolDone {
+                    call: 2,
+                    name: "local_screenshot".to_owned(),
+                    summary: "the desktop, 1920x1080".to_owned(),
+                },
+                json!({
+                    "kind": "tool_done",
+                    "call": 2,
+                    "name": "local_screenshot",
+                    "summary": "the desktop, 1920x1080",
+                }),
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_value(&event).expect("serializes"),
+                as_json,
+                "{event:?}"
+            );
+            assert_eq!(
+                serde_json::from_value::<ProgressEvent>(as_json.clone()).expect("reads back"),
+                event
+            );
+        }
+        // A kind this build does not know reads as nothing — never as an
+        // event of another kind.
+        assert!(serde_json::from_value::<ProgressEvent>(json!({ "kind": "orders" })).is_err());
+    }
+
+    /// 0.23.0: what one event carries is bounded in BYTES, on a character
+    /// boundary, with an honest line about the cut — so that, whatever its
+    /// characters, one event written as JSON always fits one message (the
+    /// budget itself is agent_dm's, and its own test holds the two
+    /// together). A tool's name is cut plain: every tool's is one short
+    /// word.
+    #[test]
+    fn progress_bounds_are_bytes_and_never_split_a_character() {
+        assert_eq!(bounded_bytes("short", 10), "short");
+        // Two-byte characters: five bytes of room hold two, not two and a half.
+        let cut = bounded_bytes(&"é".repeat(10), 5);
+        assert!(
+            cut.starts_with("éé\n[… cut here — first 2 of 10 characters]"),
+            "{cut}"
+        );
+        assert_eq!("é".repeat(2).len(), 4, "and never a byte over the cap");
+        // Four-byte characters, and the cut note tells the truth in characters.
+        let cut = bounded_bytes(&"😀".repeat(10), 9);
+        assert!(
+            cut.starts_with("😀😀\n[… cut here — first 2 of 10 characters]"),
+            "{cut}"
+        );
+        // A whole text at the cap is left as it is.
+        assert_eq!(bounded_bytes(&"x".repeat(7), 7), "x".repeat(7));
+        assert_eq!(bounded_bytes(&"é".repeat(3), 6), "é".repeat(3));
+        // A tool's name.
+        assert_eq!(name_of("local_screenshot"), "local_screenshot");
+        assert_eq!(name_of(&"x".repeat(200)), "x".repeat(120));
+        assert_eq!(name_of(&"é".repeat(100)), "é".repeat(60));
+        // The most a character costs on the wire is seven bytes (escaped by
+        // the event's JSON, its backslash doubled as the batch travels as
+        // one text), and a message's budget is 7,680: the cap leaves room
+        // for the event's own frame and its honest line about the cut.
+        const {
+            assert!(PROGRESS_TEXT_CAP <= 1_090 && PROGRESS_ARGS_CAP <= 1_090);
+            assert!(PROGRESS_SUMMARY_CAP <= 1_090);
+        }
+    }
+
+    /// 0.23.0: the worker keeps progress only for a turn that a DIRECT ASK
+    /// started, from the moment the turn begins until it is over — and
+    /// what is left goes BEFORE the answer, which is posted after and is not
+    /// kept; `emit` notes it only past the filter that retires an old
+    /// worker's events. (Read as text: the loop runs only with the app.)
+    #[test]
+    fn the_worker_keeps_progress_for_a_direct_ask_s_turn_and_flushes_it_before_the_answer() {
+        let code = code_above_the_tests();
+        let worker = code.split_once("fn run_worker(").expect("the worker").1;
+        let begun = worker
+            .split_once("TurnStart::Begun(turn) => turn,")
+            .expect("the turn begins")
+            .1;
+        let at = |what: &str| {
+            begun
+                .find(what)
+                .unwrap_or_else(|| panic!("\"{what}\" is not in the worker"))
+        };
+        assert!(
+            at(".filter(|call| crate::agent_dm::is_dm_call(call))")
+                < at("TurnProgress::begins(&app, call)"),
+            "only a turn that a direct ask started tells its asker"
+        );
+        assert!(
+            at("TurnProgress::begins(&app, call)")
+                < at("run_turn(&app, &mut log, &mut shots, origin)"),
+            "the asker hears the turn was taken up before it runs"
+        );
+        // …and begun outside the thread-local's borrow: it sends.
+        assert!(
+            at("let begun = TurnProgress::begins(&app, call);") < at("PROGRESS.with(|cell| {"),
+            "nothing that sends finds the borrow taken"
+        );
+        let over = begun
+            .split_once("let left = services.assistant.turn_ended();")
+            .expect("it ends")
+            .1;
+        let flushed = over
+            .find("flush_progress(&app);")
+            .expect("what is left goes");
+        for after_it in [
+            "send_agent_reply(",
+            "send_failure_reply(",
+            "content: final_text.clone(),",
+        ] {
+            assert!(
+                flushed
+                    < over
+                        .find(after_it)
+                        .unwrap_or_else(|| panic!("\"{after_it}\" is gone")),
+                "the answer is sent and posted after the flush"
+            );
+        }
+        // `emit`: noted past the retired-worker filter, before the event
+        // reaches the pane — and with nothing borrowed while the progress
+        // is locked and sent (the shared keep is taken out first).
+        let emit = block_after(code, "fn emit(app: &AppHandle, event: AssistantEvent) {", 0);
+        let filter = emit.find("event_may_reach_the_pane").expect("the filter");
+        let noted = emit.find(".note(app, &event);").expect("it is noted");
+        assert!(filter < noted && noted < emit.find("post(app, event);").expect("posted"));
+        assert!(
+            emit.contains("let progress = PROGRESS.with(|cell| cell.borrow().clone());"),
+            "nothing of the thread-local is borrowed while it is sent"
+        );
+        // What is noted: the turn's own events through `progress_of`, and a
+        // message no more often than `PROGRESS_EVERY`.
+        let note = block_after(
+            code,
+            "fn note(&mut self, app: &AppHandle, event: &AssistantEvent) {",
+            4,
+        );
+        assert!(note.contains("progress_of(event)"));
+        assert!(note.contains(".is_none_or(|at| at.elapsed() >= PROGRESS_EVERY)"));
+        assert!(note.contains("PROGRESS_KEPT"));
+        // …and the flush takes the thread's keep, so the answer's own
+        // posting finds nothing.
+        let flush = block_after(code, "fn flush_progress(app: &AppHandle) {", 0);
+        assert!(flush.contains("PROGRESS.with(|cell| cell.borrow_mut().take())"));
+        // The timer (a review's finding: "every five seconds" was "at the
+        // next event", so a long tool showed nothing while it ran): started
+        // with the turn, holding the progress weakly — the turn's end takes
+        // it, and the thread ends — and only past a message that WENT, so a
+        // failed one is not tried again every tick.
+        let begins = block_after(
+            code,
+            "fn begins(app: &AppHandle, call: &str) -> SharedProgress {",
+            4,
+        );
+        assert!(begins.contains("std::sync::Arc::downgrade(&progress)"));
+        assert!(begins.contains("move || watch_progress(app, weak)"));
+        let watch = block_after(
+            code,
+            "fn watch_progress(app: AppHandle, progress: std::sync::Weak<std::sync::Mutex<TurnProgress>>) {",
+            0,
+        );
+        assert!(watch.contains("std::thread::sleep(PROGRESS_TICK);"));
+        assert!(watch.contains("let Some(progress) = progress.upgrade() else {"));
+        assert!(watch.contains(".is_some_and(|at| at.elapsed() >= PROGRESS_EVERY)"));
+        // Sent under the lock by all three: two threads never send the same
+        // events, and the timer sends nothing after the turn's own last.
+        let send = block_after(code, "fn send(&mut self, app: &AppHandle, last: bool) {", 4);
+        assert!(send.contains("send_progress(app, &call, events, last)"));
+        let kept = block_after(
+            code,
+            "fn send_with(&mut self, last: bool, send: impl FnOnce(&[ProgressEvent], bool) -> Went) {",
+            4,
+        );
+        assert!(kept.contains("std::mem::take(&mut self.waiting)"));
+        assert!(kept.contains("Went::Held => {"));
+        assert!(kept.contains("back.append(&mut self.waiting);"));
+        assert!(kept.contains("self.waiting = back;"));
+        for (block, called) in [
+            (flush, ".send(app, true);"),
+            (watch, ".send(&app, false);"),
+            (emit, ".note(app, &event);"),
+        ] {
+            let locked = block
+                .find(".lock()")
+                .unwrap_or_else(|| panic!("the progress is held while it is sent: {called}"));
+            assert!(
+                locked < block.find(called).unwrap_or_else(|| panic!("{called}")),
+                "under the lock: {called}"
+            );
+        }
+        // The turn's LAST batch alone is "last" — by mail it goes whatever
+        // the mailbox's spacing; the turn's start and the timer's are not.
+        let begins = block_after(
+            code,
+            "fn begins(app: &AppHandle, call: &str) -> SharedProgress {",
+            4,
+        );
+        assert!(begins.contains(".send(app, false);"));
+        assert_eq!(
+            PROGRESS_TICK * 11,
+            Duration::from_millis(5_500),
+            "what waits goes between five seconds and five and a half"
+        );
+    }
+
+    /// 0.23.0 (a focused review's finding: by mail, a busy slot threw the
+    /// waiting batch away — after `started` each mailed message carried ONE
+    /// event, and the turn's last batch was usually empty). A send that was
+    /// HELD puts its events back and moves no clock; one that went empties
+    /// the keep and moves it; one that was dropped empties the keep. Run
+    /// here with a stand-in for the sender: the rule is the turn's own.
+    #[test]
+    fn a_progress_send_that_was_held_keeps_its_batch_for_the_next_try() {
+        let words = |text: &str| ProgressEvent::Words {
+            text: text.to_owned(),
+        };
+        let start = |call: u64| ProgressEvent::ToolStart {
+            call,
+            name: "t".to_owned(),
+            args: String::new(),
+        };
+        let done = |call: u64| ProgressEvent::ToolDone {
+            call,
+            name: "t".to_owned(),
+            summary: "ok".to_owned(),
+        };
+        let began = std::time::Instant::now();
+        let mut progress = TurnProgress {
+            call: "agentdm-held".to_owned(),
+            waiting: vec![words("one"), start(1)],
+            last_sent: Some(began),
+        };
+        // Held: everything is still there, and nothing counts as sent — the
+        // next try is the very next event's.
+        progress.send_with(false, |events, last| {
+            assert_eq!(events, vec![words("one"), start(1)]);
+            assert!(!last);
+            Went::Held
+        });
+        assert_eq!(progress.waiting, vec![words("one"), start(1)]);
+        assert_eq!(progress.last_sent, Some(began));
+        // What comes in meanwhile stands behind what was held, and the
+        // turn's last batch carries all of it — the tool's result too, which
+        // would else have read "no result — the answer came first".
+        progress.waiting.push(done(1));
+        progress.send_with(true, |events, last| {
+            assert_eq!(events, vec![words("one"), start(1), done(1)]);
+            assert!(last);
+            Went::Sent
+        });
+        assert!(progress.waiting.is_empty());
+        assert!(progress.last_sent.is_some_and(|at| at > began));
+        // Dropped: said what happened then — the keep is not the turn's.
+        let sent_at = progress.last_sent;
+        progress.waiting.push(words("two"));
+        progress.send_with(false, |_, _| Went::Dropped);
+        assert!(progress.waiting.is_empty());
+        assert_eq!(progress.last_sent, sent_at);
+        // Nothing waiting: the sender is not asked at all.
+        progress.send_with(false, |_, _| panic!("asked with nothing waiting"));
     }
 
     #[test]
@@ -3965,8 +4729,8 @@ mod tests {
         // it — and the worker sends what is left as the turn ends.
         let worker = code.split_once("fn run_worker(").expect("the worker").1;
         let turn = worker
-            .split_once("stop::working_light(true);")
-            .expect("the light goes on")
+            .split_once("stop::working(true);")
+            .expect("the brake is armed for the turn")
             .1;
         let watch = turn
             .find("watch_for_stop(app.clone(), turn);")

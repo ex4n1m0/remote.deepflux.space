@@ -16,9 +16,10 @@
  * the memory of what a pane Cleared, kept by machine for the app's run.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, CHAT_EVENT } from "../ipc";
-import type { ChatLine } from "../ipc";
+import { AGENT_PROGRESS_EVENT, api, CHAT_EVENT } from "../ipc";
+import type { AgentProgressEvent, AgentProgressEventPayload, ChatLine } from "../ipc";
 import { listen } from "@tauri-apps/api/event";
+import { emptyProgress, withProgress, type ProgressStore } from "../components/agentProgress";
 
 /** What the backend sends with `engine://chat`. */
 export interface ChatEventPayload {
@@ -30,16 +31,22 @@ export interface ChatEventPayload {
   /** Present on a line THIS machine sent: `sender` is then the stored word
    * (`to-agent`…). An arrival carries the wire's word and gets `peer-`. */
   own?: boolean;
+  /** The ask's id on an ask to a machine's agent and on its answer (from a
+   * history read or — 0.23.0 — as the backend tells the window its own
+   * ask): what a trail of progress is kept under. */
+  fleet_call_id?: string;
 }
 
 /** One event as a stored line. */
 export function lineOf(payload: ChatEventPayload): ChatLine {
-  return {
+  const line: ChatLine = {
     id: payload.id,
     ts_ms: payload.ts_ms,
     sender: payload.own === true ? payload.sender : `peer-${payload.sender}`,
     body: payload.body,
   };
+  if (payload.fleet_call_id !== undefined) line.fleet_call_id = payload.fleet_call_id;
+  return line;
 }
 
 /** The id of the copy the box keeps while its line is on its way: negative,
@@ -147,6 +154,11 @@ export interface ChatBinding {
   cleared: ReadonlySet<number>;
   /** Clear these lines — the ones a pane shows now. */
   clearView: (lines: ChatLine[]) => void;
+  /** 0.23.0: what happened so far in THIS machine's asks, by the ask's id —
+   *  the trail a pane draws under the ask's line, while its answer is
+   *  waited on and after it came (`components/agentProgress`). In memory,
+   *  for the app's run: never in the conversation's file. */
+  progress?: ReadonlyMap<string, readonly AgentProgressEvent[]>;
 }
 
 export function useChat(key: string | null): ChatBinding {
@@ -183,6 +195,22 @@ export function useChat(key: string | null): ChatBinding {
       void unbind.then((fn) => fn());
     };
   }, [refresh]);
+
+  // 0.23.0: the trails of EVERY machine's asks, not only the one selected —
+  // a task handed to a machine goes on working while another is looked at,
+  // and its trail is to be whole on the way back. Bound by
+  // `components/agentProgress`; cleared with nothing, for an ask's answer
+  // ends its trail and the oldest give way.
+  const [progress, setProgress] = useState<ProgressStore>(emptyProgress);
+  useEffect(() => {
+    const unbind = listen(AGENT_PROGRESS_EVENT, (event) => {
+      const payload = event.payload as AgentProgressEventPayload;
+      setProgress((prev) => withProgress(prev, payload));
+    });
+    return () => {
+      void unbind.then((fn) => fn());
+    };
+  }, []);
 
   const send = useCallback(
     async (text: string, toAgent = false) => {
@@ -268,5 +296,6 @@ export function useChat(key: string | null): ChatBinding {
     stopLost: taken && stopRanOut,
     cleared,
     clearView,
+    progress: key !== null ? progress.get(key.trim().toLowerCase()) : undefined,
   };
 }

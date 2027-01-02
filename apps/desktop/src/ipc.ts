@@ -43,6 +43,15 @@ export const ASSISTANT_EVENT = {
 /** Machine chat (RD-022): the engine://chat event payload + APIs. */
 export const CHAT_EVENT = "engine://chat";
 
+/** 0.23.0: what happened so far in a task this window handed another
+ *  computer's agent — its thinking, its words, each tool call's start and
+ *  result, as that machine posts them to its own pane (ADR-030) and sends
+ *  them on while its turn runs, in batches. The backend holds nothing of it
+ *  and writes none of it to a conversation: the window keeps it in memory
+ *  under the ask it belongs to (`components/agentProgress`). Payload:
+ *  `AgentProgressEventPayload`. */
+export const AGENT_PROGRESS_EVENT = "engine://agent-progress";
+
 /** Automatic updates (ADR-008): updater → UI event. */
 export const UPDATE_EVENT = "update://state";
 
@@ -106,8 +115,36 @@ export interface ChatLine {
   sender: string;
   body: string;
   /** ADR-013 P3 slice 2 (additive): fleet call correlation id on inbox
-   * lines that carried one (slice 3 reply routing). Absent otherwise. */
+   * lines that carried one (slice 3 reply routing). Absent otherwise. On an
+   * ask to a machine's agent ("to-agent") and on that machine's answer it
+   * is the ask's id — what a trail of progress is kept under (0.23.0). */
   fleet_call_id?: string;
+}
+
+/** 0.23.0: one thing that happened in a task given to another computer's
+ *  agent, as that machine's pane is shown it. The same shape on the wire
+ *  (`agent::ProgressEvent` in the app's Rust). */
+export type AgentProgressEvent =
+  /** The machine took the ask up: its turn began. */
+  | { kind: "started" }
+  /** The model's own chain of thought for one step, when the upstream
+   *  returns it. */
+  | { kind: "thinking"; text: string }
+  /** The model's words written while it works. */
+  | { kind: "words"; text: string }
+  /** A tool call begins: its number in the turn, its name and the model's
+   *  real input. */
+  | { kind: "tool_start"; call: number; name: string; args: string }
+  /** That tool call's real output, bounded; `call` is the start's. */
+  | { kind: "tool_done"; call: number; name: string; summary: string };
+
+/** What the backend sends with `engine://agent-progress`. */
+export interface AgentProgressEventPayload {
+  /** The machine's key, lower-cased — as `engine://chat` names a peer. */
+  peer: string;
+  /** The ask's id: the trail hangs under the line that carries it. */
+  call: string;
+  events: AgentProgressEvent[];
 }
 
 /** ADR-020: `configured` means "signed in to an account" — the one model

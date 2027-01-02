@@ -30,6 +30,7 @@ vi.mock("../ipc", () => ({
   EVENT: { info: "engine://info" },
   ASSISTANT_EVENT: "assistant://log",
   CHAT_EVENT: "engine://chat",
+  AGENT_PROGRESS_EVENT: "engine://agent-progress",
   UPDATE_EVENT: "update://state",
   SWARM_EVENT: "swarm://state",
 }));

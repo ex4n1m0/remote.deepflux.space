@@ -846,6 +846,22 @@ impl AccountDirectory {
             .any(|at| around_since(at, now))
     }
 
+    /// Is the listed browser — the chat identity `peer` — AROUND right now
+    /// (0.23.0)? [`Self::any_browser_around`]'s rule for ONE browser: its
+    /// `seen_at` was seen to grow within [`BROWSER_AROUND_WINDOW`], by this
+    /// machine's clock. Asked before what goes to it by mail is allowed to
+    /// be more than an answer (agent_dm `send_progress`): an open tab reads
+    /// its mailbox by itself, and a closed one never does again.
+    pub fn browser_around(&self, peer: &str) -> bool {
+        let snapshot = self.snapshot.lock().expect("account directory");
+        let now = (self.clock)();
+        snapshot.browsers_admitted(now)
+            && snapshot
+                .seen
+                .get(peer)
+                .is_some_and(|seen| seen.advanced_at.is_some_and(|at| around_since(at, now)))
+    }
+
     /// Is the chat identity `peer` one the account server heard from
     /// lately (0.22.0)? Asked by the chat node before it warms a connection
     /// to a peer nothing is queued for: a computer that is off must cost no
@@ -856,9 +872,14 @@ impl AccountDirectory {
     /// nobody's, unproven, a dropped list, no stamp — is not known to be
     /// off, and is answered on: "unknown" is the node's own default, not
     /// "off". This one compares clocks (the stamp is the server's, by
-    /// need), and a wrong clock here can cost no more than the lookups the
+    /// need), and a wrong clock here once cost no more than the lookups the
     /// node made before it had this answer — a peer with mail queued is
-    /// dialled whatever it says.
+    /// dialled whatever it says. Since 0.23.0 it is asked of one thing more:
+    /// whether the PROGRESS of an ask may travel to that machine by mail
+    /// (agent_dm `send_progress`) — over an open connection it is not
+    /// asked, and nothing else changes: so a clock here more than
+    /// [`ONLINE_WINDOW_MS`] ahead of the server's shows no progress of any
+    /// ask that goes by mail, and the answers travel all the same.
     pub fn peer_online(&self, peer: &str) -> bool {
         let snapshot = self.snapshot.lock().expect("account directory");
         let mut proving = snapshot.machines.iter().filter(|machine| {

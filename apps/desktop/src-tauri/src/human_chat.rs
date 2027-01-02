@@ -470,8 +470,13 @@ pub struct HumanChatService {
     ctrl: Mutex<Option<mpsc::UnboundedSender<Ctrl>>>,
     state: Mutex<HumanRoomState>,
     /// ADR-019 step 4: the chat identities whose direct conversation is open
-    /// with the current node (see [`DmChannels::ready`]).
+    /// with the current node (see [`DmChannels::ready`]) — its key is
+    /// known. Says nothing of whether the party is connected now.
     direct: Mutex<Vec<String>>,
+    /// 0.23.0: the chat identities CONNECTED to the current node right now,
+    /// as its own events last said. Over a connection a frame goes straight
+    /// to its party; without one it travels through the site's mailbox.
+    connected: Mutex<Vec<String>>,
 }
 
 impl Default for HumanChatService {
@@ -480,6 +485,7 @@ impl Default for HumanChatService {
             ctrl: Mutex::new(None),
             state: Mutex::new(HumanRoomState::default()),
             direct: Mutex::new(Vec::new()),
+            connected: Mutex::new(Vec::new()),
         }
     }
 }
@@ -527,6 +533,43 @@ impl HumanChatService {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
             .any(|open| open == peer)
+    }
+
+    /// 0.23.0: the node said that its connection with the chat identity
+    /// `peer` opened, or closed (run loop only — the node's own
+    /// `ConnectionStateChanged`).
+    fn note_connected(&self, peer: String, on: bool) {
+        let mut connected = self
+            .connected
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        connected.retain(|held| held != &peer);
+        if on {
+            connected.push(peer);
+        }
+    }
+
+    /// 0.23.0: a new node is up — it holds no connection yet (run loop
+    /// only).
+    fn forget_connected(&self) {
+        self.connected
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    /// 0.23.0: is the chat identity `peer` connected to this machine's chat
+    /// node RIGHT NOW — so that what is sent to it goes straight there and
+    /// through nobody's mailbox? What the run loop was last told; nothing is
+    /// asked of the node. (A direct conversation whose key is known
+    /// ([`Self::direct_open`]) may be had with a party that is not
+    /// connected.)
+    pub(crate) fn is_connected(&self, peer: &str) -> bool {
+        self.connected
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|held| held == peer)
     }
 }
 
@@ -865,7 +908,7 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                         // A new attempt — the sign-in's, the heartbeat's or
                         // this loop's own retry: no other retry is pending.
                         retry_at = None;
-                        teardown(&mut node, &mut forward).await;
+                        teardown(&app, &mut node, &mut forward).await;
                         node_name = None;
                         // ADR-019 step 3: this machine's chat node is gone until a new one is up.
                         crate::agent_dm::node_gone(&app);
@@ -993,6 +1036,10 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                                 // ADR-019 step 3: the machines of the room
                                 // address this node by its identity.
                                 crate::agent_dm::announce(&app, &handle.peer_id.to_string());
+                                // 0.23.0: a new node holds no connection yet.
+                                app.state::<AppServices>()
+                                    .human_chat
+                                    .forget_connected();
                                 node = Some(handle);
                                 node_name = Some(name_for_node);
                                 forward = Some(fwd);
@@ -1120,7 +1167,7 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
                         }
                     }
                     Ctrl::Leave => {
-                        teardown(&mut node, &mut forward).await;
+                        teardown(&app, &mut node, &mut forward).await;
                         // A torn-down node's late events are dropped by
                         // generation: this arm must move it too, or a late
                         // event of the room would be read as a direct
@@ -1221,14 +1268,22 @@ async fn run_loop(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Ctrl>) {
 }
 
 /// Stop the current node (best-effort graceful Shutdown so it drops its
-/// presence token) and abort its event forwarder.
-async fn teardown(node: &mut Option<NodeHandle>, forward: &mut Option<JoinHandle<()>>) {
+/// presence token) and abort its event forwarder. 0.23.0: a node that is
+/// gone holds no connection — whoever was connected to the old one is
+/// nobody's now ([`HumanChatService::is_connected`]), whether a new one
+/// comes or none does.
+async fn teardown(
+    app: &AppHandle,
+    node: &mut Option<NodeHandle>,
+    forward: &mut Option<JoinHandle<()>>,
+) {
     if let Some(handle) = node.take() {
         let _ = handle.cmd_tx.send(Command::Shutdown).await;
     }
     if let Some(fwd) = forward.take() {
         fwd.abort();
     }
+    app.state::<AppServices>().human_chat.forget_connected();
 }
 
 /// One direct message on its way out, either kind: to which chat identity,
@@ -1407,12 +1462,22 @@ async fn spawn_node(
     // the LIVE list on each call — nothing is read once at the start — and
     // each answers from a lock that is never held across I/O: the node asks
     // on its own task, and a hook must not block it.
+    // 0.23.0: the node asks this ONE hook for ONE thing — how often to drain
+    // the site's mailbox (net.rs, the room tick: every MAIL_FAST while it
+    // answers yes, otherwise every MAIL_SLOW). So it answers yes for one
+    // more reason than a listed browser being around: while this machine
+    // waits for the answer to an ask it made TO A MACHINE IT IS NOT
+    // CONNECTED TO. The machine that was asked then mails its progress
+    // (agent_dm), and the mailbox keeps but its newest thirty-two items:
+    // drained slowly, a long task's progress would push older mail out — an
+    // answer among it. Over an open connection the progress comes straight,
+    // the mailbox is not in its road, and the drain keeps its slow pace.
     let browser_around: net::BrowserAround = {
         let app = app.clone();
         std::sync::Arc::new(move || {
-            app.state::<AppServices>()
-                .account_directory
-                .any_browser_around()
+            let services = app.state::<AppServices>();
+            crate::agent_dm::asks_outstanding(|peer| services.human_chat.is_connected(peer))
+                || services.account_directory.any_browser_around()
         })
     };
     let mail_only_peer: net::MailOnlyPeer = {
@@ -1704,9 +1769,18 @@ fn translate(
             let _ = app.emit(events::HUMAN_ROOM_LOG, HumanRoomLog { message });
             Vec::new()
         }
-        // Listening / ConnectionStateChanged are transport detail the room
-        // UI does not surface (presence rides the MembersChanged list).
-        NodeEvent::Listening { .. } | NodeEvent::ConnectionStateChanged { .. } => Vec::new(),
+        // 0.23.0: WHO IS CONNECTED is what decides what may travel by mail
+        // (agent_dm `send_progress`) and how fast the mailbox is drained
+        // (`asks_outstanding`): the room's UI does not surface it, the chat
+        // service remembers it.
+        NodeEvent::ConnectionStateChanged { peer, connected } => {
+            app.state::<AppServices>()
+                .human_chat
+                .note_connected(peer, connected);
+            Vec::new()
+        }
+        // Listening is transport detail the room UI does not surface.
+        NodeEvent::Listening { .. } => Vec::new(),
     }
 }
 
@@ -2230,6 +2304,123 @@ mod tests {
             ),
             "a node's coming-up starts both over"
         );
+    }
+
+    /// 0.23.0: the node asks ONE hook how often to drain the site's mailbox
+    /// (net.rs, every MAIL_FAST while it answers yes), and the hook answers
+    /// yes for one reason more than a listed browser being around: while
+    /// this machine waits for the answer to an ask it made to a machine it
+    /// is NOT connected to. Without it, the progress the machine that was
+    /// asked mails would push older mail out of a mailbox that keeps
+    /// thirty-two items and is drained once a minute — an answer among it.
+    /// Over an open connection nothing of it is mailed, and the drain keeps
+    /// its slow pace (a second review's finding: it ran needlessly).
+    #[test]
+    fn the_mailbox_is_drained_fast_while_this_machine_waits_for_an_answer() {
+        let code = include_str!("human_chat.rs")
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap();
+        let hook = code
+            .split_once("let browser_around: net::BrowserAround = {")
+            .expect("the hook")
+            .1
+            .split_once("let mail_only_peer:")
+            .expect("what is built after it")
+            .0;
+        assert!(
+            hook.contains(
+                "crate::agent_dm::asks_outstanding(|peer| services.human_chat.is_connected(peer))"
+            ),
+            "an ask of this machine outstanding at a machine it is not connected to drains fast"
+        );
+        assert!(
+            hook.contains(".any_browser_around()"),
+            "a listed browser around still does"
+        );
+        assert!(hook.contains("||"), "one reason or the other");
+        assert_eq!(
+            code.matches("asks_outstanding(").count(),
+            1,
+            "asked here alone: the node's cadence is the one thing it is for"
+        );
+        // Who is connected: the node says, the service remembers — at its
+        // own event, in one place; and a new node holds none.
+        let said = code
+            .split_once("NodeEvent::ConnectionStateChanged { peer, connected } => {")
+            .expect("the node's word is taken")
+            .1;
+        let said = said
+            .split_once("NodeEvent::Listening")
+            .expect("what follows")
+            .0;
+        assert!(said.contains(".note_connected(peer, connected);"));
+        assert_eq!(
+            code.matches(".note_connected(").count(),
+            1,
+            "said in that one place"
+        );
+        assert!(
+            code.contains("fn note_connected(&self, peer: String, on: bool) {"),
+            "and defined once for it"
+        );
+        let start = code
+            .split_once("crate::agent_dm::announce(&app, &handle.peer_id.to_string());")
+            .expect("a node is up")
+            .1;
+        let start = start
+            .split_once("node = Some(handle);")
+            .expect("it is kept")
+            .0;
+        assert!(
+            start.contains(".forget_connected();"),
+            "a new node holds none"
+        );
+        // And a node that is torn down — left, or another coming — holds
+        // none from that moment (a review: only the new one's start did).
+        let torn = code
+            .split_once("async fn teardown(")
+            .expect("the teardown")
+            .1;
+        let torn = torn.split_once("\n}\n").expect("it ends").0;
+        assert!(
+            torn.contains(".forget_connected();"),
+            "gone: none connected"
+        );
+        assert_eq!(
+            code.matches("teardown(&app, &mut node, &mut forward).await;")
+                .count(),
+            2,
+            "both ways a node goes call it with the app"
+        );
+    }
+
+    /// 0.23.0: the service knows who is CONNECTED to the node right now —
+    /// what the run loop was last told, and no more. (A direct conversation
+    /// being open says its key is known; connected says a frame goes
+    /// straight there.)
+    #[test]
+    fn the_service_knows_who_is_connected_right_now() {
+        let service = HumanChatService::default();
+        assert!(!service.is_connected("12D3KooWpal"), "none connected yet");
+        service.note_connected("12D3KooWpal".to_owned(), true);
+        assert!(service.is_connected("12D3KooWpal"));
+        assert!(!service.is_connected("12D3KooWother"));
+        // Closed: no more — and said twice over, still the one it is.
+        service.note_connected("12D3KooWpal".to_owned(), false);
+        assert!(!service.is_connected("12D3KooWpal"));
+        service.note_connected("12D3KooWpal".to_owned(), true);
+        service.note_connected("12D3KooWpal".to_owned(), true);
+        service.note_connected("12D3KooWpal".to_owned(), false);
+        assert!(!service.is_connected("12D3KooWpal"));
+        // A new node: none.
+        service.note_connected("12D3KooWpal".to_owned(), true);
+        service.forget_connected();
+        assert!(!service.is_connected("12D3KooWpal"));
+        // Known apart from an open conversation: neither says the other.
+        service.note_direct(vec!["12D3KooWopen".to_owned()]);
+        assert!(service.direct_open("12D3KooWopen"));
+        assert!(!service.is_connected("12D3KooWopen"));
     }
 
     /// 0.22.0 (two reviews' findings): the ask waits for the node's AGE —

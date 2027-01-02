@@ -4,6 +4,11 @@ Status: **built and reviewed (2026-12-26); the release record is the
 last section.** Follows ADR-005 §1 (the agent panel), ADR-020 (the account server holds the model key) and
 ADR-021 (the tool surface and the stop key).
 
+**Note, 2027-01-03 (0.23.0, ADR-034):** what a turn posts to its own pane
+now also travels — bounded, and at most once every five seconds — to the
+machine, or the owner's browser, that asked for it over a direct message,
+and is drawn under the ask there. The pane itself is unchanged.
+
 ## The owner's words (2026-12-26)
 
 > "i want arzak to show all the thinking, processing, everything, all

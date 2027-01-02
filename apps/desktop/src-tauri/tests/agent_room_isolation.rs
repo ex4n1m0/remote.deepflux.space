@@ -286,7 +286,12 @@ fn the_agent_layer_reaches_a_direct_message_only_through_its_module() {
             // the account — still stands to be answered, asked again when an
             // admitted ask's turn comes (`still_stands`). It answers yes or
             // no and carries nothing; the browsers are `agent_dm`'s to know
-            // (the test below keeps it that way).
+            // (the test below keeps it that way). 0.23.0 adds
+            // `send_progress`: what a turn that a direct ask started has
+            // posted so far, for the machine that asked — it carries a batch
+            // of the layer's own events, draws no reply and wakes nothing,
+            // and who may be sent one is read inside `agent_dm`, as
+            // `send_reply` does.
             // Every spelling counts, an import's among them (a security
             // review of step 4): `use crate::agent_dm` or an alias would hide
             // what follows from a search for the path.
@@ -318,6 +323,7 @@ fn the_agent_layer_reaches_a_direct_message_only_through_its_module() {
                         | "send_stop"
                         | "GOOD_FOR_ASK"
                         | "asker_stands"
+                        | "send_progress"
                 ) {
                     violations.push(format!(
                         "{}:{}: agent_dm::{name}",

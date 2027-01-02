@@ -125,6 +125,7 @@ vi.mock("../ipc", () => ({
     confirmDone: "assistant://confirm-done",
   },
   CHAT_EVENT: "engine://chat",
+  AGENT_PROGRESS_EVENT: "engine://agent-progress",
   UPDATE_EVENT: "update://state",
   SWARM_EVENT: "swarm://state",
   ACCOUNT_DIRECTORY_EVENT: "app://account-directory",

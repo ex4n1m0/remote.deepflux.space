@@ -62,6 +62,23 @@
 //!   own clock ([`stop_fresh`]) — it may travel by the mailbox; at most ten
 //!   a minute are heeded from one machine. One that names no ask, is stale,
 //!   or is over the rate is dropped with no trace.
+//! - **Progress** (0.23.0; the owner, 2027-01-02: "when i make a question
+//!   directly into the remote pc we don't get any progress indication …
+//!   even if it's just updated every 5 seconds will be better than
+//!   nothing"): the machine that was asked tells the one that asked what
+//!   happens in the turn as it happens — that it began, the model's
+//!   thinking and words, each tool call's start and result
+//!   ([`crate::agent::ProgressEvent`]) — in direct messages of the role
+//!   `progress`, each naming the ask ([`Wire::call`]), at most one every
+//!   five seconds while the turn runs and the rest once more before the
+//!   answer ([`crate::agent`]'s turn keeps them; [`send_progress`] sends
+//!   them). Such a message wakes nothing and is kept in no conversation: the
+//!   window holds it in memory under the ask it belongs to, as the local
+//!   pane holds its own cards. It is shown only for an ask THIS machine
+//!   made to the chat identity that sends it, while that ask is still open
+//!   ([`progress_arrived`]) — its answer closes it — and at most
+//!   [`PROGRESS_PER_MINUTE`] a minute from one machine. A build from before
+//!   drops the role as nothing.
 //! - **No switch** (0.21.0): every computer of an account takes the others'
 //!   asks — the per-machine switch and the room's are both gone. The
 //!   machine-wide emergency stop of the assistant applies, and a machine may
@@ -77,11 +94,11 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::account_directory::Talker;
 use crate::agent::tools::TurnOrigin;
-use crate::agent::{By, StopLanding};
+use crate::agent::{By, ProgressEvent, StopLanding, Went};
 use crate::commands::AppServices;
 use crate::human_chat::Ctrl;
 
@@ -170,6 +187,74 @@ const NOT_TAKEN: &str = "not-taken";
 /// 0.21.0: a stop of the turn the sender asked for. A build from before it
 /// knows three roles and no more, and drops this one as nothing.
 const STOP: &str = "stop";
+/// 0.23.0: what happened so far in the turn an ask started here, for the
+/// machine that asked. A build from before knows four roles and no more,
+/// and drops this one as nothing.
+const PROGRESS: &str = "progress";
+/// 0.23.0: a machine may send at most this many progress messages a minute;
+/// beyond it they are dropped — nothing is shown by flood. The sender's
+/// pace is one send every five seconds, and a send is as many messages as
+/// its events need — two or three for a tool-heavy turn — and a few more
+/// back to back as its turn ends; the rest of this is room (a second review:
+/// at thirty a brisk turn's own batches were dropped, the last one among
+/// them).
+const PROGRESS_PER_MINUTE: usize = 60;
+const PROGRESS_WINDOW_MS: u64 = 60_000;
+/// …and at most this many events in one message (the sender's five seconds
+/// are a handful).
+const PROGRESS_EVENTS_MAX: usize = 64;
+/// How long a progress message waits for its conversation to open, and no
+/// longer: it says what happens NOW, and the answer is coming the same way.
+const PROGRESS_WAIT: Duration = Duration::from_secs(10);
+/// The text of one progress message is packed to this many bytes — under
+/// [`MAX_TEXT`], with room for the frame's own sealing.
+const PROGRESS_BYTES: usize = MAX_TEXT - 512;
+/// The window event that carries a batch to the pane: the machine's key
+/// (lower-cased, as `engine://chat` names a peer), the ask's call id, and
+/// the events.
+const PROGRESS_EVENT: &str = "engine://agent-progress";
+/// 0.23.0: the first build that reads the progress role AND empties the
+/// site's mailbox every five seconds while it waits for an answer
+/// ([`asks_outstanding`]). By mail, progress goes only to a machine on this
+/// build or later ([`build_takes_progress`]): one from before drops the
+/// role as nothing, and would have nothing of it but its other mail pushed
+/// out of a mailbox it empties once a minute.
+const PROGRESS_SINCE: (u64, u64, u64) = (0, 23, 0);
+/// 0.23.0: how far apart two progress messages that travel BY MAIL are, at
+/// the least ([`mail_slot_at`]). Each takes two items of the asker's mailbox
+/// — the invite, then the frame — and that mailbox keeps but its newest
+/// thirty-two, which only the asker empties. Over an open connection
+/// nothing is in the way, and the pace is the owner's five seconds; by
+/// mail, a slower one: an asker that went dark after asking (a lid shut)
+/// then finds no flood behind it.
+const PROGRESS_MAIL_EVERY_MS: u64 = 15_000;
+/// …except for the turn's LAST batch, the one right before the answer: by
+/// mail too its first [`PROGRESS_MAIL_LAST`] messages go whatever the slot
+/// (each counted) — as an answer does. It is the batch the trail's open rows
+/// wait for; without it they would read "no result" to the end.
+const PROGRESS_MAIL_LAST: usize = 2;
+/// 0.23.0: by mail, progress travels only while the ask is YOUNGER than
+/// this — the turn's last batch besides. At the pace by mail that is eight
+/// messages at the most, four of them in a minute; and an asker that went
+/// dark right after asking (a lid shut) is said off by the account's list
+/// only within its 150-second window and a read of it, so without this a
+/// dark asker's mailbox had the whole of its thirty-two items of one ask.
+const PROGRESS_MAIL_SPAN_MS: u64 = 120_000;
+/// 0.23.0: how long after an ask's answer was kept here the last of its
+/// progress is still taken ([`answered_lately`]). The two travel the same
+/// road microseconds apart, and each arrives on a task of its own: which is
+/// handled first here is not ordered. A few seconds — enough for a busy
+/// pool of tasks — and no more; it is asked of (call, asker) alone, and a
+/// frame the transports deliver again is dropped before either handler.
+const ANSWERED_GRACE_MS: u64 = 5_000;
+const ANSWERED_KEPT: usize = 32;
+/// 0.23.0: for how long an ask that just arrived vouches for the machine
+/// that made it ([`ask_is_new`]) — BY MAIL, where the account's list is
+/// asked: a computer that came online and asked at once is not in a list
+/// read a minute ago. Twenty seconds, and by mail at most one message goes
+/// in them ([`PROGRESS_MAIL_EVERY`]): too few to fill any mailbox, should
+/// the asker have gone dark at once.
+const ASK_NEW_MS: u64 = 20_000;
 
 /// What a direct message is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +264,9 @@ pub(crate) enum Role {
     NotTaken,
     /// 0.21.0: the sender stops the turn its ask started here.
     Stop,
+    /// 0.23.0: what happened so far in the turn the sender's ask started
+    /// here — shown to the one who asked, and nothing more.
+    Progress,
 }
 
 impl Role {
@@ -188,6 +276,7 @@ impl Role {
             Self::Reply => REPLY,
             Self::NotTaken => NOT_TAKEN,
             Self::Stop => STOP,
+            Self::Progress => PROGRESS,
         }
     }
 
@@ -199,6 +288,7 @@ impl Role {
             REPLY => Some(Self::Reply),
             NOT_TAKEN => Some(Self::NotTaken),
             STOP => Some(Self::Stop),
+            PROGRESS => Some(Self::Progress),
             _ => None,
         }
     }
@@ -333,6 +423,68 @@ pub(crate) fn clipped(text: &str) -> &str {
     &text[..end]
 }
 
+/// `events` as the text of one progress message (0.23.0): a JSON array of
+/// as many of them, in order, as fit [`PROGRESS_BYTES`] — measured as the
+/// text travels, escaped once more as one text of a direct message — and
+/// never more than a receiver takes of one message
+/// ([`PROGRESS_EVENTS_MAX`]). The first always goes, whatever its size
+/// ([`crate::agent`] bounds each one). The count it returns is what the
+/// caller takes as sent; the rest go in the next.
+pub(crate) fn pack_progress(events: &[ProgressEvent]) -> (String, usize) {
+    let mut text = String::from("[");
+    let mut took = 0;
+    for event in events {
+        let one = serde_json::to_string(event).expect("a progress event serializes");
+        let with_one = format!("{text}{}{one}", if took > 0 { "," } else { "" });
+        // What the text costs as it travels: a direct message's own JSON
+        // escapes it again, and every backslash and quote of it doubles.
+        let on_the_wire = serde_json::to_string(&with_one)
+            .expect("a String serializes")
+            .len();
+        if took > 0 && (took >= PROGRESS_EVENTS_MAX || on_the_wire + 1 > PROGRESS_BYTES) {
+            break;
+        }
+        text = with_one;
+        took += 1;
+    }
+    text.push(']');
+    (text, took)
+}
+
+/// The most text one event may carry — far over what a sender of this
+/// build writes (`crate::agent` bounds its events in bytes, smaller). An
+/// event past it is not from a machine of this app: the whole message reads
+/// as not ours, so nothing a machine gone wrong mails is kept or shown.
+const PROGRESS_TEXT_MAX: usize = 4_000;
+const PROGRESS_NAME_MAX: usize = 200;
+
+/// A progress message's text as it was packed ([`pack_progress`]) — or None
+/// when it is not a batch of ours: not JSON, not an array, empty, an event
+/// of a kind this build does not know, or one with more text than any
+/// sender of this build writes. Nothing of such a one is shown.
+pub(crate) fn unpack_progress(text: &str) -> Option<Vec<ProgressEvent>> {
+    let events: Vec<ProgressEvent> = serde_json::from_str(text).ok()?;
+    (!events.is_empty() && events.iter().all(within_bounds)).then_some(events)
+}
+
+/// Whether an event carries no more than a sender of this build writes.
+fn within_bounds(event: &ProgressEvent) -> bool {
+    let text = |kept: &str| kept.chars().count() <= PROGRESS_TEXT_MAX;
+    let name = |kept: &str| kept.chars().count() <= PROGRESS_NAME_MAX;
+    match event {
+        ProgressEvent::Started => true,
+        ProgressEvent::Thinking { text: kept } | ProgressEvent::Words { text: kept } => text(kept),
+        ProgressEvent::ToolStart {
+            name: tool, args, ..
+        } => name(tool) && text(args),
+        ProgressEvent::ToolDone {
+            name: tool,
+            summary,
+            ..
+        } => name(tool) && text(summary),
+    }
+}
+
 struct State {
     /// The asks this machine MADE, oldest first ([`Made`]). An answer from
     /// the identity one was made to is kept, once.
@@ -354,11 +506,27 @@ struct State {
     /// times), for the stop's own rate — apart from the asks', so that a
     /// flood of stops takes no ask's allowance and no ask takes it.
     stopped: std::sync::Mutex<HashMap<String, VecDeque<u64>>>,
+    /// 0.23.0: when each machine last sent a progress message (its
+    /// installation id → times) — a list of its own, so a stream of progress
+    /// takes no stop's allowance and no ask's.
+    progress: std::sync::Mutex<HashMap<String, VecDeque<u64>>>,
+    /// 0.23.0: when each ask this machine took last had a progress message
+    /// go BY MAIL (its call id → the moments) — one every
+    /// [`PROGRESS_MAIL_EVERY_MS`] at the most ([`mail_slot_at`]).
+    mailed: std::sync::Mutex<HashMap<String, VecDeque<u64>>>,
     /// 0.22.0: the asks this machine took or refused from a LISTED BROWSER
     /// — (call id, its chat identity), oldest first, bounded like the
     /// others. An ask a browser made is answered only while the browser is
     /// still one of this room's ([`send_reply`]).
     browser_asks: AskList,
+    /// 0.23.0: the asks answered here in the last moments — (call id, the
+    /// chat identity that asked, when) — so that progress which was on its
+    /// way when the answer came is still shown ([`answered_lately`]).
+    answered: std::sync::Mutex<VecDeque<(String, String, u64)>>,
+    /// 0.23.0: when each ask this machine took arrived — (call id, the
+    /// moment) — so that for an ask's first minute its asker is known to be
+    /// there, whatever the account's list says of it ([`ask_is_new`]).
+    arrived: std::sync::Mutex<VecDeque<(String, u64)>>,
     counter: AtomicU64,
     /// Whether this machine's chat node is up: its identity is said in each
     /// heartbeat only while it is.
@@ -376,7 +544,11 @@ static STATE: std::sync::LazyLock<State> = std::sync::LazyLock::new(|| State {
     seen: std::sync::Mutex::new(VecDeque::new()),
     asked: std::sync::Mutex::new(HashMap::new()),
     stopped: std::sync::Mutex::new(HashMap::new()),
+    progress: std::sync::Mutex::new(HashMap::new()),
+    mailed: std::sync::Mutex::new(HashMap::new()),
     browser_asks: std::sync::Mutex::new(VecDeque::new()),
+    answered: std::sync::Mutex::new(VecDeque::new()),
+    arrived: std::sync::Mutex::new(VecDeque::new()),
     counter: AtomicU64::new(0),
     node_up: AtomicBool::new(false),
     receiving: std::sync::Mutex::new(()),
@@ -472,6 +644,28 @@ fn outstanding(key: &str, peer: Option<&str>, now: u64) -> Vec<Outstanding> {
         .collect()
 }
 
+/// 0.23.0: does this machine wait, at this moment, for the answer to an ask
+/// it made TO A MACHINE IT IS NOT CONNECTED TO — is one still outstanding
+/// ([`outstanding`]) whose asker `connected` does not name? The chat node
+/// drains the site's mailbox fast while so (`crate::human_chat` hands this
+/// answer to the node): the machine that was asked mails its progress when
+/// the two have no open connection, each message two items of a mailbox
+/// that keeps but its newest thirty-two — drained slowly, a long task's
+/// progress would push older mail out, an answer among it. Over an open
+/// connection nothing is mailed and the drain keeps its slow pace.
+/// `connected` is asked outside the list's own lock: it reads the chat's.
+pub(crate) fn asks_outstanding(connected: impl Fn(&str) -> bool) -> bool {
+    let waiting: Vec<String> = {
+        let made = STATE.made.lock().unwrap_or_else(|p| p.into_inner());
+        let now = now_ms();
+        made.iter()
+            .filter(|made| now.saturating_sub(made.sent_at) <= OUTSTANDING_MS)
+            .map(|made| made.peer.clone())
+            .collect()
+    };
+    waiting.iter().any(|peer| !connected(peer))
+}
+
 /// The key the ask `call` was made under when it was made to `peer` — and
 /// forget it, so that a second answer to the same ask is nobody's. An answer
 /// from ANOTHER identity to that call takes nothing: it is not the machine
@@ -483,6 +677,17 @@ fn take_made(call: &str, peer: &str) -> Option<String> {
         return None;
     }
     Some(list.remove(at)?.key)
+}
+
+/// The key the ask `call` was made under, to `peer` — WITHOUT forgetting
+/// the ask: its answer still takes that memory ([`take_made`]). 0.23.0, for
+/// the progress that comes before the answer. None for no such ask, or one
+/// made to another identity.
+fn made_for(call: &str, peer: &str) -> Option<String> {
+    let list = STATE.made.lock().unwrap_or_else(|p| p.into_inner());
+    list.iter()
+        .find(|made| made.call == call && made.peer == peer)
+        .map(|made| made.key.clone())
 }
 
 /// Forget the ask `call` this machine made, whoever it was made to: it is
@@ -508,6 +713,20 @@ fn within_rate(machine: &str, now: u64) -> bool {
 fn stop_within_rate(machine: &str, now: u64) -> bool {
     let mut stopped = STATE.stopped.lock().unwrap_or_else(|p| p.into_inner());
     within_window(&mut stopped, machine, now, STOPS_PER_MINUTE, STOP_WINDOW_MS)
+}
+
+/// 0.23.0: count one progress message of the machine `machine` (its
+/// installation id, or a browser's key), and say whether it is shown — the
+/// same rule again, over a list of its own.
+fn progress_within_rate(machine: &str, now: u64) -> bool {
+    let mut sent = STATE.progress.lock().unwrap_or_else(|p| p.into_inner());
+    within_window(
+        &mut sent,
+        machine,
+        now,
+        PROGRESS_PER_MINUTE,
+        PROGRESS_WINDOW_MS,
+    )
 }
 
 /// [`within_rate`]'s rule, over a list of its own: `limit` a `window_ms` at
@@ -565,7 +784,66 @@ fn admit(machine: &str, peer: &str, call: &str, now: u64) -> Admission {
         return Admission::TooBusy;
     }
     push_bounded(&STATE.taken, call, peer);
+    // 0.23.0: when it arrived — for its first moments the ask vouches for
+    // its asker ([`ask_is_new`]).
+    {
+        let mut arrived = STATE.arrived.lock().unwrap_or_else(|p| p.into_inner());
+        arrived.push_back((call.to_owned(), now));
+        while arrived.len() > REMEMBERED {
+            arrived.pop_front();
+        }
+    }
     Admission::Take
+}
+
+/// 0.23.0: did the ask `call` arrive within the last `ms`? When it did is
+/// this machine's own clock ([`admit`]).
+fn ask_arrived_within(call: &str, ms: u64) -> bool {
+    let arrived = STATE.arrived.lock().unwrap_or_else(|p| p.into_inner());
+    let now = now_ms();
+    arrived
+        .iter()
+        .any(|(held, at)| held == call && now.saturating_sub(*at) <= ms)
+}
+
+/// 0.23.0: did the ask `call` arrive within the last [`ASK_NEW_MS`]? For
+/// that long the machine that made it is known to have been there: it just
+/// spoke. The account's list, read up to a minute ago, may say otherwise of
+/// a computer that came online and asked at once, and BY MAIL the progress
+/// of its ask is not held back on the list's word alone for those moments
+/// ([`progress_road`]) — one message at the most goes out under the ask's
+/// own word ([`PROGRESS_MAIL_EVERY_MS`]): nothing is pushed out of any
+/// mailbox, should the asker have gone dark at once.
+fn ask_is_new(call: &str) -> bool {
+    ask_arrived_within(call, ASK_NEW_MS)
+}
+
+/// 0.23.0: is the ask `call` younger than [`PROGRESS_MAIL_SPAN_MS`]? By
+/// mail, progress travels only while it is ([`progress_road`]) — the turn's
+/// last batch besides.
+fn ask_young(call: &str) -> bool {
+    ask_arrived_within(call, PROGRESS_MAIL_SPAN_MS)
+}
+
+/// 0.23.0: the ask `call` was answered here to `peer` — remembered for a
+/// moment ([`ANSWERED_GRACE_MS`]), for the last of its progress.
+fn note_answered(call: &str, peer: &str) {
+    let mut answered = STATE.answered.lock().unwrap_or_else(|p| p.into_inner());
+    answered.push_back((call.to_owned(), peer.to_owned(), now_ms()));
+    while answered.len() > ANSWERED_KEPT {
+        answered.pop_front();
+    }
+}
+
+/// 0.23.0: was the ask `call` answered to `peer` within the last moment —
+/// so that progress to it is still taken, and shown under the ask it
+/// belongs to? ([`note_answered`].)
+fn answered_lately(call: &str, peer: &str) -> bool {
+    let answered = STATE.answered.lock().unwrap_or_else(|p| p.into_inner());
+    let now = now_ms();
+    answered.iter().any(|(held, who, at)| {
+        held == call && who == peer && now.saturating_sub(*at) <= ANSWERED_GRACE_MS
+    })
 }
 
 /// The proof a chat identity signs for a machine: its Ed25519 signature over
@@ -1364,6 +1642,9 @@ pub(crate) fn received(app: AppHandle, peer: String, body: String) {
         // wakes nothing, so it comes before everything below, which is all
         // about asks.
         Role::Stop => stopped_from(&app, &key, label, &bucket, &message),
+        // 0.23.0: what happened so far in an ask of this machine's — shown
+        // under the ask, and nothing more: it wakes nothing.
+        Role::Progress => progress_arrived(&app, &key, &bucket, &peer, &message),
         Role::Reply | Role::NotTaken => {
             // An answer is kept for the ask THIS machine made to the machine
             // that answers, and once — under the key the ask was made under:
@@ -1383,6 +1664,9 @@ pub(crate) fn received(app: AppHandle, peer: String, body: String) {
             } else {
                 crate::agent::NOT_TAKEN_REPLY.to_owned()
             };
+            // 0.23.0: the ask is closed — and for a moment more, progress
+            // that was on its way with the answer is still kept.
+            note_answered(&message.call, &peer);
             crate::chat::record_line(&app, &under, "agent", clipped(&text), Some(message.call));
         }
         Role::Ask => {
@@ -1479,17 +1763,11 @@ pub(crate) fn send_reply(app: &AppHandle, call: &str, text: &str) -> bool {
     // 0.22.0: an ask a BROWSER made is answered only while the browser is
     // still one of this room's — the list is read live, as it was when the
     // ask arrived. (A machine's answer goes as it always did.)
-    if take_from(&STATE.browser_asks, call).is_some() {
-        let directory = &app.state::<AppServices>().account_directory;
-        let still_listed = directory
-            .room()
-            .is_some_and(|room| directory.browser_of_chat(&room, &peer).is_some());
-        if !still_listed {
-            eprintln!(
-                "[agent-dm] the answer is not sent: the browser that asked is no longer one of this room's"
-            );
-            return false;
-        }
+    if take_from(&STATE.browser_asks, call).is_some() && !browser_still_listed(app, &peer) {
+        eprintln!(
+            "[agent-dm] the answer is not sent: the browser that asked is no longer one of this room's"
+        );
+        return false;
     }
     let services = app.state::<AppServices>();
     if !chat_is_up(&services.human_chat.current().status) {
@@ -1520,6 +1798,251 @@ pub(crate) fn send_reply(app: &AppHandle, call: &str, text: &str) -> bool {
             false
         }
     }
+}
+
+/// 0.22.0, as one step: is the chat identity `peer` a browser this
+/// account's list still names? An answer — and a progress message — to a
+/// browser goes only while it is.
+fn browser_still_listed(app: &AppHandle, peer: &str) -> bool {
+    let directory = &app.state::<AppServices>().account_directory;
+    directory
+        .room()
+        .is_some_and(|room| directory.browser_of_chat(&room, peer).is_some())
+}
+
+/// The chat identity the answer to the ask `call` goes to — WITHOUT
+/// forgetting it: the answer itself takes that memory ([`take_from`]); the
+/// progress before it only looks.
+fn peer_of_ask(call: &str) -> Option<String> {
+    let taken = STATE.taken.lock().unwrap_or_else(|p| p.into_inner());
+    taken
+        .iter()
+        .find(|(taken, _)| taken == call)
+        .map(|(_, peer)| peer.clone())
+}
+
+/// Whether `list` still holds an entry for `call` — without taking it.
+fn listed_in(list: &AskList, call: &str) -> bool {
+    list.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .any(|(held, _)| held == call)
+}
+
+/// 0.23.0: by which road what is sent to the chat identity `peer` travels
+/// right now — and so whether the progress of its ask may go at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgressRoad {
+    /// Connected: the frame goes straight to its party.
+    Direct,
+    /// No connection: through the site's mailbox, which costs the asker.
+    ByMail,
+    /// Neither is allowed.
+    Nowhere,
+}
+
+/// Whether a build reads the progress of an ask and empties the site's
+/// mailbox fast while it waits for an answer (0.23.0, pure): its version is
+/// [`PROGRESS_SINCE`] or later. A machine that named no version is on a
+/// build from before the orders, which name none: old.
+fn build_takes_progress(version: Option<&str>) -> bool {
+    version
+        .and_then(version_numbers)
+        .is_some_and(|numbers| numbers >= [PROGRESS_SINCE.0, PROGRESS_SINCE.1, PROGRESS_SINCE.2, 0])
+}
+
+/// 0.23.0: the road to the chat identity `peer` ([`ProgressRoad`]), read
+/// off the chat — who is connected right now — and, when it is by mail,
+/// off the account's list. For what goes by mail costs the asker's mailbox,
+/// which keeps but its newest thirty-two items and which only the asker
+/// empties:
+///
+/// * a browser of the room: while it is AROUND — an open tab reads its
+///   mailbox by itself; a closed one never does again, and stays listed as
+///   long as its sign-in stands — or in the ask's first moments
+///   ([`ask_is_new`]): a tab reopened just now is "around" only once its
+///   stamp has grown and the list was read again, and its ask's beginning
+///   must not be lost to that;
+/// * the one machine that proves the identity: only from a build that takes
+///   the role and drains fast ([`build_takes_progress`]) and was heard from
+///   lately (`peer_online`) — or, again, in the ask's first moments, for a
+///   computer that came online and asked at once is not in a list read a
+///   minute ago;
+/// * either way, only while the ask is YOUNG ([`ask_young`]): at the pace by
+///   mail that is eight messages at the most, and an asker that went dark
+///   right after asking (a lid shut) is said off by the list only within
+///   its window and a read of it. The turn's LAST batch (`last`) goes
+///   whatever its age;
+/// * anything else — nobody's, unproven, claimed twice, no list — is not
+///   mailed. Here "unknown" is NOT answered on, as the node answers it on
+///   when it dials.
+///
+/// Over an open connection none of this is asked: nothing is in the way.
+fn progress_road(services: &AppServices, peer: &str, call: &str, last: bool) -> ProgressRoad {
+    if services.human_chat.is_connected(peer) {
+        return ProgressRoad::Direct;
+    }
+    let directory = &services.account_directory;
+    let Some(room) = directory.room() else {
+        return ProgressRoad::Nowhere;
+    };
+    if !last && !ask_young(call) {
+        return ProgressRoad::Nowhere;
+    }
+    match directory.talker_of_chat(&room, peer) {
+        Some(Talker::Browser(_)) if ask_is_new(call) || directory.browser_around(peer) => {
+            ProgressRoad::ByMail
+        }
+        Some(Talker::Machine(machine)) => {
+            if build_takes_progress(machine.app_version.as_deref())
+                && (ask_is_new(call) || directory.peer_online(peer))
+            {
+                ProgressRoad::ByMail
+            } else {
+                ProgressRoad::Nowhere
+            }
+        }
+        _ => ProgressRoad::Nowhere,
+    }
+}
+
+/// 0.23.0: one more progress message of the ask `call` may go BY MAIL at
+/// `now` — and is counted: at most one every [`PROGRESS_MAIL_EVERY_MS`]
+/// ([`within_window`]'s rule over a list of its own, which forgets an ask
+/// that stopped). `force`: the turn's last batch, which goes whatever the
+/// slot ([`PROGRESS_MAIL_LAST`]). A send that then fails has had its slot:
+/// nothing is tried again at once.
+fn mail_slot_at(call: &str, now: u64, force: bool) -> bool {
+    let mut mailed = STATE.mailed.lock().unwrap_or_else(|p| p.into_inner());
+    within_window(&mut mailed, call, now, 1, PROGRESS_MAIL_EVERY_MS) || force
+}
+
+/// 0.23.0: what happened so far in the turn the ask `call` started here
+/// ([`crate::agent`]'s `TurnProgress`]), for the machine that asked —
+/// direct messages of the `progress` role, as many as the events need, each
+/// within one message's text ([`pack_progress`]). The answer's own way: the
+/// chat identity the ask came from, still remembered for its answer, and to
+/// a browser only while it is still one of this room's. By which road
+/// ([`progress_road`]): over an open connection at the turn's own pace; by
+/// mail only while the ask is young, to an asker that takes it, and no
+/// oftener than [`PROGRESS_MAIL_EVERY_MS`] a message ([`mail_slot_at`]) —
+/// the rest of a batch by mail waits for no slot: it said what happened
+/// then. `last` is the turn's own last batch, right before its answer: by
+/// mail its first [`PROGRESS_MAIL_LAST`] messages go whatever the slot and
+/// the ask's age. It wakes nothing there and draws no reply.
+///
+/// How it ended ([`Went`]): `Sent` — at least one message is out. `Held` —
+/// by mail, the slot was busy before the first: nothing went, and the batch
+/// is still the caller's to keep. `Dropped` — nothing went and nothing is
+/// to be kept: the call is not one this machine took, its asker is gone or
+/// takes nothing by mail, this machine's chat is not up, or the chat thread
+/// did not take it. Nothing here waits for another try: the answer is
+/// coming the same way.
+pub(crate) fn send_progress(
+    app: &AppHandle,
+    call: &str,
+    events: &[ProgressEvent],
+    last: bool,
+) -> Went {
+    let Some(peer) = peer_of_ask(call) else {
+        return Went::Dropped;
+    };
+    if listed_in(&STATE.browser_asks, call) && !browser_still_listed(app, &peer) {
+        return Went::Dropped;
+    }
+    let services = app.state::<AppServices>();
+    if !chat_is_up(&services.human_chat.current().status) {
+        return Went::Dropped;
+    }
+    let by_mail = match progress_road(&services, &peer, call, last) {
+        ProgressRoad::Direct => false,
+        ProgressRoad::ByMail => true,
+        ProgressRoad::Nowhere => return Went::Dropped,
+    };
+    let mut sent = false;
+    let mut forced = 0;
+    let mut rest = events;
+    while !rest.is_empty() {
+        let (text, took) = pack_progress(rest);
+        rest = &rest[took..];
+        if by_mail {
+            let force = last && forced < PROGRESS_MAIL_LAST;
+            if !mail_slot_at(call, now_ms(), force) {
+                // The slot is busy. With nothing out yet, the whole batch is
+                // the caller's to keep for the next try; with some out, the
+                // rest said what happened then.
+                return if sent { Went::Sent } else { Went::Held };
+            }
+            forced += usize::from(force);
+        }
+        let body = pack(&Wire {
+            role: Role::Progress,
+            call: call.to_owned(),
+            text,
+            ts_ms: now_ms(),
+            // Nothing is sent by a progress message; the fields are the ask's.
+            by: By::Person,
+            good_ms: None,
+            for_call: None,
+        });
+        match services.human_chat.send(Ctrl::AgentDm {
+            peer: peer.clone(),
+            body,
+            ask: None,
+            wait: PROGRESS_WAIT,
+        }) {
+            Ok(()) => sent = true,
+            Err(reason) => {
+                eprintln!("[agent-dm] the progress could not be sent: {reason}");
+                break;
+            }
+        }
+    }
+    if sent { Went::Sent } else { Went::Dropped }
+}
+
+/// 0.23.0: what happened so far in a turn THIS machine asked a machine
+/// for — told to the window, to hold under the ask: in memory, never in the
+/// conversation (it is the work moving, not a line of the talk). Only for
+/// an ask this machine made to the chat identity that sends it, and while
+/// that ask is still open — its answer closes it. Before a restart by
+/// [`made_for`]; after one, by the ask's own line in the conversation
+/// ([`crate::chat::ask_was_made`]); and for a moment after its answer, by
+/// [`answered_lately`] — the two travel together, and which arrives first
+/// is not ordered. `bucket` is the sender's (its installation id, or a
+/// browser's key) for the rate: at most [`PROGRESS_PER_MINUTE`] a minute
+/// from one — asked FIRST, so a stream to no ask of this machine costs no
+/// read of a conversation — and at most [`PROGRESS_EVENTS_MAX`] events in a
+/// message. The rest is dropped, for nothing is shown by flood.
+fn progress_arrived(app: &AppHandle, key: &str, bucket: &str, peer: &str, message: &Wire) {
+    let Some(events) = unpack_progress(&message.text) else {
+        eprintln!("[agent-dm] a progress message that is not a batch of ours — ignored");
+        return;
+    };
+    if events.len() > PROGRESS_EVENTS_MAX {
+        eprintln!("[agent-dm] a progress message with more events than one carries — ignored");
+        return;
+    }
+    if !progress_within_rate(bucket, now_ms()) {
+        return;
+    }
+    let under = made_for(&message.call, peer)
+        .or_else(|| crate::chat::ask_was_made(app, key, &message.call).then(|| key.to_owned()))
+        .or_else(|| answered_lately(&message.call, peer).then(|| key.to_owned()));
+    let Some(under) = under else {
+        eprintln!(
+            "[agent-dm] progress to no ask of this machine, or to one long answered — ignored"
+        );
+        return;
+    };
+    let _ = app.emit(
+        PROGRESS_EVENT,
+        serde_json::json!({
+            "peer": under.trim().to_lowercase(),
+            "call": message.call,
+            "events": events,
+        }),
+    );
 }
 
 #[cfg(test)]
@@ -2647,6 +3170,694 @@ mod tests {
         }
     }
 
+    /// 0.23.0 (the owner: "get the thinking text back to the user so that
+    /// we can see progress"): a progress message travels as every direct
+    /// message does, under a role of its own, and names the ask it is for
+    /// — it answers nothing, so it is never matched to anything. A build
+    /// from before knows four roles and no more, and drops it as nothing.
+    #[test]
+    fn a_progress_message_travels_as_it_was_packed_and_a_build_before_it_drops_it() {
+        let asked = "agentdm-1759999999000-7";
+        let (text, took) = pack_progress(&[
+            crate::agent::ProgressEvent::Started,
+            crate::agent::ProgressEvent::Words {
+                text: "I'll look at the screen first.".to_owned(),
+            },
+        ]);
+        assert_eq!(took, 2);
+        let progress = Wire {
+            role: Role::Progress,
+            call: asked.to_owned(),
+            text,
+            ts_ms: 1_760_000_000_000,
+            by: By::Person,
+            good_ms: None,
+            for_call: None,
+        };
+        assert_eq!(Role::Progress.as_str(), "progress");
+        assert!(carries_its_own_id(&progress), "it is no ask, and names one");
+        let packed = pack(&progress);
+        assert!(
+            packed.starts_with("{\"kind\":\"DeepMulti-agent-v1\",\"role\":\"progress\","),
+            "{packed}"
+        );
+        assert!(
+            packed.contains(&format!("\"call\":\"{asked}\"")),
+            "it names its ask: {packed}"
+        );
+        assert_eq!(unpack(&packed), Some(progress));
+        // The reader of a build from before, over what this build packs: the
+        // role's word is not one of its four, so the whole message reads as
+        // nothing, before anything is done with it — exactly what this build
+        // does with a word it does not know.
+        fn before(word: &str) -> Option<&str> {
+            matches!(word, ASK | REPLY | NOT_TAKEN | STOP).then_some(word)
+        }
+        let read: OnTheWire = serde_json::from_str(&packed).expect("the shape is the old one");
+        assert_eq!(before(&read.role), None, "not a role it knows");
+        assert_eq!(
+            Role::from(PROGRESS),
+            Some(Role::Progress),
+            "this build knows it"
+        );
+        assert_eq!(Role::from("orders"), None);
+        assert_eq!(unpack(&packed.replace(PROGRESS, "orders")), None);
+    }
+
+    /// A batch is as many events, in order, as one direct message holds —
+    /// always the first, whatever its size — and what does not fit goes in
+    /// the next. A text that is not a batch of ours, or holds an event of a
+    /// kind this build does not know, shows nothing.
+    #[test]
+    fn a_batch_is_as_many_events_as_one_message_holds_in_order_and_never_nothing() {
+        let words = |n: usize| crate::agent::ProgressEvent::Words {
+            text: format!("step {n} "),
+        };
+        let events: Vec<_> = (0..400).map(words).collect();
+        let (first, took) = pack_progress(&events);
+        assert!(
+            took > 1 && took < events.len(),
+            "{took} of {}",
+            events.len()
+        );
+        assert!(first.len() <= PROGRESS_BYTES, "{} bytes", first.len());
+        assert!(first.len() <= MAX_TEXT, "one message's text");
+        // The rest, and the whole is the same events in the same order.
+        let (second, took_again) = pack_progress(&events[took..]);
+        assert_eq!(
+            unpack_progress(&first).and_then(|a| Some((a, unpack_progress(&second)?))),
+            Some((
+                events[..took].to_vec(),
+                events[took..took + took_again].to_vec()
+            ))
+        );
+        // The first always goes, oversized or not: the sender bounds each
+        // one, and a message never leaves with nothing. No sender of this
+        // build writes such a one — and the other end takes it as nobody's
+        // (below).
+        let huge = [crate::agent::ProgressEvent::Words {
+            text: "x".repeat(MAX_TEXT * 2),
+        }];
+        let (text, took) = pack_progress(&huge);
+        assert_eq!((took, unpack_progress(&text)), (1, None));
+        assert!(text.len() > PROGRESS_BYTES);
+        assert_eq!(pack_progress(&[]), ("[]".to_owned(), 0));
+        // Never more of them than a receiver takes of one message (a review's
+        // finding: both ends dropped such a message whole). A turn that
+        // posted a hundred small events in its five seconds goes as 64 and
+        // 36 — in order, all of them.
+        let starts = |n: u64| ProgressEvent::ToolStart {
+            call: n,
+            name: "t".to_owned(),
+            args: String::new(),
+        };
+        let hundred: Vec<_> = (0..100).map(starts).collect();
+        let (first, took) = pack_progress(&hundred);
+        assert_eq!(
+            (took, unpack_progress(&first).map(|kept| kept.len())),
+            (PROGRESS_EVENTS_MAX, Some(PROGRESS_EVENTS_MAX))
+        );
+        let (second, took_again) = pack_progress(&hundred[took..]);
+        assert_eq!(
+            (took_again, unpack_progress(&second)),
+            (36, Some(hundred[took..].to_vec()))
+        );
+        // The case is the turn's own: what it keeps for one message's
+        // five seconds (crate::agent) is more than one message carries.
+        const {
+            assert!(crate::agent::PROGRESS_KEPT > PROGRESS_EVENTS_MAX);
+        }
+        // Nothing of these is shown.
+        for not_ours in ["", "not json", "{}", "[]", "[{\"kind\":\"orders\"}]", "[1]"] {
+            assert_eq!(unpack_progress(not_ours), None, "{not_ours}");
+        }
+    }
+
+    /// 0.23.0: progress is shown only for an ask THIS machine made, to the
+    /// chat identity that sends it, and while that ask is still open — and
+    /// looking it up forgets nothing, for the answer still takes it. A
+    /// machine may send thirty a minute and no more.
+    #[test]
+    fn progress_is_kept_for_an_ask_this_machine_made_and_the_answer_still_takes_it() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+        let call = tag("progress-made");
+        let (peer, other, key) = ("12D3KooWprogressA", "12D3KooWprogressB", "KEY-PROGRESS");
+        remember_made(&call, peer, key);
+        let before = STATE.made.lock().unwrap_or_else(|p| p.into_inner()).len();
+        assert_eq!(made_for(&call, peer).as_deref(), Some(key));
+        assert_eq!(
+            STATE.made.lock().unwrap_or_else(|p| p.into_inner()).len(),
+            before,
+            "looking forgets nothing"
+        );
+        assert_eq!(
+            made_for(&call, other),
+            None,
+            "an ask made to another identity is nobody's here"
+        );
+        assert_eq!(made_for(&tag("progress-none"), peer), None);
+        // …and the answer still takes what the progress only looked at.
+        assert_eq!(take_made(&call, peer).as_deref(), Some(key));
+        assert_eq!(
+            made_for(&call, peer),
+            None,
+            "answered: no progress is kept for it now"
+        );
+        // The rate: its own list, thirty a minute from one machine.
+        let machine = "install-progress";
+        let now = 1_760_000_000_000u64;
+        let mut allowed = 0;
+        for _ in 0..PROGRESS_PER_MINUTE + 5 {
+            if progress_within_rate(machine, now) {
+                allowed += 1;
+            }
+        }
+        assert_eq!(allowed, PROGRESS_PER_MINUTE);
+        assert!(
+            progress_within_rate("install-another", now),
+            "one machine's stream takes none of another's room"
+        );
+        assert!(
+            progress_within_rate(machine, now + PROGRESS_WINDOW_MS + 1),
+            "the window moved on"
+        );
+        // Where it goes: the receiver's arm, before the answer's own; and
+        // the sender's way, the answer's, with a browser asked again.
+        let code = code_above_the_tests();
+        let received = body_of(code, "fn received(");
+        assert!(
+            received.contains(
+                "Role::Progress => progress_arrived(&app, &key, &bucket, &peer, &message),"
+            )
+        );
+        let sent = body_of(code, "fn progress_arrived(");
+        assert!(sent.contains("unpack_progress(&message.text)"));
+        assert!(sent.contains("events.len() > PROGRESS_EVENTS_MAX"));
+        assert!(sent.contains("made_for(&message.call, peer)"));
+        assert!(sent.contains("crate::chat::ask_was_made(app, key, &message.call)"));
+        assert!(sent.contains("answered_lately(&message.call, peer)"));
+        assert!(sent.contains("progress_within_rate(bucket, now_ms())"));
+        assert!(
+            sent.find("progress_within_rate(bucket, now_ms())").unwrap()
+                < sent.find("made_for(&message.call, peer)").unwrap(),
+            "the rate before the lookup: a stream to no ask of this machine costs no read of a conversation"
+        );
+        // Told to the window once, under that one event's name — the name
+        // as it is passed (`PROGRESS_EVENT,`), which is not the cap's.
+        assert_eq!(
+            sent.matches("PROGRESS_EVENT,").count(),
+            1,
+            "told to the window once"
+        );
+        assert!(!sent.contains("record_line"), "kept in no conversation");
+        let send = body_of(code, "fn send_progress(");
+        assert!(send.contains("peer_of_ask(call)"));
+        assert!(send.contains("listed_in(&STATE.browser_asks, call)"));
+        assert!(send.contains("browser_still_listed(app, &peer)"));
+        // By which road, asked BEFORE a single message: over an open
+        // connection at the turn's own pace; by mail only to an asker that
+        // takes it, one message every fifteen seconds at the most.
+        assert!(send.contains("let by_mail = match progress_road(&services, &peer, call, last) {"));
+        assert!(send.contains("ProgressRoad::Nowhere => return Went::Dropped,"));
+        assert!(
+            send.find("progress_road(&services, &peer, call, last)")
+                .unwrap()
+                < send.find("Ctrl::AgentDm").unwrap(),
+            "the road before the first message"
+        );
+        // By mail: the slot before each message — and only the turn's last
+        // batch forces its first two past it.
+        assert!(send.contains("if by_mail {"));
+        assert!(send.contains("let force = last && forced < PROGRESS_MAIL_LAST;"));
+        assert!(send.contains("if !mail_slot_at(call, now_ms(), force) {"));
+        // A busy slot before the first message HOLDS the whole batch for the
+        // next try (a focused review: it was thrown away, and each message by
+        // mail then carried one event); past the first, the rest said what
+        // happened then.
+        assert!(send.contains("return if sent { Went::Sent } else { Went::Held };"));
+        assert!(
+            send.find("if !mail_slot_at(call, now_ms(), force)")
+                .unwrap()
+                < send.find("Ctrl::AgentDm").unwrap(),
+            "the slot before each message by mail"
+        );
+        assert!(send.contains("role: Role::Progress,"));
+        assert!(send.contains("wait: PROGRESS_WAIT,"));
+        assert!(
+            send.contains("ask: None,"),
+            "nothing is closed in a conversation when it does not go"
+        );
+    }
+
+    /// 0.23.0 (two reviews' findings: every progress message that travels
+    /// by mail takes TWO items of the asker's mailbox — the invite, then the
+    /// frame — and a mailbox keeps but its newest thirty-two, which only the
+    /// asker empties): what goes by mail is gated, and spaced. The build's
+    /// rule and the slot's are run; where the chat and the list are asked is
+    /// read as text (running that needs the app).
+    #[test]
+    fn progress_goes_by_mail_only_to_an_asker_that_takes_it_and_no_faster_than_a_mailbox_bears() {
+        // The build: 0.23.0 reads the role and drains fast while it waits.
+        assert!(build_takes_progress(Some("0.23.0")));
+        assert!(build_takes_progress(Some("0.23.1")));
+        assert!(build_takes_progress(Some("1.0")));
+        assert!(
+            !build_takes_progress(Some("0.22.1")),
+            "the build before drops the role, and drains once a minute"
+        );
+        assert!(!build_takes_progress(Some("0.22.99")));
+        assert!(
+            !build_takes_progress(None),
+            "no version named: a build from before the orders"
+        );
+        assert!(!build_takes_progress(Some("not a version")));
+        // The slot: one message by mail every fifteen seconds, counted as
+        // they come, for that ask alone.
+        let call = tag("progress-mail");
+        let now = 1_760_000_000_000u64;
+        assert!(mail_slot_at(&call, now, false), "the first goes");
+        assert!(
+            !mail_slot_at(&call, now + 1, false),
+            "the next moment does not"
+        );
+        assert!(!mail_slot_at(
+            &call,
+            now + PROGRESS_MAIL_EVERY_MS - 1,
+            false
+        ));
+        // The window shuts for its whole length, its last millisecond too
+        // (`within_window`'s rule): the next goes a moment after.
+        assert!(!mail_slot_at(&call, now + PROGRESS_MAIL_EVERY_MS, false));
+        assert!(
+            mail_slot_at(&call, now + PROGRESS_MAIL_EVERY_MS + 1, false),
+            "fifteen seconds and a moment on"
+        );
+        // The turn's last batch goes whatever the slot — and is no free
+        // ride for what follows: its slot is the same one.
+        assert!(mail_slot_at(&call, now + PROGRESS_MAIL_EVERY_MS + 2, true));
+        assert!(!mail_slot_at(
+            &call,
+            now + PROGRESS_MAIL_EVERY_MS + 3,
+            false
+        ));
+        assert!(
+            mail_slot_at(&tag("progress-another-mail"), now + 1, false),
+            "another ask's slot is its own"
+        );
+        STATE
+            .mailed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        const {
+            assert!(PROGRESS_MAIL_EVERY_MS == 15_000);
+            assert!(PROGRESS_MAIL_LAST == 2);
+            assert!(PROGRESS_MAIL_SPAN_MS == 120_000);
+            // Two minutes of that pace: eight messages, sixteen items of a
+            // mailbox of thirty-two, the last batch's two besides.
+            assert!(PROGRESS_MAIL_SPAN_MS / PROGRESS_MAIL_EVERY_MS <= 8);
+            assert!(ASK_NEW_MS < PROGRESS_MAIL_SPAN_MS);
+            // At that pace even a whole minute of a dark asker's mailbox is
+            // four messages — eight items of thirty-two, the last batch's
+            // two besides.
+            assert!(60_000 / PROGRESS_MAIL_EVERY_MS <= 4);
+        }
+        // Where it is asked: the road is read off the chat first — connected
+        // is the whole answer — and by mail off the list, never otherwise.
+        let code = code_above_the_tests();
+        let road = body_of(code, "fn progress_road(");
+        assert!(road.contains("if services.human_chat.is_connected(peer) {"));
+        assert!(
+            road.find("is_connected(peer)").unwrap()
+                < road.find("talker_of_chat(&room, peer)").unwrap(),
+            "connected first: nothing by mail is asked of a connected asker"
+        );
+        assert!(
+            road.contains("if ask_is_new(call) || directory.browser_around(peer)"),
+            "a browser while its tab is open — or in the ask's first moments (a tab just reopened)"
+        );
+        assert!(
+            road.contains("if !last && !ask_young(call) {"),
+            "by mail only while the ask is young — the turn's last batch besides"
+        );
+        assert!(
+            road.find("ask_young(call)").unwrap()
+                < road.find("talker_of_chat(&room, peer)").unwrap(),
+            "the ask's age before anyone is asked"
+        );
+        assert!(road.contains("if build_takes_progress(machine.app_version.as_deref())"));
+        assert!(road.contains("&& (ask_is_new(call) || directory.peer_online(peer))"));
+        assert_eq!(
+            road.matches("ProgressRoad::ByMail").count(),
+            2,
+            "a browser around, a machine on the build heard from: no third way by mail"
+        );
+        // And the asker's side drains fast only for a machine it is not
+        // connected to.
+        assert!(body_of(code, "fn asks_outstanding(").contains(".any(|peer| !connected(peer))"));
+    }
+
+    /// 0.23.0: whatever a turn posts, one event — as `crate::agent` bounds
+    /// it — written as JSON always fits one message's budget. So the first
+    /// event of a batch is never one too large to send, and "the first
+    /// always goes" never sends what cannot travel. The worst is tried for
+    /// real: a control character, which JSON writes as six bytes — the most
+    /// a byte can cost — at every cap, with the longest tool number and a
+    /// name past its own cut; and four-byte characters, cut on their
+    /// boundary. And the other end takes each whole: within the receiver's
+    /// own ceiling ([`within_bounds`]). For the worst characters a message
+    /// holds little more than one event; for ordinary text, several.
+    #[test]
+    fn the_largest_event_a_sender_of_this_build_writes_fits_one_message() {
+        use crate::agent::AssistantEvent;
+        let control = "\u{1}".repeat(9_000);
+        let wide = "\u{1F600}".repeat(9_000);
+        let words = |text: &str| AssistantEvent::Message {
+            role: "assistant".to_owned(),
+            content: text.to_owned(),
+        };
+        let mut largest = 0;
+        for event in [
+            AssistantEvent::Thinking {
+                text: control.clone(),
+            },
+            AssistantEvent::Thinking { text: wide.clone() },
+            words(&control),
+            words(&wide),
+            AssistantEvent::ToolStart {
+                call: u64::MAX,
+                name: control.clone(),
+                args: control.clone(),
+            },
+            AssistantEvent::ToolStart {
+                call: u64::MAX,
+                name: wide.clone(),
+                args: wide.clone(),
+            },
+            AssistantEvent::ToolCall {
+                call: u64::MAX,
+                name: control,
+                args: String::new(),
+                summary: "\u{1}".repeat(9_000),
+            },
+            AssistantEvent::ToolCall {
+                call: u64::MAX,
+                name: wide,
+                args: String::new(),
+                summary: "\u{1F600}".repeat(9_000),
+            },
+        ] {
+            let event = crate::agent::progress_of(&event).expect("of the asker's");
+            let (text, took) = pack_progress(std::slice::from_ref(&event));
+            assert_eq!(took, 1, "the one event goes");
+            assert!(
+                text.len() <= PROGRESS_BYTES,
+                "{} bytes, over the budget of {PROGRESS_BYTES}",
+                text.len()
+            );
+            assert_eq!(
+                unpack_progress(&text),
+                Some(vec![event]),
+                "and the other end takes it whole"
+            );
+            // And as it travels: a direct message's own JSON escapes the
+            // batch once more, and every backslash of it doubles. The first
+            // event goes whatever its size — so this is the cap's own
+            // promise, not the packer's check.
+            let on_the_wire = serde_json::to_string(&text)
+                .expect("a String serializes")
+                .len();
+            assert!(
+                on_the_wire <= PROGRESS_BYTES,
+                "{on_the_wire} bytes on the wire, over the budget of {PROGRESS_BYTES}"
+            );
+            largest = largest.max(on_the_wire);
+        }
+        // Ordinary text — a byte a character — in the same caps: a message
+        // holds several.
+        let plain = words(&"x".repeat(9_000));
+        let plain = crate::agent::progress_of(&plain).expect("of the asker's");
+        let plain: Vec<_> = std::iter::repeat_n(plain, 8).collect();
+        assert!(
+            pack_progress(&plain).1 >= 4,
+            "of 8, {} bytes is the largest",
+            largest
+        );
+    }
+
+    /// 0.23.0: the receiver's own ceiling, far over anything a sender of
+    /// this build writes — a message past it is not from a machine of this
+    /// app, and nothing of it is shown (not its other events either).
+    /// Counted in characters, as the sender bounds in bytes.
+    #[test]
+    fn a_message_past_the_receiver_s_ceiling_is_nobody_s() {
+        let words = |text: String| ProgressEvent::Words { text };
+        let tool = |name: String, args: String| ProgressEvent::ToolStart {
+            call: 7,
+            name,
+            args,
+        };
+        let done = |name: String, summary: String| ProgressEvent::ToolDone {
+            call: 7,
+            name,
+            summary,
+        };
+        let xs = |n: usize| "x".repeat(n);
+        for fine in [
+            words(xs(PROGRESS_TEXT_MAX)),
+            tool(xs(PROGRESS_NAME_MAX), xs(PROGRESS_TEXT_MAX)),
+            done(xs(PROGRESS_NAME_MAX), xs(PROGRESS_TEXT_MAX)),
+            words("\u{1F600}".repeat(PROGRESS_TEXT_MAX)),
+            ProgressEvent::Started,
+        ] {
+            assert_eq!(
+                unpack_progress(&pack_progress(std::slice::from_ref(&fine)).0),
+                Some(vec![fine])
+            );
+        }
+        for over in [
+            words(xs(PROGRESS_TEXT_MAX + 1)),
+            tool(xs(PROGRESS_NAME_MAX + 1), xs(0)),
+            tool(xs(0), xs(PROGRESS_TEXT_MAX + 1)),
+            done(xs(PROGRESS_NAME_MAX + 1), xs(0)),
+            done(xs(0), xs(PROGRESS_TEXT_MAX + 1)),
+            words("\u{1F600}".repeat(PROGRESS_TEXT_MAX + 1)),
+        ] {
+            assert_eq!(
+                unpack_progress(&pack_progress(std::slice::from_ref(&over)).0),
+                None,
+                "{over:?}"
+            );
+            // One past the ceiling spoils the whole message — written as
+            // one message, whatever its size on the wire.
+            let one = serde_json::to_string(&over).expect("serializes");
+            assert_eq!(
+                unpack_progress(&format!("[{{\"kind\":\"started\"}},{one}]")),
+                None,
+                "{over:?}"
+            );
+        }
+        // Far over what a sender of this build writes: 1,000 bytes of text
+        // and its line about the cut, 120 bytes of a tool's name.
+        const {
+            assert!(PROGRESS_TEXT_MAX >= 2_000 && PROGRESS_NAME_MAX >= 200);
+        }
+    }
+
+    /// 0.23.0: while this machine waits for the answer to an ask it made to
+    /// a machine it is NOT connected to, its chat node drains the site's
+    /// mailbox fast (asked through [`asks_outstanding`]; `crate::human_chat`
+    /// hands it the answer): the machine that was asked mails its progress
+    /// then, each message two items of a mailbox that keeps but its newest
+    /// thirty-two. Connected, nothing is mailed and the drain keeps its slow
+    /// pace. With no ask of this machine outstanding — none made, its answer
+    /// come, or ten minutes past — it is not so either way.
+    #[test]
+    fn the_mailbox_is_drained_fast_while_an_ask_of_this_machine_is_outstanding() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+        STATE.made.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        let apart = |_: &str| false;
+        let together = |peer: &str| peer == "12D3KooWprogressA";
+        assert!(
+            !asks_outstanding(apart),
+            "nothing asked: nothing waited for"
+        );
+        let call = tag("progress-outstanding");
+        remember_made(&call, "12D3KooWprogressA", "KEY-OUTSTANDING");
+        assert!(
+            asks_outstanding(apart),
+            "an ask is outstanding at a machine this one is not connected to"
+        );
+        assert!(
+            !asks_outstanding(together),
+            "connected: the progress comes straight, and the drain keeps its slow pace"
+        );
+        assert_eq!(
+            take_made(&call, "12D3KooWprogressA").as_deref(),
+            Some("KEY-OUTSTANDING")
+        );
+        assert!(!asks_outstanding(apart), "the answer took it");
+        STATE
+            .made
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push_back(Made {
+                call: tag("progress-stale"),
+                peer: "12D3KooWprogressA".to_owned(),
+                key: "KEY-STALE".to_owned(),
+                sent_at: now_ms() - OUTSTANDING_MS - 1,
+            });
+        assert!(
+            !asks_outstanding(apart),
+            "an ask ten minutes old is nobody's wait"
+        );
+        STATE.made.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+
+    /// 0.23.0 (a review's finding: the last of an ask's progress could be
+    /// thrown away): the answer and that last travel the same road
+    /// microseconds apart, each on a task of its own, and which is handled
+    /// first here is not ordered. So an answer remembers the ask for a
+    /// moment, and progress to it — from the identity that asked, and for
+    /// that moment only — is still taken. Where it is asked is read as
+    /// text: running that needs the app.
+    #[test]
+    fn progress_that_comes_right_after_its_answer_is_still_taken() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+        let call = tag("progress-answered");
+        let (peer, other) = ("12D3KooWprogressA", "12D3KooWprogressB");
+        STATE
+            .answered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        assert!(
+            !answered_lately(&call, peer),
+            "nothing answered: nothing is taken late"
+        );
+        note_answered(&call, peer);
+        assert!(answered_lately(&call, peer), "just answered");
+        assert!(
+            !answered_lately(&call, other),
+            "another identity's progress is nobody's, late or not"
+        );
+        assert!(!answered_lately(&tag("progress-never"), peer));
+        STATE
+            .answered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .back_mut()
+            .expect("one is kept")
+            .2 = now_ms() - ANSWERED_GRACE_MS - 1;
+        assert!(
+            !answered_lately(&call, peer),
+            "a moment, no more: to an ask answered long ago, progress is nobody's — as a second answer is"
+        );
+        // Kept bounded: thirty-two answered asks, the oldest giving way.
+        for _ in 0..ANSWERED_KEPT + 5 {
+            note_answered(&tag("progress-many"), peer);
+        }
+        assert_eq!(
+            STATE
+                .answered
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            ANSWERED_KEPT
+        );
+        STATE
+            .answered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        // Where: the answer's arm remembers, and the progress's arm asks.
+        let code = code_above_the_tests();
+        let answer = code
+            .split_once("Role::Reply | Role::NotTaken => {")
+            .expect("the answer's arm")
+            .1;
+        let answer = answer
+            .split_once("Role::Ask => {")
+            .expect("the ask's arm")
+            .0;
+        assert!(answer.contains("note_answered(&message.call, &peer);"));
+        assert!(
+            answer.find("note_answered(&message.call, &peer);").unwrap()
+                < answer.find("crate::chat::record_line(").unwrap(),
+            "remembered before the answer's line is written"
+        );
+        assert_eq!(
+            code.matches("note_answered(").count(),
+            2,
+            "its own definition and the answer's arm — nowhere else"
+        );
+        assert!(
+            body_of(code, "fn progress_arrived(")
+                .contains(".or_else(|| answered_lately(&message.call, peer)"),
+            "the progress's arm asks last of all: an open ask is better than a just-answered one"
+        );
+    }
+
+    /// 0.23.0 (a review's finding: a computer that came online and asked at
+    /// once got no progress for its first minute): the account's list, read
+    /// up to a minute ago, may still say the asker is off. For the ask's
+    /// first moments the ask itself vouches for it — by mail, where the list
+    /// is asked, and at a pace that fills no mailbox — then not, and the
+    /// list's word stands.
+    #[test]
+    fn an_ask_vouches_for_its_asker_for_its_first_moments() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+        STATE
+            .arrived
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        let call = tag("progress-new");
+        assert!(!ask_is_new(&call), "no ask arrived: no word");
+        assert_eq!(
+            admit("install-progress-new", "12D3KooWprogressA", &call, now_ms()),
+            Admission::Take
+        );
+        assert!(ask_is_new(&call), "it just arrived");
+        assert!(!ask_is_new(&tag("progress-none")));
+        STATE
+            .arrived
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .back_mut()
+            .expect("one is kept")
+            .1 = now_ms() - ASK_NEW_MS - 1;
+        assert!(
+            !ask_is_new(&call),
+            "its moments past, the list's word stands"
+        );
+        // …and younger than the mail's span it still is: its progress goes by
+        // mail for two minutes, its last batch besides; then not.
+        assert!(ask_young(&call), "twenty seconds in: young");
+        STATE
+            .arrived
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .back_mut()
+            .expect("one is kept")
+            .1 = now_ms() - PROGRESS_MAIL_SPAN_MS - 1;
+        assert!(
+            !ask_young(&call),
+            "two minutes past: nothing more by mail until the last batch"
+        );
+        const {
+            assert!(
+                ASK_NEW_MS < 2 * PROGRESS_MAIL_EVERY_MS,
+                "no more than TWO messages go by mail under the ask's own word"
+            );
+        }
+        STATE
+            .arrived
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
     /// 0.22.0 (the website client): a browser is never the target of an ask
     /// or a stop. Nothing this machine SENDS goes to one: an ask from a
     /// person's box, the assistant's own ask, a stop, the stop of all one's
@@ -2698,9 +3909,12 @@ mod tests {
             "remembered as a browser's before any answer goes out for it"
         );
         // The reply leg asks the list again for a browser's ask, and only
-        // for one.
+        // for one (0.23.0: the lookup is one step, `browser_still_listed`,
+        // which the progress before an answer reads the same way).
         let reply = body_of(code, "fn send_reply(");
         assert!(reply.contains("take_from(&STATE.browser_asks, call).is_some()"));
-        assert!(reply.contains(".browser_of_chat(&room, &peer).is_some()"));
+        assert!(reply.contains("browser_still_listed(app, &peer)"));
+        let listed = body_of(code, "fn browser_still_listed(");
+        assert!(listed.contains(".browser_of_chat(&room, peer).is_some()"));
     }
 }

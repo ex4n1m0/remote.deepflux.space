@@ -236,10 +236,9 @@ pub fn run() {
             // ADR-012 release B: the scheduled-task scheduler (fires due
             // tasks as assistant turns).
             agent::spawn_scheduler(app.handle().clone());
-            // ADR-021: the working light and the stop key (Esc 3 times) —
-            // one thread, best-effort; started here, after the event loop
-            // has set the process's DPI awareness (the light is sized in
-            // real pixels).
+            // ADR-021: the stop key (Esc 3 times) — one thread for its
+            // keyboard hook, best-effort. (0.23.0: the working light that
+            // shared this thread is gone — the agent works in silence.)
             agent::stop::start();
             // Startup sweep: dead chat threads (`chat/<key>.json` for a key
             // that names no machine) and dead pairing rows left by older

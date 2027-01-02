@@ -922,6 +922,59 @@ html.pane-dragging body * {
   background: var(--unsent-bg);
 }
 
+/* 0.23.0: under an ask to a machine's agent, what happened on that machine
+ * while it worked — the model's words, its thinking, each tool call as one
+ * row that fills in. Quiet and dashed like the local pane's cards, and
+ * smaller: it is read at a glance from another computer. */
+.agent-trail {
+  align-self: flex-start;
+  max-width: 92%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  font-size: 12px;
+}
+
+.agent-trail-state {
+  color: var(--muted);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.agent-trail-words,
+.agent-trail-thinking {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.agent-trail-words {
+  color: var(--text);
+}
+
+.agent-trail-thinking {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.agent-trail-tool {
+  color: var(--muted);
+}
+
+.agent-trail-tool-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.agent-trail-tool-name {
+  color: var(--accent);
+  font-family: ui-monospace, monospace;
+}
+
 /* ── Agent chat box: the other machine's assistant, on its page ──────── */
 
 .agent-box {

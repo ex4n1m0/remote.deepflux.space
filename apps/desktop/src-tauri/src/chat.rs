@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 
 /// One established pairing (RD-023). `code` is the peer's device id.
@@ -525,9 +525,31 @@ pub fn record_line(
     append_history(app, peer, line.clone());
     let _ = app.emit(
         "engine://chat",
-        json!({ "peer": peer.trim().to_lowercase(), "id": line.id, "ts_ms": line.ts_ms, "sender": sender, "body": body }),
+        line_event(peer, &line, sender, body, false),
     );
     line
+}
+
+/// One line as the window is told of it (`engine://chat`): an arrival's —
+/// the wire's word, which the window prefixes with `peer-` — or this
+/// machine's own (`own`, said as it is stored: [`tell_outgoing`]).
+/// 0.23.0: the ask's id travels with a line that carries one, as it does
+/// with a history read — what a trail of progress is kept under.
+fn line_event(peer: &str, line: &ChatLine, sender: &str, body: &str, own: bool) -> Value {
+    let mut event = json!({
+        "peer": peer.trim().to_lowercase(),
+        "id": line.id,
+        "ts_ms": line.ts_ms,
+        "sender": sender,
+        "body": body,
+    });
+    if let Some(call) = &line.fleet_call_id {
+        event["fleet_call_id"] = json!(call);
+    }
+    if own {
+        event["own"] = json!(true);
+    }
+    event
 }
 
 /// [`record_line`]'s line as it is stored (pure core): the wire's word
@@ -639,10 +661,8 @@ pub fn record_unsent_person(app: &AppHandle, peer: &str, reason: &str, call: &st
 /// says so (`own`), and the window keeps it as it is — by id, or in place
 /// of its own optimistic copy of the line.
 fn tell_outgoing(app: &AppHandle, peer: &str, line: &ChatLine) {
-    let _ = app.emit(
-        "engine://chat",
-        json!({ "peer": peer.trim().to_lowercase(), "id": line.id, "ts_ms": line.ts_ms, "sender": line.sender, "body": line.body, "own": true }),
-    );
+    let event = line_event(peer, line, &line.sender, &line.body, true);
+    let _ = app.emit("engine://chat", event);
 }
 
 /// ADR-019 step 3: is the ask `call` of a direct message still open in the
@@ -1002,6 +1022,43 @@ mod tests {
         assert_eq!(back, fleet);
         let plain = serde_json::to_string(&line("user", 3)).unwrap();
         assert!(!plain.contains("fleet_call_id"));
+    }
+
+    /// 0.23.0: as the window is told a line, the ask's id travels with it
+    /// when it carries one — as it does with a history read — and a line
+    /// that carries none is told exactly as before.
+    #[test]
+    fn the_window_is_told_a_line_s_ask_id_when_it_carries_one() {
+        let plain = ChatLine {
+            id: 3,
+            ts_ms: 7,
+            sender: "peer-user".to_owned(),
+            body: "hi".to_owned(),
+            fleet_call_id: None,
+        };
+        assert_eq!(
+            line_event("KEY-ONE", &plain, "user", "hi", false),
+            serde_json::json!({ "peer": "key-one", "id": 3, "ts_ms": 7, "sender": "user", "body": "hi" })
+        );
+        let ask = ChatLine {
+            id: 4,
+            ts_ms: 8,
+            sender: "to-agent".to_owned(),
+            body: "what time is it".to_owned(),
+            fleet_call_id: Some("agentdm-1-0".to_owned()),
+        };
+        assert_eq!(
+            line_event("KEY-ONE", &ask, &ask.sender, &ask.body, true),
+            serde_json::json!({
+                "peer": "key-one",
+                "id": 4,
+                "ts_ms": 8,
+                "sender": "to-agent",
+                "body": "what time is it",
+                "fleet_call_id": "agentdm-1-0",
+                "own": true,
+            })
+        );
     }
 
     /// ADR-019 step 4: a conversation may be named by a device code or by

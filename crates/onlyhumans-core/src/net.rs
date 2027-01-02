@@ -2375,10 +2375,16 @@ fn handle_swarm_event(
             tracing::info!(
                 "connection closed: {peer_id} via {endpoint:?} (remaining {num_established}) cause {cause:?}"
             );
-            connected.insert(peer_id, false);
+            // One of this peer's connections closed: the peer is connected
+            // no more only when none is left — another may have taken the
+            // closed one's place (a re-dial). The shell reads this event to
+            // know what goes straight to a peer and what by mail (0.23.0 of
+            // the app), so it must say "connected" while one remains.
+            let still = num_established != 0;
+            connected.insert(peer_id, still);
             let _ = event_tx.send(NodeEvent::ConnectionStateChanged {
                 peer: peer_id.to_string(),
-                connected: false,
+                connected: still,
             });
         }
         SwarmEvent::Behaviour(BehaviourEvent::RelayClient(
