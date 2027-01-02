@@ -382,5 +382,52 @@ site after the deploy.
 
 ## The release record (0.23.0)
 
-(to be written at the release: commits, tag, the installer's size and
-checksum, the site's release name and what was read back from it)
+Released 2027-01-03 (02:14–02:31 +08:00), under the owner's standing
+order to ship without asking at each step; the number was the owner's own
+choice, asked once (a feature takes the second number: 0.18 to 0.22).
+
+* **The app** — `feat/deepclaw`: `15b9321` (the change, 27 files) and
+  `c50a788` (the version, in `Cargo.toml`, `Cargo.lock` and
+  `tauri.conf.json`); tag **`v0.23.0`** = `c50a788`; both pushed.
+* **The installer** — `Deeparzak_0.23.0_x64-setup.exe`, built by
+  `deeparzak-installer-build.sh` from the working tree, which equalled the
+  tag on every build path before and after (`git diff v0.23.0 -- crates
+  apps/desktop Cargo.toml Cargo.lock` printed nothing): **7,547,316
+  bytes**, sha256
+  `3c7f6d4d82d9882fee7d4fc7dcc2f7aaab05566ce5e285066d0283ed80fc9610`,
+  FileVersion and ProductVersion 0.23.0. The first build of the day, on
+  the warm cache, died before any of this change's code compiled: a temp
+  cleaner's pass of 2027-01-01 had removed generated files from the
+  release cache under `%LOCALAPPDATA%\Temp` (the sqlite bindings'
+  `bindgen.rs`, among five folders) while cargo's record still called the
+  steps fresh. Nothing wrong was built. The cache's release half was
+  removed and the build run cold (cargo: 3 m 52 s); the script now does
+  that itself and refuses a tree that is not as committed under the
+  build's paths.
+* **The site** — the tracker: `42536e0` (the browser client's trail) and
+  `f74fa43` (the manifest), on `feat/browser-client`, pushed to
+  `feat/account-password-rule`; release **`f74fa43-1`** live since
+  2027-01-02 18:30 UTC. Rollback point: `a412b55-1`. The manifest: version
+  0.23.0, url `…/api/download/Deeparzak-0.23.0-x64-setup.exe`, the size
+  and the checksum above, published 2027-01-03; 0.22.0's installer left
+  the download folder, 0.22.1's stays.
+* **Read back from the site** (`verify-site-0230.sh`, 38 checks, all
+  passed): the served manifest byte-identical to the committed file
+  (3,157 bytes) and naming the release's checksum; the landing and
+  `/details` naming 0.23.0 and its address, no longer 0.22.0; the counted
+  route and the static file answering for the new installer (a HEAD is
+  never counted), and ONE whole download through the manifest's own url
+  with the manifest's bytes and checksum; a ranged GET, as an updater that
+  resumes would make it; 0.22.1 still served and 0.22.0 gone by both
+  paths; the machine routes and the browser's refusing a request without a
+  session (401); `/remote` with its policy, and its page's bundle carrying
+  the trail's words. The other names the shared web server answers were
+  the same before and after; the service's journal shows no error since
+  the switch. One stumble on the way, mine: the deploy command was first
+  sent with its input redirected, which handed the deploy script to bash
+  empty — it did nothing and said nothing (exit 0); the VM was read before
+  anything was counted as deployed, and the command sent again as the
+  recipe says.
+* **What this does not say**: nothing of the trail has been seen on a real
+  screen. The two machines' live test is the owner's ("Not verified by
+  me", above).
